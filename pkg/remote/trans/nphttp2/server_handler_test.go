@@ -422,7 +422,7 @@ func Test_RPCInfoReuse(t *testing.T) {
 				t.Run(tc.desc, func(t *testing.T) {
 					setRPCInfoPoolEnabled(t, !tc.disableReuse)
 					opt := newMockServerOption()
-					opt.GRPCSharedRPCInfoPool = scope.shared
+					opt.GRPCCfg.SharedRPCInfoPool = scope.shared
 					opt.InitOrResetRPCInfoFunc = func(ri rpcinfo.RPCInfo, _ net.Addr) rpcinfo.RPCInfo {
 						if ri == nil {
 							ri = newMockRPCInfo(serviceinfo.StreamingNone)
@@ -478,7 +478,7 @@ func activateRPCInfoTestConn(t *testing.T, h *svrTransHandler, conn *mockNetpoll
 func TestRPCInfoPoolScope(t *testing.T) {
 	newHandler := func(shared bool) *svrTransHandler {
 		opt := newMockServerOption()
-		opt.GRPCSharedRPCInfoPool = shared
+		opt.GRPCCfg.SharedRPCInfoPool = shared
 		h, err := newSvrTransHandler(opt)
 		test.Assert(t, err == nil, err)
 		return h
@@ -509,7 +509,7 @@ func TestRPCInfoPoolResetTiming(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var sequence []string
 			opt := newMockServerOption()
-			opt.GRPCSharedRPCInfoPool = tc.shared
+			opt.GRPCCfg.SharedRPCInfoPool = tc.shared
 			opt.InitOrResetRPCInfoFunc = func(ri rpcinfo.RPCInfo, addr net.Addr) rpcinfo.RPCInfo {
 				if ri == nil {
 					sequence = append(sequence, "init")

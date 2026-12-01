@@ -70,7 +70,7 @@ func newSvrTransHandler(opt *remote.ServerOption) (*svrTransHandler, error) {
 		codec:       grpc.NewGRPCCodec(grpc.WithThriftCodec(opt.PayloadCodec)),
 		li:          list.New(),
 	}
-	if opt.GRPCSharedRPCInfoPool {
+	if cfg := opt.GRPCCfg; cfg != nil && cfg.SharedRPCInfoPool {
 		h.sharedRPCInfoPool = new(sync.Pool)
 	}
 	return h, nil

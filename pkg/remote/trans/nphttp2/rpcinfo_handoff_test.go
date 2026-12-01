@@ -72,7 +72,7 @@ func CheckSharedRPCInfoHandoff(t *testing.T, reset func(rpcinfo.RPCInfo, net.Add
 	t.Helper()
 	setRPCInfoPoolEnabled(t, true)
 	opt := newMockServerOption()
-	opt.GRPCSharedRPCInfoPool = true
+	opt.GRPCCfg.SharedRPCInfoPool = true
 	opt.InitOrResetRPCInfoFunc = reset
 	unary := serviceinfo.NewMethodInfo(nil, nil, nil, false, serviceinfo.WithStreamingMode(serviceinfo.StreamingUnary))
 	opt.SvcSearcher = mockremote.NewMockSvcSearcher(map[string]*serviceinfo.ServiceInfo{

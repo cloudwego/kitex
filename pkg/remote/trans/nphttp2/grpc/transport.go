@@ -631,6 +631,8 @@ type ServerConfig struct {
 	ReuseWriteBufferConfig ReuseWriteBufferConfig
 	// SharedReceiveBufferPool shares receive buffers with other opted-in client and server transports.
 	SharedReceiveBufferPool bool
+	// SharedRPCInfoPool shares an RPCInfo pool across connections of the same server transport handler.
+	SharedRPCInfoPool bool
 }
 
 func DefaultServerConfig() *ServerConfig {

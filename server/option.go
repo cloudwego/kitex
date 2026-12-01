@@ -365,7 +365,7 @@ func WithGRPCUnknownServiceHandler(f func(ctx context.Context, methodName string
 func WithGRPCSharedRPCInfoPool(enable bool) Option {
 	return Option{F: func(o *internal_server.Options, di *utils.Slice) {
 		di.Push(fmt.Sprintf("WithGRPCSharedRPCInfoPool(%t)", enable))
-		o.RemoteOpt.GRPCSharedRPCInfoPool = enable
+		o.RemoteOpt.GRPCCfg.SharedRPCInfoPool = enable
 	}}
 }
 

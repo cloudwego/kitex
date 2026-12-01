@@ -523,7 +523,7 @@ func TestGRPCSharedPoolOptions(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			opt := internal_server.NewOptions(tt.opts).RemoteOpt
-			test.Assert(t, opt.GRPCSharedRPCInfoPool == tt.wantRPCInfo, opt.GRPCSharedRPCInfoPool)
+			test.Assert(t, opt.GRPCCfg.SharedRPCInfoPool == tt.wantRPCInfo, opt.GRPCCfg.SharedRPCInfoPool)
 			test.Assert(t, opt.GRPCCfg.SharedReceiveBufferPool == tt.wantBuffer, opt.GRPCCfg.SharedReceiveBufferPool)
 		})
 	}

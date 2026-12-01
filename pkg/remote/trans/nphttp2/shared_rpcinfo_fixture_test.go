@@ -34,7 +34,7 @@ func CheckPooledRPCInfoAtStreamStart(t *testing.T, reset func(rpcinfo.RPCInfo, n
 	connA, connB := newMockNpConn(mockAddr0), newMockNpConn(mockAddr1)
 	var previous rpcinfo.RPCInfo
 	opt := newMockServerOption()
-	opt.GRPCSharedRPCInfoPool = true
+	opt.GRPCCfg.SharedRPCInfoPool = true
 	opt.InitOrResetRPCInfoFunc = reset
 	opt.SvcSearcher = mockremote.NewMockSvcSearcher(map[string]*serviceinfo.ServiceInfo{
 		"Greeter": {Methods: map[string]serviceinfo.MethodInfo{
