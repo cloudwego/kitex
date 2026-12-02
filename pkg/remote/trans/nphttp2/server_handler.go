@@ -67,7 +67,7 @@ func newSvrTransHandler(opt *remote.ServerOption) (*svrTransHandler, error) {
 	h := &svrTransHandler{
 		opt:         opt,
 		svcSearcher: opt.SvcSearcher,
-		codec:       grpc.NewGRPCCodec(grpc.WithThriftCodec(opt.PayloadCodec)),
+		codec:       grpc.NewGRPCCodec(grpc.WithThriftCodec(opt.PayloadCodec), grpc.WithMaxReceiveMessageSize(opt.GRPCMaxReceiveMessageSize)),
 		li:          list.New(),
 	}
 	if cfg := opt.GRPCCfg; cfg != nil && cfg.SharedRPCInfoPool {
