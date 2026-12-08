@@ -85,6 +85,9 @@ func (c clientTransHandler) NewStream(ctx context.Context, ri rpcinfo.RPCInfo) (
 	if err != nil {
 		return nil, err
 	}
+	if list, ok := trans.pool.(*muxConnTransList); ok {
+		defer list.pendingStreams.Add(-1)
+	}
 
 	// create new stream
 	cs := newClientStream(ctx, trans, streamFrame{sid: genStreamID(), method: method})
