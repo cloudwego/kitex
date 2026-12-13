@@ -350,7 +350,7 @@ func (s *server) invokeHandleEndpoint() endpoint.UnaryEndpoint {
 		ink := ri.Invocation()
 		methodName := ink.MethodName()
 		serviceName := ink.ServiceName()
-		svc := s.svcs.getService(serviceName)
+		svc := s.svcs.getService(serviceName, ri.Config().PayloadCodec())
 		svcInfo := svc.svcInfo
 		if methodName == "" && svcInfo.ServiceName != serviceinfo.GenericService {
 			return errors.New("method name is empty in rpcinfo, should not happen")
@@ -393,7 +393,7 @@ func (s *server) streamHandleEndpoint() sep.StreamEndpoint {
 		ink := ri.Invocation()
 		methodName := ink.MethodName()
 		serviceName := ink.ServiceName()
-		svc := s.svcs.getService(serviceName)
+		svc := s.svcs.getService(serviceName, ri.Config().PayloadCodec())
 		svcInfo := svc.svcInfo
 		if methodName == "" && svcInfo.ServiceName != serviceinfo.GenericService {
 			return errors.New("method name is empty in rpcinfo, should not happen")
