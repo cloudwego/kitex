@@ -33,6 +33,20 @@ func readMetaInfoDirect(ctx context.Context, h remote.HeaderAccess) (context.Con
 func mergeMetaString(msg remote.Message, kvs map[string]string) {
 	h := remote.Headers(msg)
 	if h.SharedFields() {
+		if len(kvs) == 0 {
+			return
+		}
+		// Forward metainfo keys are new to this message and are not fixed-slot
+		// keys, so append them in one batch instead of doing a linear find for
+		// every key. AppendStringPairs is atomic; when it rejects the batch
+		// (special/fixed keys, capacity) fall back to the updating path.
+		pairs := make([]remote.HeaderPair, 0, len(kvs))
+		for k, v := range kvs {
+			pairs = append(pairs, remote.HeaderPair{Key: k, Value: v})
+		}
+		if h.AppendStringPairs(pairs) {
+			return
+		}
 		h.MergeString(kvs)
 	} else {
 		msg.TransInfo().PutTransStrInfo(kvs)

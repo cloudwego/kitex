@@ -19,6 +19,7 @@ package remotecli
 import (
 	"context"
 	"errors"
+	"net"
 	"testing"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	mocksnetpoll "github.com/cloudwego/kitex/internal/mocks/netpoll"
 	mocksremote "github.com/cloudwego/kitex/internal/mocks/remote"
 	"github.com/cloudwego/kitex/pkg/discovery"
+	"github.com/cloudwego/kitex/pkg/remote"
 	"github.com/cloudwego/kitex/pkg/rpcinfo/remoteinfo"
 
 	"github.com/cloudwego/kitex/internal/test"
@@ -188,4 +190,68 @@ func TestReleaseConn(t *testing.T) {
 	test.Assert(t, err == nil, err)
 	test.Assert(t, conn == conn2)
 	connW.ReleaseConn(nil, ri)
+}
+
+// recordingConnPool records Put/Discard without owning a real connection.
+type recordingConnPool struct {
+	puts     int
+	discards int
+}
+
+func (p *recordingConnPool) Get(context.Context, string, string, remote.ConnOption) (net.Conn, error) {
+	return nil, errors.New("not implemented")
+}
+
+func (p *recordingConnPool) Put(net.Conn) error {
+	p.puts++
+	return nil
+}
+
+func (p *recordingConnPool) Discard(net.Conn) error {
+	p.discards++
+	return nil
+}
+
+func (p *recordingConnPool) Close() error { return nil }
+
+func newReleaseConnRPCInfo(addr net.Addr, keepTag bool) rpcinfo.RPCInfo {
+	from := rpcinfo.NewEndpointInfo("from", "method", nil, nil)
+	to := remoteinfo.NewRemoteInfo(&rpcinfo.EndpointBasicInfo{}, "")
+	to.SetInstance(discovery.NewInstance(addr.Network(), addr.String(), discovery.DefaultWeight, nil))
+	if keepTag {
+		to.ForceSetTag(rpcinfo.ConnKeepTag, "1")
+	}
+	conf := rpcinfo.NewRPCConfig()
+	return rpcinfo.NewRPCInfo(from, to, rpcinfo.NewInvocation("", ""), conf, rpcinfo.NewRPCStats())
+}
+
+// TestReleaseConnKeepsConnOnApplicationError covers the sidecar-alignment
+// rule: an application-level error (decoded Thrift exception / biz status)
+// leaves the connection healthy; only transport errors discard it.
+func TestReleaseConnKeepsConnOnApplicationError(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+	conn := mocksnetpoll.NewMockConnection(ctrl)
+	addr := utils.NewNetAddr("tcp", "to")
+
+	cases := []struct {
+		name        string
+		err         error
+		keepTag     bool
+		wantPut     int
+		wantDiscard int
+	}{
+		{"transport error", errors.New("connection reset by peer"), false, 0, 1},
+		{"application error with keep tag", errors.New("unknown method"), true, 1, 0},
+		{"biz status error", kerrors.NewBizStatusError(1001, "biz"), false, 1, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := &recordingConnPool{}
+			cm := &ConnWrapper{connPool: pool, conn: conn}
+			cm.ReleaseConn(tc.err, newReleaseConnRPCInfo(addr, tc.keepTag))
+			test.Assert(t, pool.puts == tc.wantPut, pool.puts)
+			test.Assert(t, pool.discards == tc.wantDiscard, pool.discards)
+		})
+	}
 }

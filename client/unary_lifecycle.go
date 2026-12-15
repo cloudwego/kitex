@@ -4,12 +4,22 @@ import (
 	"context"
 	"time"
 
+	"github.com/cloudwego/kitex/pkg/connpool"
 	"github.com/cloudwego/kitex/pkg/endpoint"
 	"github.com/cloudwego/kitex/pkg/kerrors"
 	"github.com/cloudwego/kitex/pkg/remote"
 	"github.com/cloudwego/kitex/pkg/remote/remotecli"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
 )
+
+// unaryRingInvoker lets a lifecycle own the complete request/response path on
+// the C++ egress ring (per-request bm3 governance + non-blocking socket I/O +
+// in-place header/payload handling) with zero Go route/governance caching.
+type unaryRingInvoker interface {
+	InvokeRing(ctx context.Context, ri rpcinfo.RPCInfo, call *remote.UnaryCall, codec remote.Codec,
+		metaHandlers []remote.MetaHandler, streamingMetaHandlers []remote.StreamingMetaHandler,
+		shortConn bool, payloadCodec remote.PayloadCodec) (bool, error)
+}
 
 func (kc *kClient) unaryLifecycle() remote.UnaryLifecycle {
 	if kc.opt.RemoteOpt == nil {
@@ -24,6 +34,32 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 	})
 	if !ok {
 		return nil, remote.ErrUnaryLifecycleProtocol
+	}
+	ringInvoker, hasRingInvoker := kc.opt.RemoteOpt.UnaryLifecycle.(unaryRingInvoker)
+	canInvokeRing := hasRingInvoker
+	if canInvokeRing {
+		metaBoundCount := 0
+		if len(kc.opt.MetaHandlers) > 0 {
+			metaBoundCount = 1
+		}
+		if len(kc.opt.RemoteOpt.Inbounds) < metaBoundCount || len(kc.opt.RemoteOpt.Outbounds) < metaBoundCount {
+			canInvokeRing = false
+		} else {
+			for _, ib := range kc.opt.RemoteOpt.Inbounds[metaBoundCount:] {
+				if any(ib) != any(kc.opt.RemoteOpt.UnaryLifecycle) {
+					canInvokeRing = false
+					break
+				}
+			}
+			if canInvokeRing {
+				for _, ob := range kc.opt.RemoteOpt.Outbounds[metaBoundCount:] {
+					if any(ob) != any(kc.opt.RemoteOpt.UnaryLifecycle) {
+						canInvokeRing = false
+						break
+					}
+				}
+			}
+		}
 	}
 	prepare := func(ctx context.Context, call *remote.UnaryCall) (context.Context, error) {
 		var err error
@@ -91,7 +127,7 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 		if err != nil {
 			return err
 		}
-		if actx := call.Attempt; actx != nil && call.Conn != nil && actx.Context.Done() != nil {
+		if actx := call.Attempt; actx != nil && call.Conn != nil && actx.ParentDone() != nil {
 			// Only an upper-level cancel needs the hook. A bare Background
 			// context has no Done channel; the attempt timer is already
 			// covered by the netpoll read timeout, so skip the hook cost.
@@ -134,6 +170,14 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 		prepareOnCaller := false
 		if p, ok := kc.opt.RemoteOpt.UnaryLifecycle.(remote.UnaryLifecyclePrepareOnCaller); ok {
 			prepareOnCaller = p.PrepareOnCaller()
+		}
+		if canInvokeRing {
+			shortConn := kc.opt.PoolCfg != nil && *kc.opt.PoolCfg == (connpool.IdleConfig{})
+			if handled, rerr := ringInvoker.InvokeRing(ctx, ri, call, kc.opt.RemoteOpt.Codec,
+				kc.opt.MetaHandlers, kc.opt.RemoteOpt.StreamingMetaHandlers,
+				shortConn, kc.opt.RemoteOpt.PayloadCodec); handled {
+				return rerr
+			}
 		}
 		cfg := rpcinfo.AsMutableRPCConfig(ri.Config())
 		prepareHere := prepareOnCaller || cfg == nil || !cfg.IsRPCTimeoutLocked()

@@ -298,6 +298,20 @@ func (c *defaultCodec) Name() string {
 	return "default"
 }
 
+// HasPayloadValidator reports whether outbound/inbound payload checksum
+// generation or validation is configured on this codec.
+func (c *defaultCodec) HasPayloadValidator() bool {
+	return c != nil && c.PayloadValidator != nil
+}
+
+// MaxPayloadSize reports the configured payload size limit in bytes (0 means unlimited).
+func (c *defaultCodec) MaxPayloadSize() int {
+	if c == nil {
+		return 0
+	}
+	return c.MaxSize
+}
+
 // encodeMetaAndPayloadWithPayloadValidator encodes payload and meta with checksum of the payload.
 func (c *defaultCodec) encodeMetaAndPayloadWithPayloadValidator(ctx context.Context, message remote.Message, out remote.ByteBuffer, me remote.MetaEncoder) (err error) {
 	writer := netpoll.NewLinkBuffer()

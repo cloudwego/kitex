@@ -90,6 +90,12 @@ func (cm *ConnWrapper) ReleaseConn(err error, ri rpcinfo.RPCInfo) {
 			} else {
 				cm.connPool.Put(cm.conn)
 			}
+		} else if keepConnOnError(err, ri) {
+			// The lifecycle proved the response was decoded completely (Thrift
+			// application exception or biz status); the connection is healthy.
+			// The sidecar keeps its upstream connection in this case, so
+			// proxyless must not tear down the direct connection.
+			cm.connPool.Put(cm.conn)
 		} else {
 			cm.connPool.Discard(cm.conn)
 		}
@@ -108,6 +114,25 @@ func newConnWrapper() interface{} {
 func (cm *ConnWrapper) zero() {
 	cm.connPool = nil
 	cm.conn = nil
+}
+
+// keepConnOnError reports whether an RPC error leaves the underlying
+// connection reusable. A Thrift application exception or a biz-status error
+// means the response frame was decoded completely; only transport-level
+// failures (timeouts, resets, EOF, mesh errors) invalidate the connection.
+func keepConnOnError(err error, ri rpcinfo.RPCInfo) bool {
+	if err == nil || ri == nil {
+		return false
+	}
+	if to := ri.To(); to != nil {
+		if _, ok := to.Tag(rpcinfo.ConnKeepTag); ok {
+			return true
+		}
+	}
+	if _, ok := kerrors.FromBizStatusError(err); ok {
+		return true
+	}
+	return false
 }
 
 func (cm *ConnWrapper) getConnWithPool(ctx context.Context, cp remote.ConnPool, d remote.Dialer,

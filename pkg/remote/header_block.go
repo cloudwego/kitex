@@ -26,26 +26,39 @@ type headerBlock struct {
 	count          int
 	used           bool
 	grown          bool
+	external       bool
 	pins           *headerBlockPins
 	shortKeysKnown bool
 	shortKeys      uint64
 }
 
 func (b *headerBlock) recycle() {
+	if b.external {
+		b.data, b.dataEnd, b.count, b.used, b.grown, b.external, b.shortKeysKnown = nil, 0, 0, false, false, false, false
+		return
+	}
 	if !b.grown {
 		return
 	}
 	b.grown = false
-	b.pins.release()
+	if b.pins != nil {
+		b.pins.release()
+	}
 	if len(b.data) > headerBlockRetainedSize {
 		b.data, b.used = nil, false
 		return
 	}
-	b.pins.pin(b.data)
+	if b.pins != nil {
+		b.pins.pin(b.data)
+	}
 }
 
 func (b *headerBlock) reset() {
 	b.shortKeysKnown = false
+	if b.external {
+		b.data, b.dataEnd, b.count, b.used, b.grown, b.external = nil, 0, 0, false, false, false
+		return
+	}
 	if !b.used {
 		return
 	}
@@ -83,7 +96,10 @@ func (b *headerBlock) grow(size int) bool {
 		copy(data[next-entries:], b.data[len(b.data)-entries:])
 		b.grown = true
 	}
-	b.pins.pin(data)
+	b.external = false
+	if b.pins != nil {
+		b.pins.pin(data)
+	}
 	b.data = data
 	return true
 }
@@ -200,4 +216,102 @@ func (a HeaderAccess) SetNativeMetadata(field int, value string) bool {
 	s.block.setMetadata(field, s.block.put(value), len(value))
 	s.block.seal()
 	return true
+}
+
+// BindArenaRequestBlock binds an externally owned (arena) buffer as the backing
+// storage of a shared header block with zero runtime.Pinner allocations.
+func (a HeaderAccess) BindArenaRequestBlock(buf []byte) bool {
+	ti, ok := a.info.(*transInfo)
+	if !ok || ti.shared == nil || len(buf) < headerBlockHeadSize {
+		return false
+	}
+	s := ti.shared
+	s.block.recycle()
+	if s.block.pins != nil {
+		s.block.pins.release()
+	}
+	s.reset()
+	copy(buf, headerBlockZero[:])
+	s.block.data = buf
+	s.block.dataEnd = headerBlockHeadSize
+	s.block.count = 0
+	s.block.used = false
+	s.block.grown = false
+	s.block.external = true
+	s.block.shortKeysKnown = false
+	s.block.shortKeys = 0
+	return true
+}
+
+// SealArenaRequestBlock seals the shared request header block and returns its
+// backing byte slice and whether it still resides directly in the bound arena.
+func (a HeaderAccess) SealArenaRequestBlock() ([]byte, bool) {
+	ti, ok := a.info.(*transInfo)
+	if !ok || ti.shared == nil {
+		return nil, false
+	}
+	s := ti.shared
+	s.sync()
+	if !s.block.external {
+		if !s.block.ensure(512) {
+			return nil, false
+		}
+	}
+	data := s.block.seal()
+	return data, data != nil && s.block.external
+}
+
+// BindArenaResponseBlock binds a C++-populated external header block for
+// zero-copy ReadMeta access without decoding TTHeader in Go.
+func (a HeaderAccess) BindArenaResponseBlock(buf []byte) bool {
+	ti, ok := a.info.(*transInfo)
+	if !ok || ti.shared == nil || len(buf) < headerBlockHeadSize {
+		return false
+	}
+	if binary.LittleEndian.Uint32(buf[0:]) != headerBlockVersion ||
+		binary.LittleEndian.Uint32(buf[4:]) != uint32(len(buf)) {
+		return false
+	}
+	dataEnd := int(binary.LittleEndian.Uint32(buf[8:]))
+	count := int(binary.LittleEndian.Uint32(buf[12:]))
+	if dataEnd < headerBlockHeadSize || count < 0 || dataEnd+count*headerBlockEntrySize > len(buf) {
+		return false
+	}
+	s := ti.shared
+	s.block.recycle()
+	if s.block.pins != nil {
+		s.block.pins.release()
+	}
+	s.block.data = buf
+	s.block.dataEnd = dataEnd
+	s.block.count = count
+	s.block.used = true
+	s.block.grown = false
+	s.block.external = true
+	s.block.shortKeysKnown = false
+	s.block.shortKeys = 0
+	s.intBatch = false
+	s.intBatchFailed = false
+	s.strIndex = nil
+	return true
+}
+
+// DetachArenaBlock releases any reference to an external arena buffer before
+// returning ownership of the slot back to the ring.
+func (a HeaderAccess) DetachArenaBlock() {
+	ti, ok := a.info.(*transInfo)
+	if !ok || ti.shared == nil {
+		return
+	}
+	s := ti.shared
+	if s.block.external {
+		s.block.data = nil
+		s.block.dataEnd = 0
+		s.block.count = 0
+		s.block.used = false
+		s.block.grown = false
+		s.block.external = false
+		s.block.shortKeysKnown = false
+		s.strIndex = nil
+	}
 }

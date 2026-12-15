@@ -26,6 +26,7 @@ type EndpointBasicInfo struct {
 // Tag names in EndpointInfo. Notice: These keys just be used for framework.
 const (
 	ConnResetTag     = "crrst"
+	ConnKeepTag      = "crkeep"
 	RetryTag         = "retry"
 	RetryLastCostTag = "last_cost"
 	RetryPrevInstTag = "prev_inst"

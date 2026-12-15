@@ -243,14 +243,56 @@ func (a HeaderAccess) MergeStringNew(values map[string]string) bool {
 	return true
 }
 
+// IntHeaderPair is an integer header for SetIntPairs.
+type IntHeaderPair struct {
+	ID    uint16
+	Value string
+}
+
+// SetIntPairs applies SetInt in order, including overwrites and duplicate IDs.
+// The shared block is synchronized once, with no callbacks during the batch.
+func (a HeaderAccess) SetIntPairs(pairs []IntHeaderPair) {
+	if len(pairs) == 0 {
+		return
+	}
+	ti, ok := a.info.(*transInfo)
+	if !ok || ti.shared == nil {
+		for _, p := range pairs {
+			a.SetInt(p.ID, p.Value)
+		}
+		return
+	}
+	s := ti.shared
+	s.beginIntBatch()
+	for _, p := range pairs {
+		if !s.addIntRaw(p.ID, p.Value) {
+			// Publish the successful prefix just as individual SetInt calls do.
+			s.endIntBatch()
+			s.block.seal()
+			panic(sharedHeaderFull)
+		}
+	}
+	if !s.endIntBatch() {
+		panic(sharedHeaderFull)
+	}
+}
+
 // HeaderPair is a pre-built string header for AppendStringPairs.
 type HeaderPair struct {
 	Key   string
 	Value string
 }
 
-// AppendStringPairs appends a pre-built slice of new string headers. It sizes
-// the block once, then appends without looking up existing entries.
+// AppendStringPairs appends a pre-built slice of string headers that are not
+// already present in the block. It sizes the block once and appends without
+// per-entry updates.
+//
+// The batch is atomic: special keys (GDPR token / secondary ACL token),
+// fixed-slot keys, keys already present (including deleted entries) and
+// duplicate keys inside the batch take the updating SetString path. An
+// over-capacity batch is rejected before anything is appended. A false return
+// therefore never leaves a partial append behind, so callers can safely fall
+// back to MergeString/SetString.
 func (a HeaderAccess) AppendStringPairs(pairs []HeaderPair) bool {
 	ti, ok := a.info.(*transInfo)
 	if !ok || ti.shared == nil {
@@ -258,18 +300,38 @@ func (a HeaderAccess) AppendStringPairs(pairs []HeaderPair) bool {
 	}
 	s := ti.shared
 	s.sync()
+	if len(pairs) > headerBlockMaxEntries-s.block.count {
+		return false
+	}
 	total := 0
-	for _, pair := range pairs {
+	for i, pair := range pairs {
+		if pair.Key == ttheader.GDPRToken || pair.Key == "RPC_TRANSIT_secondary-acl-token" ||
+			headerBlockStringSlot(pair.Key) >= 0 {
+			// These keys carry a metadata slot or may already exist; the
+			// updating path must be used instead of a blind append.
+			return false
+		}
+		if len(pair.Key) > 16<<20 || len(pair.Value) > 16<<20 {
+			return false
+		}
+		// A blind append of a key that is already in the block leaves a
+		// duplicate entry and find() keeps returning the old value. Detect it
+		// (including deleted entries) before appending anything, so the caller
+		// can fall back to the updating SetString path.
+		if s.find(false, 0, pair.Key) != nil {
+			return false
+		}
+		for j := 0; j < i; j++ {
+			if pairs[j].Key == pair.Key {
+				return false
+			}
+		}
 		total += len(pair.Key) + len(pair.Value) + headerBlockEntrySize
 	}
 	if !s.block.ensure(total) {
 		return false
 	}
 	for _, pair := range pairs {
-		if pair.Key == ttheader.GDPRToken || pair.Key == "RPC_TRANSIT_secondary-acl-token" {
-			s.block.seal()
-			return false
-		}
 		if !s.appendNew(false, 0, pair.Key, pair.Value) {
 			s.block.seal()
 			return false
@@ -644,4 +706,68 @@ func (ti *transInfo) decodeShared(ctx context.Context, in bufiox.Reader) (tthead
 		ti.shared.reset()
 	}
 	return p, err
+}
+
+// AppendForwardSnapshot appends the immutable, already deduplicated metainfo
+// entries directly into the request block. A conflict (including a tombstone)
+// leaves the block untouched for the caller's normal updating path.
+func (a HeaderAccess) AppendForwardSnapshot(snap *metainfo.ForwardMetaSnapshot) bool {
+	ti, ok := a.info.(*transInfo)
+	if !ok || ti.shared == nil || ti.shared.response {
+		return false
+	}
+	entries := snap.Entries()
+	if len(entries) == 0 {
+		return true
+	}
+	s := ti.shared
+	s.sync()
+	b := &s.block
+	if len(entries) > headerBlockMaxEntries-b.count {
+		return false
+	}
+	kind, _ := s.kinds()
+	// Native may have changed the block since the previous access. Only
+	// forward-prefixed strings can overlap this snapshot.
+	for i := 0; i < b.count; i++ {
+		e := s.entry(i)
+		if binary.LittleEndian.Uint16(e) != kind {
+			continue
+		}
+		key := s.span(e[8:])
+		if !strings.HasPrefix(key, metainfo.PrefixPersistent) && !strings.HasPrefix(key, metainfo.PrefixTransient) {
+			continue
+		}
+		for _, pair := range entries {
+			if pair.Key == key {
+				return false
+			}
+		}
+	}
+	total := len(entries) * headerBlockEntrySize
+	for _, pair := range entries {
+		if len(pair.Key) > 16<<20 || len(pair.Value) > 16<<20 {
+			return false
+		}
+		total += len(pair.Key) + len(pair.Value)
+		if total > headerBlockMaxSize {
+			return false
+		}
+	}
+	if !b.ensure(total) {
+		return false
+	}
+	// Count and total capacity were checked for the entire batch. Update
+	// fixed slots and request metadata in the same pass, then publish once.
+	for _, pair := range entries {
+		at, _ := b.append(kind, 0, 0, pair.Key, pair.Value, headerBlockStringSlot(pair.Key))
+		switch pair.Key {
+		case ttheader.GDPRToken:
+			b.setMetadata(15, at, len(pair.Value))
+		case "RPC_TRANSIT_secondary-acl-token":
+			b.setMetadata(16, at, len(pair.Value))
+		}
+	}
+	b.seal()
+	return true
 }

@@ -67,9 +67,20 @@ func (mi *metainfoClientHandler) OnReadStream(ctx context.Context) (context.Cont
 
 func (mi *metainfoClientHandler) WriteMeta(ctx context.Context, sendMsg remote.Message) (context.Context, error) {
 	if metainfo.HasMetaInfo(ctx) {
-		kvs := make(map[string]string)
-		metainfo.SaveMetaInfoToMap(ctx, kvs)
-		mergeMetaString(sendMsg, kvs)
+		// Reuse the request-scoped forward snapshot (shared with the Base
+		// handler) instead of walking the metainfo node again.
+		var snap *metainfo.ForwardMetaSnapshot
+		ctx, snap = metainfo.SnapshotForward(ctx)
+		if snap.Len() != 0 {
+			h := remote.Headers(sendMsg)
+			if !h.SharedFields() {
+				sendMsg.TransInfo().PutTransStrInfo(snap.Map())
+			} else if !h.AppendForwardSnapshot(snap) {
+				for _, entry := range snap.Entries() {
+					h.SetString(entry.Key, entry.Value)
+				}
+			}
+		}
 	}
 	return ctx, nil
 }

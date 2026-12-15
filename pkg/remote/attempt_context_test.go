@@ -133,3 +133,29 @@ func BenchmarkClientCallContext(b *testing.B) {
 		})
 	}
 }
+
+func TestAttemptContextCancelBeforeParentDeadline(t *testing.T) {
+	for _, timeout := range []time.Duration{0, time.Second} {
+		parent, cancel := context.WithTimeout(context.Background(), time.Minute)
+		a := NewAttemptContext(parent, nil, timeout)
+		a.Init()
+		done := a.Done()
+		called := make(chan struct{})
+		a.SetCancelHook(func() { close(called) })
+		cancel()
+		select {
+		case <-called:
+		case <-time.After(time.Second):
+			t.Fatal("cancel hook was not called")
+		}
+		select {
+		case <-done:
+		default:
+			t.Fatal("attempt was not canceled")
+		}
+		if a.Err() != context.Canceled {
+			t.Fatal(a.Err())
+		}
+		a.Close()
+	}
+}

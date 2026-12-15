@@ -23,6 +23,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cloudwego/gopkg/protocol/thrift"
+
 	"github.com/cloudwego/kitex/pkg/kerrors"
 	"github.com/cloudwego/kitex/pkg/remote"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
@@ -141,6 +143,11 @@ func (c *client) Recv(ctx context.Context, ri rpcinfo.RPCInfo, resp remote.Messa
 			err = call.FinishClient(ctx, err)
 			if err == nil {
 				ctx, err = c.transHdlr.OnMessage(ctx, nil, resp)
+			} else if isApplicationException(resp, err) {
+				// A legal TApplicationException is a decoded business failure:
+				// run OnMessage exactly once so its response metadata is
+				// delivered, but keep the original exception as the outcome.
+				ctx, _ = c.transHdlr.OnMessage(ctx, nil, resp)
 			}
 		} else {
 			c.transHdlr.OnMessage(ctx, nil, resp)
@@ -160,4 +167,15 @@ func (c *client) Recv(ctx context.Context, ri rpcinfo.RPCInfo, resp remote.Messa
 	c.connManager.ReleaseConn(err, ri)
 	c.connManager = nil
 	return err
+}
+
+// isApplicationException reports whether err is a legal TApplicationException
+// carried by resp. Only then may OnMessage run on an error path; transport,
+// protocol and timeout errors must not deliver response metadata.
+func isApplicationException(resp remote.Message, err error) bool {
+	if resp == nil || resp.MessageType() != remote.Exception {
+		return false
+	}
+	var appErr *thrift.ApplicationException
+	return errors.As(err, &appErr)
 }

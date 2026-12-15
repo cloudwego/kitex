@@ -284,32 +284,14 @@ type timeoutContext struct {
 	err error
 }
 
-// runWithoutWorker executes ep on the calling goroutine and enforces the
-// deadline with a timer that cancels the attempt context, instead of handing
-// the task to a timeout worker. The attempt context already carries the
-// deadline; timeout, parent cancellation and panic keep the RunTask
-// contract: when the deadline or the parent context fires, the returned
-// error equals the returned context's Err(), so callers can map it to
-// ErrRPCTimeout exactly as they do for pooled tasks.
+// runWithoutWorker executes the prepared attempt on the caller. The
+// lifecycle owns its deadline timer, including the time spent preparing.
+// Preserve the pooled path's error mapping and panic recovery.
 func runWithoutWorker(ctx context.Context, actx *remote.AttemptContext,
 	req, resp any, ep endpoint.Endpoint,
 ) (context.Context, error) {
 	tc := actx
-	tc.Init()
 	defer tc.Cancel(context.Canceled)
-	if dl, ok := tc.Deadline(); ok {
-		d := time.Until(dl)
-		if d <= 0 {
-			// Do not return before ep: the endpoint owns finish/recycle, and a
-			// prepared attempt must finish exactly once even when the deadline
-			// expired while prepare was running.
-			tc.Cancel(context.DeadlineExceeded)
-		} else {
-			tm := time.AfterFunc(d, func() { tc.Cancel(context.DeadlineExceeded) })
-			defer tm.Stop()
-		}
-	}
-	// Parent cancellation is propagated by AttemptContext from creation.
 	err := func() (err error) {
 		defer func() {
 			if panicInfo := recover(); panicInfo != nil {
