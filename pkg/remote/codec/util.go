@@ -78,15 +78,17 @@ func SetOrCheckSeqID(seqID int32, message remote.Message) error {
 		} else {
 			return errors.New("the interface Invocation doesn't implement InvocationSetter")
 		}
-	case remote.Reply:
+	case remote.Reply, remote.Exception:
+		// Proxies can synthesize exceptions without an upstream sequence.
+		// Nonzero payload sequences always identify a particular request.
+		if message.MessageType() == remote.Exception && seqID == 0 {
+			return nil
+		}
 		expectSeqID := message.RPCInfo().Invocation().SeqID()
 		if expectSeqID != seqID {
 			methodName := message.RPCInfo().Invocation().MethodName()
 			return remote.NewTransErrorWithMsg(remote.BadSequenceID, fmt.Sprintf("method[%s] out of order sequence response, expect[%d], receive[%d]", methodName, expectSeqID, seqID))
 		}
-	case remote.Exception:
-		// don't check, proxy may build Exception with seqID = 0
-		// thrift 0.13 check seqID for Exception but thrift 0.9.2 doesn't check
 	}
 	return nil
 }

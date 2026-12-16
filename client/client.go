@@ -318,7 +318,7 @@ func (kc *kClient) initMiddlewares(ctx context.Context) (mw middleware) {
 		}
 		mw.mws = append(mw.mws, newProxyMW(kc.opt.Proxy))
 	}
-	mw.mws = append(mw.mws, newIOErrorHandleMW(kc.opt.ErrHandle))
+	mw.mws = append(mw.mws, newIOErrorHandleMW(kc.opt.ErrHandle, kc.unaryLifecycle() != nil))
 
 	// 2. unary middlewares
 	mw.uMws = append(mw.uMws, kc.opt.CBSuite.ServiceCBMW().ToUnaryMiddleware())
@@ -537,14 +537,19 @@ func (kc *kClient) invokeHandleEndpoint() (endpoint.Endpoint, error) {
 	return func(ctx context.Context, req, resp interface{}) (err error) {
 		var sendMsg remote.Message
 		var recvMsg remote.Message
+		ri := rpcinfo.GetRPCInfo(ctx)
 		defer func() {
 			remote.RecycleMessage(sendMsg)
 			// Notice, recycle and decode may race if decode exec in another goroutine.
 			// No race now, it is ok to recycle. Or recvMsg recycle depend on recv err
 			remote.RecycleMessage(recvMsg)
+			if p := recover(); p != nil {
+				if !remote.IsUnaryThrift(ri) {
+					panic(p)
+				}
+				err = kerrors.NewUnaryHandlerError(rpcinfo.ClientPanicToErr(ctx, p, ri, false))
+			}
 		}()
-		ri := rpcinfo.GetRPCInfo(ctx)
-
 		cli, err := remotecli.NewClient(ctx, ri, transPipl, kc.opt.RemoteOpt)
 		if err != nil {
 			return

@@ -25,7 +25,6 @@ import (
 
 	"github.com/cloudwego/kitex/pkg/klog"
 	"github.com/cloudwego/kitex/pkg/remote"
-	"github.com/cloudwego/kitex/pkg/remote/codec/perrors"
 )
 
 const marshalThriftBufferSize = 1024
@@ -74,16 +73,32 @@ func (c thriftCodec) marshalThriftData(ctx context.Context, data interface{}) ([
 	return nil, errEncodeMismatchMsgType
 }
 
-func unmarshalThriftException(in bufiox.Reader) error {
-	d := thrift.NewSkipDecoder(in)
-	defer d.Release()
-	b, err := d.Next(thrift.STRUCT)
+func checkThriftSize(consumed, expected int) error {
+	if consumed != expected {
+		return remote.NewTransErrorWithMsg(remote.ProtocolError, fmt.Sprintf("Thrift response body consumed %d of %d bytes", consumed, expected))
+	}
+	return nil
+}
+
+func unmarshalThriftException(in bufiox.Reader, dataLen int) error {
+	var b []byte
+	var err error
+	if dataLen > 0 {
+		// Bound the exception to this response, even if the body lacks STOP.
+		b, err = in.Next(dataLen)
+	} else {
+		b, err = skipThriftStruct(in)
+	}
 	if err != nil {
-		return err
+		return remote.NewTransError(remote.ProtocolError, err)
 	}
 	ex := thrift.NewApplicationException(thrift.UNKNOWN_APPLICATION_EXCEPTION, "")
-	if _, err := ex.FastRead(b); err != nil {
-		return perrors.NewProtocolErrorWithErrMsg(err, fmt.Sprintf("thrift unmarshal Exception failed: %s", err.Error()))
+	n, err := ex.FastRead(b)
+	if err != nil {
+		return remote.NewTransError(remote.ProtocolError, err)
+	}
+	if err = checkThriftSize(n, len(b)); err != nil {
+		return err
 	}
 	return remote.NewTransError(ex.TypeId(), ex)
 }
@@ -104,23 +119,27 @@ func UnmarshalThriftData(ctx context.Context, codec remote.PayloadCodec, method 
 // unmarshalThriftData only decodes the data (after methodName, msgType and seqId)
 // method is only used for generic calls
 func (c thriftCodec) unmarshalThriftData(ctx context.Context, trans bufiox.Reader, data interface{}, dataLen int) error {
+	return c.decodeThriftData(ctx, trans, data, dataLen, false)
+}
+
+func (c thriftCodec) decodeThriftData(ctx context.Context, trans bufiox.Reader, data interface{}, dataLen int, checkSize bool) error {
 	dataLenOK := c.IsDataLenDeterministic(dataLen)
 	typecodec := getTypeCodec(data)
 	if dataLenOK && c.IsSet(FrugalRead) && typecodec.Frugal {
-		return frugalUnmarshal(trans, data, dataLen)
+		return frugalUnmarshal(trans, data, dataLen, checkSize)
 	}
 	if dataLenOK && c.IsSet(FastRead) && typecodec.FastCodec {
-		return fastUnmarshal(trans, data, dataLen)
+		return fastUnmarshal(trans, data, dataLen, checkSize)
 	}
 	if typecodec.Apache {
 		return apacheUnmarshal(trans, data)
 	}
 	// try fallback to fastcodec or frugal even though CodecType=Basic or EnableSkipDecoder not set
 	if typecodec.FastCodec {
-		return fastUnmarshal(trans, data, dataLen)
+		return fastUnmarshal(trans, data, dataLen, checkSize)
 	}
 	if typecodec.Frugal {
-		return frugalUnmarshal(trans, data, dataLen)
+		return frugalUnmarshal(trans, data, dataLen, checkSize)
 	}
 	klog.CtxErrorf(ctx, "KITEX: decode failed, msg type not match with thriftCodec, data type: %T", data)
 	return errDecodeMismatchMsgType

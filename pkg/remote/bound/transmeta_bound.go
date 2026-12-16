@@ -40,12 +40,16 @@ func (h *transMetaHandler) Write(ctx context.Context, conn net.Conn, sendMsg rem
 	if c := remote.UnaryCallFromContext(ctx); c != nil && c.MetaPrepared && sendMsg.RPCRole() == remote.Client {
 		return ctx, nil
 	}
+	base := ctx
 	var err error
 	for _, hdlr := range h.mhs {
 		ctx, err = hdlr.WriteMeta(ctx, sendMsg)
 		if err != nil {
 			return ctx, err
 		}
+	}
+	if sendMsg.RPCRole() == remote.Client && remote.IsUnaryThrift(sendMsg.RPCInfo()) {
+		ctx = remote.WithUnaryMetaValues(base, ctx)
 	}
 	return ctx, nil
 }

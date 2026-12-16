@@ -19,7 +19,11 @@ package remotecli
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/golang/mock/gomock"
@@ -284,6 +288,59 @@ func TestRecv(t *testing.T) {
 	test.Assert(t, err == readErr, err)
 }
 
+type slotRecorder struct {
+	decisions []bool
+}
+
+func (s *slotRecorder) Finish(reuse bool) { s.decisions = append(s.decisions, reuse) }
+
+func TestRecvFinishesSlotOnce(t *testing.T) {
+	for _, mode := range []string{"ok", "reset", "error", "panic"} {
+		t.Run(mode, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			ri := newMockRPCInfo(utils.NewNetAddr("tcp", "to"))
+			msg := remote.NewMessage(nil, ri, remote.Reply, remote.Client)
+			defer remote.RecycleMessage(msg)
+			call := remote.NewUnaryCall(nil)
+			ctx := remote.WithUnaryCall(context.Background(), call)
+			slot := &slotRecorder{}
+			call.PendingReuse = slot
+			handler := mocksremote.NewMockClientTransHandler(ctrl)
+			handler.EXPECT().Read(ctx, nil, msg).Return(ctx, nil)
+			handler.EXPECT().OnMessage(ctx, nil, msg).DoAndReturn(func(ctx context.Context, _, _ remote.Message) (context.Context, error) {
+				if len(slot.decisions) != 0 {
+					t.Fatal("slot released before OnMessage")
+				}
+				switch mode {
+				case "panic":
+					panic("handler")
+				case "error":
+					return ctx, errors.New("handler")
+				case "reset":
+					remoteinfo.AsRemoteInfo(ri.To()).ForceSetTag(rpcinfo.ConnResetTag, "1")
+				}
+				return ctx, nil
+			})
+			func() {
+				defer call.Recycle()
+				defer func() {
+					if p := recover(); (mode == "panic" && p != "handler") || (mode != "panic" && p != nil) {
+						t.Fatalf("unexpected panic result: %v", p)
+					}
+				}()
+				c := client{transHdlr: handler}
+				err := c.Recv(ctx, ri, msg)
+				if (err != nil) != (mode == "error") {
+					t.Fatalf("Recv: %v", err)
+				}
+			}()
+			if len(slot.decisions) != 1 || slot.decisions[0] != (mode == "ok") {
+				t.Fatalf("slot release decisions: %v", slot.decisions)
+			}
+		})
+	}
+}
+
 // TestRecvOneWay test recv own way msg
 func TestRecvOneWay(t *testing.T) {
 	ctrl := gomock.NewController(t)
@@ -338,4 +395,190 @@ func TestRecycle(t *testing.T) {
 	test.Assert(t, afterCli.transHdlr == nil)
 	test.Assert(t, afterCli.conn == nil)
 	test.Assert(t, afterCli.connManager == nil)
+}
+
+// TestRecvOnMessageClassification pins the OnMessage error mapping: a
+// fully decoded response whose metadata phase fails with an ordinary error or a
+// handler-owned cancel/deadline becomes a non-retryable internal exception, a
+// BizStatusError is published on the invocation and returned as a success, and
+// only a genuinely finished attempt passes its context error through.
+func TestRecvOnMessageClassification(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	addr := utils.NewNetAddr("tcp", "to")
+	bizErr := kerrors.NewBizStatusError(731, "business failure")
+
+	run := func(t *testing.T, attemptErr, onMessageErr error, presetBiz kerrors.BizStatusErrorIface) (error, rpcinfo.RPCInfo) {
+		t.Helper()
+		ri := newMockRPCInfo(addr)
+		if presetBiz != nil {
+			if setter, ok := ri.Invocation().(rpcinfo.InvocationSetter); ok {
+				setter.SetBizStatusErr(presetBiz)
+			}
+		}
+		msg := remote.NewMessage(nil, ri, remote.Reply, remote.Client)
+		defer remote.RecycleMessage(msg)
+		call := remote.NewUnaryCall(nil)
+		defer call.Recycle()
+		if attemptErr != nil {
+			actx := remote.NewAttemptContext(context.Background(), call, 0)
+			actx.Cancel(attemptErr)
+			defer actx.Close()
+		}
+		ctx := remote.WithUnaryCall(context.Background(), call)
+
+		hdlr := mocksremote.NewMockClientTransHandler(ctrl)
+		hdlr.EXPECT().Read(gomock.Any(), gomock.Any(), msg).Return(ctx, nil)
+		hdlr.EXPECT().OnMessage(gomock.Any(), gomock.Any(), msg).Return(ctx, onMessageErr)
+
+		cli, err := NewClient(ctx, ri, hdlr, newMockOption(ctrl, addr))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = cli.Recv(ctx, ri, msg)
+		cli.Recycle()
+		return err, ri
+	}
+
+	internal := func(t *testing.T, name string, err error) {
+		t.Helper()
+		if !errors.Is(err, kerrors.ErrInternalException) {
+			t.Fatalf("%s: Recv error = %v, want internal", name, err)
+		}
+		if errors.Is(err, kerrors.ErrRPCTimeout) || errors.Is(err, kerrors.ErrCanceledByBusiness) {
+			t.Fatalf("%s: Recv error = %v, must not look like a timeout", name, err)
+		}
+	}
+
+	t.Run("ordinary", func(t *testing.T) {
+		err, _ := run(t, nil, errors.New("metadata failed"), nil)
+		internal(t, "ordinary", err)
+	})
+	t.Run("biz", func(t *testing.T) {
+		err, ri := run(t, nil, bizErr, nil)
+		if err != nil {
+			t.Fatalf("BizStatusError must be delivered via the invocation, got %v", err)
+		}
+		if got := ri.Invocation().BizStatusErr(); got != bizErr {
+			t.Fatalf("invocation biz status = %v, want %v", got, bizErr)
+		}
+	})
+	t.Run("biz does not override the server status", func(t *testing.T) {
+		err, ri := run(t, nil, kerrors.NewBizStatusError(733, "handler"), bizErr)
+		if err != nil {
+			t.Fatalf("BizStatusError must be delivered via the invocation, got %v", err)
+		}
+		if got := ri.Invocation().BizStatusErr(); got != bizErr {
+			t.Fatalf("invocation biz status = %v, want the server %v", got, bizErr)
+		}
+	})
+	t.Run("handler canceled", func(t *testing.T) {
+		err, _ := run(t, nil, context.Canceled, nil)
+		internal(t, "handler canceled", err)
+	})
+	t.Run("handler deadline", func(t *testing.T) {
+		err, _ := run(t, nil, context.DeadlineExceeded, nil)
+		internal(t, "handler deadline", err)
+	})
+	t.Run("handler rpc timeout", func(t *testing.T) {
+		err, _ := run(t, nil, kerrors.ErrRPCTimeout.WithCause(context.DeadlineExceeded), nil)
+		internal(t, "handler rpc timeout", err)
+	})
+	t.Run("handler retry error", func(t *testing.T) {
+		err, _ := run(t, nil, kerrors.ErrRetry.WithCause(errors.New("inner retry")), nil)
+		internal(t, "handler retry error", err)
+		if errors.Is(err, kerrors.ErrRetry) {
+			t.Fatalf("inner ErrRetry leaked through the internal wrapper: %v", err)
+		}
+	})
+	t.Run("handler nested retry error", func(t *testing.T) {
+		err, _ := run(t, nil, fmt.Errorf("wrap: %w", kerrors.ErrRetry), nil)
+		internal(t, "handler nested retry error", err)
+		if errors.Is(err, kerrors.ErrRetry) {
+			t.Fatalf("nested ErrRetry leaked through the internal wrapper: %v", err)
+		}
+	})
+	t.Run("attempt canceled", func(t *testing.T) {
+		err, _ := run(t, context.Canceled, context.Canceled, nil)
+		if !errors.Is(err, context.Canceled) || errors.Is(err, kerrors.ErrInternalException) {
+			t.Fatalf("attempt cancel = %v, want the real context.Canceled", err)
+		}
+	})
+	t.Run("attempt deadline", func(t *testing.T) {
+		err, _ := run(t, context.DeadlineExceeded, context.DeadlineExceeded, nil)
+		if !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, kerrors.ErrInternalException) {
+			t.Fatalf("attempt deadline = %v, want the real context.DeadlineExceeded", err)
+		}
+	})
+}
+
+type metaTimeoutErr struct{}
+
+func (metaTimeoutErr) Error() string   { return "meta synthetic timeout" }
+func (metaTimeoutErr) Timeout() bool   { return true }
+func (metaTimeoutErr) Temporary() bool { return true }
+
+// TestInternalMetaErrorContextChain pins the context chain: a custom ReadMeta returning a
+// context/deadline or Timeout() bool error is wrapped as an internal failure
+// whose cause chain no longer matches the original context sentinels, so a
+// custom ErrorRetryWithCtx cannot re-deliver a request the server answered.
+func TestInternalMetaErrorContextChain(t *testing.T) {
+	cases := []struct {
+		name string
+		in   error
+	}{
+		{"connection", kerrors.ErrGetConnection},
+		{"wrapped connection", fmt.Errorf("meta: %w", kerrors.ErrGetConnection)},
+		{"wrapped EOF", fmt.Errorf("meta: %w", io.EOF)},
+		{"unexpected EOF", io.ErrUnexpectedEOF},
+		{"closed connection", net.ErrClosed},
+		{"deadline", context.DeadlineExceeded},
+		{"wrapped deadline", fmt.Errorf("meta: %w", context.DeadlineExceeded)},
+		{"canceled", context.Canceled},
+		{"wrapped canceled", fmt.Errorf("meta: %w", context.Canceled)},
+		{"timeout method", metaTimeoutErr{}},
+		{"wrapped timeout method", fmt.Errorf("meta: %w", metaTimeoutErr{})},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := internalMetaError(tc.in)
+			if !errors.Is(err, kerrors.ErrInternalException) {
+				t.Fatalf("%v mapped to %v, want internal", tc.in, err)
+			}
+			if os.IsTimeout(err) {
+				t.Fatalf("%v still matches os.IsTimeout", tc.in)
+			}
+			var ne net.Error
+			if errors.As(err, &ne) {
+				t.Fatalf("%v still exposes a net.Error", tc.in)
+			}
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				t.Fatalf("%v still matches a context sentinel", tc.in)
+			}
+			if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrUnexpectedEOF) {
+				t.Fatalf("%v still matches a transport sentinel", tc.in)
+			}
+			if kerrors.IsTimeoutError(err) {
+				t.Fatalf("%v still looks like a retryable timeout", tc.in)
+			}
+			if errors.Is(err, tc.in) {
+				t.Fatalf("%v kept its original cause in the chain", tc.in)
+			}
+			if !strings.Contains(err.Error(), tc.in.Error()) {
+				t.Fatalf("%v lost its diagnostic text: %v", tc.in, err)
+			}
+		})
+	}
+
+	// A plain handler error keeps its cause (existing behavior) and stays
+	// non-retryable.
+	plain := errors.New("read meta failed")
+	err := internalMetaError(plain)
+	if !errors.Is(err, kerrors.ErrInternalException) {
+		t.Fatalf("plain error mapped to %v, want internal", err)
+	}
+	if !errors.Is(err, plain) {
+		t.Fatal("plain handler error lost its cause")
+	}
 }

@@ -207,6 +207,11 @@ func (c *defaultCodec) DecodeMeta(ctx context.Context, message remote.Message, i
 		if err = ttHeaderCodec.decode(ctx, message, in); err != nil {
 			return err
 		}
+		// Stream-backed buffers would otherwise wait for the next frame
+		// even though this TTHeader response is already complete.
+		if message.RPCRole() == remote.Client && message.PayloadLen() < 2*Size32 {
+			return perrors.NewProtocolErrorWithMsg("TTHeader response too short to identify its payload")
+		}
 		if flagBuf, err = in.Peek(2 * Size32); err != nil {
 			return perrors.NewProtocolErrorWithErrMsg(err, fmt.Sprintf("ttheader read payload first 8 byte failed: %s", err.Error()))
 		}
@@ -225,14 +230,32 @@ func (c *defaultCodec) DecodeMeta(ctx context.Context, message remote.Message, i
 			return perrors.NewProtocolErrorWithErrMsg(err, fmt.Sprintf("meshHeader read payload first 8 byte failed: %s", err.Error()))
 		}
 	}
-	if err = checkPayload(flagBuf, message, in, isTTHeader, c.MaxSize); err != nil {
+	// A Thrift frame nested inside TTHeader has two independent lengths.
+	// Do not read past the outer response, wait for another frame, or
+	// publish metadata from a partially consumed response.
+	if isTTHeader && message.RPCRole() == remote.Client && isThriftFramedBinary(flagBuf) && !isThriftBinary(flagBuf) {
+		n := binary.BigEndian.Uint32(flagBuf)
+		if n == 0 || int(n) != message.PayloadLen()-Size32 {
+			return remote.NewTransErrorWithMsg(remote.ProtocolError, "inconsistent TTHeader and Thrift frame lengths")
+		}
+	}
+	call := remote.UnaryCallFromContext(ctx)
+	replaceProtocol := call != nil && message.RPCRole() == remote.Client && call.DeclaredProtocol != 0
+	if err = checkPayload(flagBuf, message, in, isTTHeader, c.MaxSize, replaceProtocol); err != nil {
 		return err
 	}
-	if call := remote.UnaryCallFromContext(ctx); call != nil {
+	if call != nil {
 		framed := isThriftFramedBinary(flagBuf) || isProtobufKitex(flagBuf)
 		if message.RPCRole() == remote.Server {
 			call.RequestWire.Framed = framed
 		} else {
+			if !isTTHeader {
+				// A bare reply echoes the request sequence and flags. Payload
+				// decoding still validates the sequence carried by Thrift.
+				call.ResponseWire.SeqID = call.RequestWire.SeqID
+				call.ResponseWire.Flags = call.RequestWire.Flags
+				call.ResponseWire.ProtocolID = uint16(getProtocolID(message.RPCInfo().Config().PayloadCodec()))
+			}
 			call.ResponseWire.Framed = framed
 		}
 	}
@@ -273,7 +296,12 @@ func (c *defaultCodec) DecodePayload(ctx context.Context, message remote.Message
 	if err != nil {
 		return err
 	}
-	if err = pCodec.Unmarshal(ctx, message, in); err != nil {
+	err = pCodec.Unmarshal(ctx, message, in)
+	if message.RPCRole() == remote.Client && (err == nil || remote.IsThriftApplicationException(message, err)) &&
+		ctx.Err() == nil {
+		fillBasicInfoOfTTHeader(message)
+	}
+	if err != nil {
 		return err
 	}
 	if message.PayloadLen() == 0 {
@@ -426,7 +454,7 @@ func isThriftFramedBinary(flagBuf []byte) bool {
 	return binary.BigEndian.Uint32(flagBuf[Size32:])&MagicMask == ThriftV1Magic
 }
 
-func checkPayload(flagBuf []byte, message remote.Message, in remote.ByteBuffer, isTTHeader bool, maxPayloadSize int) error {
+func checkPayload(flagBuf []byte, message remote.Message, in remote.ByteBuffer, isTTHeader bool, maxPayloadSize int, replaceProtocol bool) error {
 	var transProto transport.Protocol
 	var codecType serviceinfo.PayloadCodec
 	if isThriftBinary(flagBuf) {
@@ -472,6 +500,17 @@ func checkPayload(flagBuf []byte, message remote.Message, in remote.ByteBuffer, 
 	}
 	cfg := rpcinfo.AsMutableRPCConfig(message.RPCInfo().Config())
 	if cfg != nil {
+		// Non-zero protocol bits are additive. Replace the request bits only
+		// after the reply's magic, framing and payload size are valid.
+		// Ordinary Thrift clients (including SHMIPC) also need the actual
+		// reply framing. Preserve protocol bits owned by other transports.
+		if !replaceProtocol && codecType == serviceinfo.Thrift && message.RPCRole() == remote.Client &&
+			message.MessageType() == remote.Reply {
+			replaceProtocol = message.RPCInfo().Config().TransportProtocol()&^transport.TTHeaderFramed == 0
+		}
+		if replaceProtocol {
+			_ = cfg.SetTransportProtocol(transport.PurePayload)
+		}
 		cfg.SetTransportProtocol(transProto)
 		cfg.SetPayloadCodec(codecType)
 	}

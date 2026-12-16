@@ -18,11 +18,8 @@ package trans
 
 import (
 	"context"
-	"errors"
 	"net"
 	"time"
-
-	"github.com/cloudwego/gopkg/protocol/thrift"
 
 	"github.com/cloudwego/kitex/pkg/kerrors"
 	"github.com/cloudwego/kitex/pkg/klog"
@@ -59,6 +56,9 @@ func (t *cliTransHandler) Write(ctx context.Context, conn net.Conn, sendMsg remo
 		rpcinfo.Record(ctx, sendMsg.RPCInfo(), stats.WriteFinish, err)
 	}()
 
+	if err = ctx.Err(); err != nil {
+		return ctx, err
+	}
 	bufWriter = t.ext.NewWriteByteBuffer(ctx, conn, sendMsg)
 	sendMsg.SetPayloadCodec(t.opt.PayloadCodec)
 	err = t.codec.Encode(ctx, sendMsg, bufWriter)
@@ -66,7 +66,16 @@ func (t *cliTransHandler) Write(ctx context.Context, conn net.Conn, sendMsg remo
 		return ctx, err
 	}
 	if call := remote.UnaryCallFromContext(ctx); call != nil {
-		call.WriteStart = time.Now()
+		now := time.Now()
+		if call.Attempt != nil {
+			if err = call.Attempt.CheckBeforeSend(now); err != nil {
+				return ctx, err
+			}
+		}
+		call.WriteStart = now
+	} else if err = ctx.Err(); err != nil {
+		// An ordinary timeout worker may outlive the caller during encoding.
+		return ctx, err
 	}
 	return ctx, bufWriter.Flush()
 }
@@ -78,7 +87,10 @@ func (t *cliTransHandler) Read(ctx context.Context, conn net.Conn, recvMsg remot
 	defer func() {
 		if call := remote.UnaryCallFromContext(ctx); call != nil {
 			if p := recover(); p != nil {
-				err = rpcinfo.ClientPanicToErr(ctx, p, recvMsg.RPCInfo(), false)
+				// A panic inside the response path already consumed the reply;
+				// report it as internal so the default error handler cannot
+				// classify it as a retryable network failure (119).
+				err = kerrors.NewUnaryHandlerError(rpcinfo.ClientPanicToErr(ctx, p, recvMsg.RPCInfo(), false))
 				nctx = ctx
 			}
 			call.ReadEnd = time.Now()
@@ -92,13 +104,14 @@ func (t *cliTransHandler) Read(ctx context.Context, conn net.Conn, recvMsg remot
 			}
 			if err != nil {
 				call.FailureStage = remote.UnaryFailureReceive
-				var application *thrift.ApplicationException
-				if recvMsg.MessageType() == remote.Exception && errors.As(err, &application) {
+				if remote.IsThriftApplicationException(recvMsg, err) {
 					call.FailureStage = remote.UnaryFailureBusiness
 				}
 			}
 			err = call.FinishClient(ctx, err)
-			remote.RefreshUnaryRPCInfo(recvMsg, conn)
+			if err == nil || remote.IsThriftApplicationException(recvMsg, err) {
+				remote.RefreshUnaryRPCInfo(recvMsg, conn)
+			}
 		}
 		t.ext.ReleaseBuffer(bufReader, err)
 		rpcinfo.Record(ctx, recvMsg.RPCInfo(), stats.ReadFinish, err)

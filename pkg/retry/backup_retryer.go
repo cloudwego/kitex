@@ -27,6 +27,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cloudwego/kitex/internal/backward"
 	"github.com/cloudwego/kitex/pkg/circuitbreak"
 	"github.com/cloudwego/kitex/pkg/gofunc"
 	"github.com/cloudwego/kitex/pkg/kerrors"
@@ -55,6 +56,7 @@ type backupRetryer struct {
 }
 
 type resultWrapper struct {
+	ctx  context.Context
 	ri   rpcinfo.RPCInfo
 	resp interface{}
 	err  error
@@ -119,6 +121,7 @@ func (r *backupRetryer) Do(ctx context.Context, rpcCall RPCCallFunc, firstRI rpc
 				if atomic.LoadInt32(&abort) == 1 {
 					return
 				}
+				attemptCtx := backward.Fork(ctx)
 				var (
 					e       error
 					cRI     rpcinfo.RPCInfo
@@ -128,7 +131,7 @@ func (r *backupRetryer) Do(ctx context.Context, rpcCall RPCCallFunc, firstRI rpc
 					if panicInfo := recover(); panicInfo != nil {
 						e = panicToErr(ctx, panicInfo, firstRI)
 					}
-					done <- resultWrapper{ri: cRI, resp: curResp, err: e}
+					done <- resultWrapper{ctx: attemptCtx, ri: cRI, resp: curResp, err: e}
 				}()
 				ct := atomic.AddInt32(&callTimes, 1)
 				callStart := time.Now()
@@ -136,7 +139,7 @@ func (r *backupRetryer) Do(ctx context.Context, rpcCall RPCCallFunc, firstRI rpc
 					// record stat before call since requests may be slow, making the limiter more accurate
 					recordRetryStat(cbKey, r.cbContainer.cbPanel, ct)
 				}
-				cRI, e = rpcCall(ctx, r, req, curResp)
+				cRI, e = rpcCall(attemptCtx, r, req, curResp)
 				recordCost(ct, callStart, &recordCostDoing, &callCosts, &abort, e)
 				if !r.cbContainer.enablePercentageLimit && r.cbContainer.cbStat {
 					circuitbreak.RecordStat(ctx, req, nil, e, cbKey, r.cbContainer.cbCtl, r.cbContainer.cbPanel)
@@ -150,6 +153,7 @@ func (r *backupRetryer) Do(ctx context.Context, rpcCall RPCCallFunc, firstRI rpc
 				timer.Reset(retryDelay)
 			}
 		case res := <-done:
+			backward.Publish(res.ctx)
 			shallowCopyResults(res.resp, resp)
 			atomic.StoreInt32(&abort, 1)
 			recordRetryInfo(res.ri, atomic.LoadInt32(&callTimes), callCosts.String())

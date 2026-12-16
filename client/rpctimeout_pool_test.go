@@ -76,6 +76,36 @@ func BenchmarkTimeoutPool(b *testing.B) {
 }
 
 func TestTask(t *testing.T) {
+	t.Run("parent deadline keeps its cause", func(t *testing.T) {
+		cause := errors.New("parent deadline")
+		parent, cancel := context.WithTimeoutCause(context.Background(), 30*time.Millisecond, cause)
+		defer cancel()
+		deadline, _ := parent.Deadline()
+		seen := make(chan error, 1)
+		task := newTimeoutTask(parent, time.Second, nil, nil, func(ctx context.Context, _, _ any) error {
+			<-ctx.Done()
+			seen <- context.Cause(ctx)
+			return ctx.Err()
+		})
+		if dl, ok := task.ctx.Deadline(); !ok || !dl.Equal(deadline) || !task.timerDeadline.After(dl) {
+			t.Fatalf("parent=%v reported=%v alarm=%v", deadline, dl, task.timerDeadline)
+		}
+		go task.Run()
+		_, err := task.Wait()
+		if got := <-seen; got != cause || err != context.DeadlineExceeded {
+			t.Fatalf("cause=%v err=%v", got, err)
+		}
+	})
+
+	t.Run("RPC budget remains independent", func(t *testing.T) {
+		parent, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		ctx, alarm := newTimeoutContext(parent, time.Second)
+		if dl, ok := ctx.Deadline(); !ok || !dl.Equal(alarm) || time.Until(dl) > time.Second {
+			t.Fatalf("reported=%v alarm=%v", dl, alarm)
+		}
+	})
+
 	t.Run("ReturnErr", func(t *testing.T) {
 		returnErr := errors.New("ep error")
 		ctx := context.Background()
@@ -146,4 +176,58 @@ func TestTask(t *testing.T) {
 		test.Assert(t, err != nil && strings.Contains(err.Error(), "testpanic"), err)
 		test.Assert(t, ctx.Err() == context.Canceled, ctx.Err())
 	})
+}
+
+func TestWorkerCompletionObservesCancellation(t *testing.T) {
+	for _, budget := range []time.Duration{0, time.Second} {
+		for _, response := range []error{nil, errors.New("read metadata"), errors.New("application exception")} {
+			parent, cancel := context.WithCancel(context.Background())
+			task := newTimeoutTask(parent, budget, nil, nil, func(ctx context.Context, _, _ any) error {
+				cancel()
+				return response
+			})
+			// Both the worker and the parent have signaled before Wait selects.
+			go task.Run()
+			<-task.ctx.Done()
+			ctx, err := task.Wait()
+			if err != context.Canceled || ctx.Err() != context.Canceled {
+				t.Fatalf("budget=%v, response=%v, err=%v, ctx.Err=%v", budget, response, err, ctx.Err())
+			}
+		}
+	}
+}
+
+func TestWorkerCompletionObservesDeadline(t *testing.T) {
+	for _, parentExpires := range []bool{true, false} {
+		parent := context.Background()
+		if parentExpires {
+			var cancel context.CancelFunc
+			parent, cancel = context.WithDeadline(parent, time.Now().Add(-time.Second))
+			defer cancel()
+		}
+		task := newTimeoutTask(parent, time.Second, nil, nil, noop)
+		if !parentExpires {
+			task.timerDeadline = time.Now().Add(-time.Second)
+		}
+		go task.Run()
+		<-task.ctx.Done()
+		ctx, err := task.Wait()
+		if err != context.DeadlineExceeded || ctx.Err() != context.DeadlineExceeded {
+			t.Fatalf("parent expires=%v, err=%v ctx.Err=%v", parentExpires, err, ctx.Err())
+		}
+	}
+}
+
+func TestWorkerCompletionBeforeParentCancellation(t *testing.T) {
+	for _, response := range []error{nil, errors.New("completed")} {
+		parent, cancel := context.WithCancel(context.Background())
+		task := newTimeoutTask(parent, time.Second, nil, nil, func(context.Context, any, any) error { return response })
+		go task.Run()
+		<-task.ctx.Done()
+		cancel()
+		_, err := task.Wait()
+		if err != response {
+			t.Fatalf("completion changed from %v to %v after parent cancellation", response, err)
+		}
+	}
 }

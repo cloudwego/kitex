@@ -156,6 +156,51 @@ func TestResolverMWOutOfInstance(t *testing.T) {
 	test.Assert(t, !invoked)
 }
 
+func TestUnaryLifecycleErrorClassification(t *testing.T) {
+	for _, handle := range []func(context.Context, error) error{nil, ClientErrorHandlerWithAddr} {
+		run := func(lifecycle bool, err error) error {
+			ep := newIOErrorHandleMW(handle, lifecycle)(func(context.Context, any, any) error { return err })
+			return ep(context.Background(), nil, nil)
+		}
+		for _, err := range []error{
+			kerrors.ErrRPCTimeout.WithCause(context.DeadlineExceeded),
+			kerrors.ErrCanceledByBusiness.WithCause(context.Canceled),
+			kerrors.ErrTimeoutByBusiness.WithCause(context.DeadlineExceeded),
+		} {
+			if got := run(true, err); got != err || errors.Is(got, kerrors.ErrRemoteOrNetwork) {
+				t.Fatalf("lifecycle outcome %v classified as %v", err, got)
+			}
+			if got := run(false, err); !errors.Is(got, kerrors.ErrRemoteOrNetwork) {
+				t.Fatalf("ordinary transport classification changed: %v", got)
+			}
+			if got := run(true, kerrors.ErrGetConnection.WithCause(err)); !errors.Is(got, kerrors.ErrRemoteOrNetwork) {
+				t.Fatalf("lost outer connection error: %v", got)
+			}
+		}
+	}
+}
+
+func TestReadMetaErrorHandlers(t *testing.T) {
+	plain := errors.New("metadata")
+	for _, handle := range []func(context.Context, error) error{DefaultClientErrorHandler, ClientErrorHandlerWithAddr} {
+		for _, cause := range []error{plain, kerrors.ErrGetConnection, fmt.Errorf("meta: %w", kerrors.ErrGetConnection),
+			kerrors.ErrRemoteOrNetwork, kerrors.ErrRetry.WithCause(plain), context.DeadlineExceeded} {
+			err := handle(context.Background(), kerrors.NewUnaryHandlerError(cause))
+			if !errors.Is(err, kerrors.ErrInternalException) || errors.Is(err, kerrors.ErrRemoteOrNetwork) ||
+				errors.Is(err, kerrors.ErrGetConnection) || errors.Is(err, kerrors.ErrRetry) || kerrors.IsTimeoutError(err) {
+				t.Fatalf("ReadMeta(%v) misclassified as %v", cause, err)
+			}
+			if cause == plain && !errors.Is(err, plain) {
+				t.Fatalf("lost the local cause: %v", err)
+			}
+		}
+		err := handle(context.Background(), kerrors.ErrGetConnection.WithCause(plain))
+		if !errors.Is(err, kerrors.ErrRemoteOrNetwork) || !errors.Is(err, kerrors.ErrGetConnection) {
+			t.Fatalf("real connection failure lost its retry classification: %v", err)
+		}
+	}
+}
+
 func TestDefaultErrorHandler(t *testing.T) {
 	tcpAddr, _ := net.ResolveTCPAddr("tcp", tcpAddrStr)
 	ri := rpcinfo.NewRPCInfo(nil, rpcinfo.NewEndpointInfo("mockService", "mockMethod", tcpAddr, nil),
@@ -519,4 +564,23 @@ func BenchmarkDiscoveryEventDump(b *testing.B) {
 			queue.Dump()
 		}
 	})
+}
+
+func TestLocalHandlerErrorSkipsCustomIOHandler(t *testing.T) {
+	for _, lifecycle := range []bool{true, false} {
+		var calls int
+		handler := func(_ context.Context, e error) error {
+			calls++
+			return kerrors.ErrRemoteOrNetwork.WithCause(e)
+		}
+		local := kerrors.NewUnaryHandlerError(errors.New("metadata"))
+		run := newIOErrorHandleMW(handler, lifecycle)(func(_ context.Context, req, resp any) error { return req.(error) })
+		if err := run(context.Background(), local, nil); err != local || calls != 0 {
+			t.Fatalf("lifecycle=%t, local error=%v, io handler calls=%d", lifecycle, err, calls)
+		}
+		wire := errors.New("receive failed")
+		if err := run(context.Background(), wire, nil); !errors.Is(err, kerrors.ErrRemoteOrNetwork) || calls != 1 {
+			t.Fatalf("lifecycle=%t, transport error=%v, io handler calls=%d", lifecycle, err, calls)
+		}
+	}
 }

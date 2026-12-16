@@ -68,14 +68,18 @@ func frugalMarshal(out bufiox.Writer, methodName string, msgType remote.MessageT
 	return nil
 }
 
-func frugalUnmarshal(trans bufiox.Reader, data interface{}, dataLen int) error {
+func frugalUnmarshal(trans bufiox.Reader, data interface{}, dataLen int, checkSize bool) error {
 	if dataLen > 0 {
 		buf, err := trans.Next(dataLen)
 		if err != nil {
 			return remote.NewTransError(remote.ProtocolError, err)
 		}
-		if _, err = frugal.DecodeObject(buf, data); err != nil {
+		n, err := frugal.DecodeObject(buf, data)
+		if err != nil {
 			return remote.NewTransError(remote.ProtocolError, err)
+		}
+		if checkSize {
+			return checkThriftSize(n, dataLen)
 		}
 		return nil
 	}

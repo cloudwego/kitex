@@ -17,7 +17,6 @@
 package client
 
 import (
-	"github.com/cloudwego/kitex/pkg/remote"
 	"context"
 	"fmt"
 	"runtime/debug"
@@ -27,6 +26,7 @@ import (
 
 	"github.com/cloudwego/kitex/pkg/endpoint"
 	"github.com/cloudwego/kitex/pkg/profiler"
+	"github.com/cloudwego/kitex/pkg/remote"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
 )
 
@@ -161,13 +161,16 @@ var poolTask = sync.Pool{
 // timeoutTask is the function that the worker will execute.
 type timeoutTask struct {
 	ctx *timeoutContext
+	// The parent signals its own deadline (and cause) through Done. Only
+	// arm a local timer for the RPC budget, even when the parent is earlier.
+	timerDeadline time.Time
 
 	wg sync.WaitGroup
 
 	req, resp any
 	ep        endpoint.Endpoint
 
-	err atomic.Value
+	err error
 }
 
 func newTimeoutTask(ctx context.Context, timeout time.Duration,
@@ -177,11 +180,11 @@ func newTimeoutTask(ctx context.Context, timeout time.Duration,
 
 	// timeoutContext must not be reused,
 	// coz user may keep ref to it even though after calling endpoint.Endpoint
-	t.ctx = newTimeoutContext(ctx, timeout)
+	t.ctx, t.timerDeadline = newTimeoutContext(ctx, timeout)
 
 	t.req, t.resp = req, resp
 	t.ep = ep
-	t.err = atomic.Value{}
+	t.err = nil
 	t.wg.Add(1) // for Wait, Wait must be called before Recycle()
 	return t
 }
@@ -193,30 +196,54 @@ func (t *timeoutTask) recycle() {
 	t.ctx = nil
 	t.req, t.resp = nil, nil
 	t.ep = nil
-	t.err = atomic.Value{}
+	t.err = nil
 	poolTask.Put(t)
 }
 
-func (t *timeoutTask) Cancel(err error) {
-	t.ctx.Cancel(err)
+// complete publishes the result and closes Done together. The waiter and
+// worker may both be ready. Only the first completion decides the result.
+// A successful worker still closes its context with context.Canceled.
+func (t *timeoutTask) complete(result, cause error) {
+	c := t.ctx
+	c.mu.Lock()
+	if c.err == nil {
+		t.err = result
+		c.err = cause
+		close(c.ch)
+	}
+	c.mu.Unlock()
 }
 
-// Run must be called in a separated goroutine
+func (t *timeoutTask) Cancel(err error) {
+	if err != nil {
+		t.complete(err, err)
+	}
+}
+
+// Run must be called in a separate goroutine.
 func (t *timeoutTask) Run() {
+	var err error
 	defer func() {
 		if panicInfo := recover(); panicInfo != nil {
 			ri := rpcinfo.GetRPCInfo(t.ctx)
 			if ri != nil {
-				t.err.Store(rpcinfo.ClientPanicToErr(t.ctx, panicInfo, ri, true))
+				err = rpcinfo.ClientPanicToErr(t.ctx, panicInfo, ri, true)
 			} else {
-				t.err.Store(fmt.Errorf("KITEX: panic without rpcinfo, error=%v\nstack=%s",
-					panicInfo, debug.Stack()))
+				err = fmt.Errorf("KITEX: panic without rpcinfo, error=%v\nstack=%s",
+					panicInfo, debug.Stack())
 			}
 		}
-		t.Cancel(context.Canceled)
+		// Sample the actual parent and budget before cleanup. A callback
+		// can finish after cancellation but before Wait enters its select.
+		if cause := t.ctx.Context.Err(); cause != nil {
+			t.Cancel(cause)
+		} else if !t.timerDeadline.IsZero() && !time.Now().Before(t.timerDeadline) {
+			t.Cancel(context.DeadlineExceeded)
+		} else {
+			t.complete(err, context.Canceled)
+		}
 		t.recycle()
 	}()
-	var err error
 	if profiler.IsEnabled(t.ctx) {
 		profiler.Tag(t.ctx)
 		err = t.ep(t.ctx, t.req, t.resp)
@@ -224,54 +251,26 @@ func (t *timeoutTask) Run() {
 	} else {
 		err = t.ep(t.ctx, t.req, t.resp)
 	}
-	if err != nil { // panic if store nil
-		t.err.Store(err)
-	}
 }
 
-// Wait waits Run finishes and returns result
+// Wait returns the outcome published before Done was closed. Cancel takes
+// the same lock as complete, so a late wakeup cannot replace a finished RPC.
 func (t *timeoutTask) Wait() (context.Context, error) {
 	defer t.wg.Done()
-	dl, ok := t.ctx.Deadline()
-	if !ok {
-		return t.waitNoTimeout()
+	var alarm <-chan time.Time
+	if !t.timerDeadline.IsZero() {
+		timer := time.NewTimer(time.Until(t.timerDeadline))
+		defer timer.Stop()
+		alarm = timer.C
 	}
-	d := time.Until(dl)
-	if d < 0 {
-		t.Cancel(context.DeadlineExceeded)
-		return t.ctx, t.ctx.Err()
-	}
-	tm := time.NewTimer(d)
-	defer tm.Stop()
 	select {
-	case <-t.ctx.Done(): // finished before timeout
-		v := t.err.Load()
-		if v != nil {
-			return t.ctx, v.(error)
-		}
-		return t.ctx, nil
-
-	case <-t.ctx.Context.Done(): // parent done
+	case <-t.ctx.Done():
+	case <-t.ctx.Context.Done():
 		t.Cancel(t.ctx.Context.Err())
-	case <-tm.C: // timeout
+	case <-alarm:
 		t.Cancel(context.DeadlineExceeded)
 	}
-	return t.ctx, t.ctx.Err()
-}
-
-func (t *timeoutTask) waitNoTimeout() (context.Context, error) {
-	select {
-	case <-t.ctx.Done(): // finished before parent done
-		v := t.err.Load()
-		if v != nil {
-			return t.ctx, v.(error)
-		}
-		return t.ctx, nil
-
-	case <-t.ctx.Context.Done(): // parent done
-		t.Cancel(t.ctx.Context.Err())
-		return t.ctx, t.ctx.Err()
-	}
+	return t.ctx, t.err
 }
 
 type timeoutContext struct {
@@ -287,9 +286,13 @@ type timeoutContext struct {
 // runWithoutWorker executes the prepared attempt on the caller. The
 // lifecycle owns its deadline timer, including the time spent preparing.
 // Preserve the pooled path's error mapping and panic recovery.
+//
+// The returned attemptCanceled flag is sampled before the cleanup
+// tc.Cancel(context.Canceled) runs, so the caller can tell a real
+// timeout/parent cancel from the child-context cancel a handler returned.
 func runWithoutWorker(ctx context.Context, actx *remote.AttemptContext,
 	req, resp any, ep endpoint.Endpoint,
-) (context.Context, error) {
+) (bool, error) {
 	tc := actx
 	defer tc.Cancel(context.Canceled)
 	err := func() (err error) {
@@ -313,31 +316,27 @@ func runWithoutWorker(ctx context.Context, actx *remote.AttemptContext,
 		}
 		return err
 	}()
-	if err != nil {
-		if canceled := tc.Err(); canceled != nil {
-			// The deadline or parent context fired mid-call; mirror the pooled
-			// path, which reports the context error rather than the read failure.
-			return tc, canceled
-		}
-		return tc, err
+	if canceled := tc.Err(); canceled != nil {
+		return true, canceled
 	}
-	return tc, tc.Err()
+	return false, err
 }
 
-func newTimeoutContext(ctx context.Context, timeout time.Duration) *timeoutContext {
+func newTimeoutContext(ctx context.Context, timeout time.Duration) (*timeoutContext, time.Time) {
 	ret := &timeoutContext{Context: ctx, ch: make(chan struct{})}
-	deadline, ok := ctx.Deadline()
-	if ok {
-		ret.dl = deadline
-	}
+	var timerDeadline time.Time
 	if timeout != 0 {
-		dl := time.Now().Add(timeout)
-		if ret.dl.IsZero() || dl.Before(ret.dl) {
-			// The new deadline is sooner than the ctx one
-			ret.dl = dl
+		timerDeadline = time.Now().Add(timeout)
+		ret.dl = timerDeadline
+	}
+	if dl, ok := ctx.Deadline(); ok && (ret.dl.IsZero() || dl.Before(ret.dl)) {
+		ret.dl = dl
+		if ctx.Done() == nil {
+			// A deadline-only context cannot wake Wait itself.
+			timerDeadline = dl
 		}
 	}
-	return ret
+	return ret, timerDeadline
 }
 
 func (p *timeoutContext) Deadline() (deadline time.Time, ok bool) {
@@ -356,13 +355,4 @@ func (p *timeoutContext) Err() error {
 		return err
 	}
 	return p.Context.Err()
-}
-
-func (p *timeoutContext) Cancel(err error) {
-	p.mu.Lock()
-	if err != nil && p.err == nil {
-		p.err = err
-		close(p.ch)
-	}
-	p.mu.Unlock()
 }

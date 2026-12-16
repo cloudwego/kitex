@@ -18,6 +18,7 @@ package thrift
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 
@@ -178,6 +179,23 @@ func encodeGenericThrift(out bufiox.Writer, ctx context.Context, method string, 
 
 // Unmarshal implements the remote.PayloadCodec interface.
 func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in remote.ByteBuffer) error {
+	// ReadMessageBegin uses a stream reader. Check the fixed fields and
+	// method length against this frame before reading the name or sequence.
+	// PurePayload has no declared size and follows the streaming read below.
+	if n := message.PayloadLen(); n > 0 && message.RPCRole() == remote.Client && message.MessageType() == remote.Reply {
+		base := thrift.Binary.MessageBeginLength("")
+		if n < base {
+			return perrors.NewProtocolErrorWithMsg("truncated Thrift response envelope")
+		}
+		prefix, err := in.Peek(8)
+		if err != nil {
+			return perrors.NewProtocolErrorWithErrMsg(err, "cannot read Thrift response envelope")
+		}
+		if uint64(binary.BigEndian.Uint32(prefix[4:])) > uint64(n-base) {
+			return perrors.NewProtocolErrorWithMsg("Thrift method and sequence exceed response frame")
+		}
+	}
+
 	br := thrift.NewBufferReader(in)
 	defer br.Recycle()
 
@@ -185,13 +203,35 @@ func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in r
 	if err != nil {
 		return perrors.NewProtocolErrorWithErrMsg(err, fmt.Sprintf("thrift unmarshal, ReadMessageBegin failed: %s", err.Error()))
 	}
+	// UpdateMsgType also supports streaming. A unary reply must never
+	// switch to Stream, which would bypass response sequence validation.
+	if message.RPCRole() == remote.Client && message.MessageType() == remote.Reply && remote.MessageType(msgType) == remote.Stream {
+		return remote.NewTransErrorWithMsg(remote.InvalidMessageTypeException, fmt.Sprintf("client side, invalid message type %d", msgType))
+	}
 	if err = codec.UpdateMsgType(uint32(msgType), message); err != nil {
 		return err
 	}
 
-	// exception message
+	dataLen := message.PayloadLen() - thrift.Binary.MessageBeginLength(methodName)
+	clientReply := message.RPCRole() == remote.Client && message.PayloadLen() > 0 &&
+		(message.MessageType() == remote.Reply || message.MessageType() == remote.Exception)
+	if clientReply && dataLen <= 0 {
+		return remote.NewTransErrorWithMsg(remote.ProtocolError, "missing Thrift response body")
+	}
+	// Validate the envelope before treating an exception as a decoded
+	// business result. A synthetic proxy error may omit both identifiers.
 	if message.MessageType() == remote.Exception {
-		return unmarshalThriftException(in)
+		if message.RPCRole() == remote.Client {
+			if err = codec.SetOrCheckSeqID(seqID, message); err != nil {
+				return err
+			}
+			if seqID != 0 || methodName != "" {
+				if err = codec.SetOrCheckMethodName(ctx, methodName, message); err != nil {
+					return err
+				}
+			}
+		}
+		return unmarshalThriftException(in, dataLen)
 	}
 
 	if err = validateMessageBeforeDecode(ctx, message, seqID, methodName); err != nil {
@@ -200,8 +240,6 @@ func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in r
 
 	// decode thrift data
 	data := message.Data()
-	msgBeginLen := thrift.Binary.MessageBeginLength(methodName)
-	dataLen := message.PayloadLen() - msgBeginLen
 	// For Buffer Protocol, dataLen would be negative. Set it to zero so as not to confuse
 	if dataLen < 0 {
 		dataLen = 0
@@ -215,7 +253,7 @@ func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in r
 			err = remote.NewTransError(remote.ProtocolError, err)
 		}
 	} else {
-		err = c.unmarshalThriftData(ctx, in, data, dataLen)
+		err = c.decodeThriftData(ctx, in, data, dataLen, clientReply)
 	}
 	rpcinfo.Record(ctx, ri, stats.WaitReadFinish, err)
 	if err != nil {

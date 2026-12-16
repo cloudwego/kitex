@@ -120,11 +120,17 @@ func (cm *ConnWrapper) zero() {
 // connection reusable. A Thrift application exception or a biz-status error
 // means the response frame was decoded completely; only transport-level
 // failures (timeouts, resets, EOF, mesh errors) invalidate the connection.
+// An explicit ConnResetTag always wins: the upstream asked to drain the
+// connection, so it must never return to the pool even on a decoded
+// application exception or biz status.
 func keepConnOnError(err error, ri rpcinfo.RPCInfo) bool {
 	if err == nil || ri == nil {
 		return false
 	}
 	if to := ri.To(); to != nil {
+		if _, reset := to.Tag(rpcinfo.ConnResetTag); reset {
+			return false
+		}
 		if _, ok := to.Tag(rpcinfo.ConnKeepTag); ok {
 			return true
 		}

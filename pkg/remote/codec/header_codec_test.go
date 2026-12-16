@@ -209,6 +209,9 @@ func TestFillBasicInfoOfTTHeader(t *testing.T) {
 		err = ttHeaderCodec.decode(ctx, recvMsg, buf)
 		test.Assert(t, err == nil, err)
 		test.Assert(t, recvMsg.TransInfo().TransStrInfo()[transmeta.HeaderTransRemoteAddr] == mockAddr)
+		// An unverified header must not replace the actual peer.
+		test.Assert(t, toInfo.Address() == nil, toInfo.Address())
+		fillBasicInfoOfTTHeader(recvMsg)
 		test.Assert(t, toInfo.Address().String() == mockAddr, toInfo.Address())
 	}
 }

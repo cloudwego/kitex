@@ -163,3 +163,22 @@ func (mi *metainfoServerHandler) WriteMeta(ctx context.Context, sendMsg remote.M
 	}
 	return ctx, nil
 }
+
+// nonBlockingMetaHandler marks a built-in handler that only snapshots or
+// merges headers and never waits on ctx.Done(), so it needs no preparation or
+// ReadMeta timer.
+type nonBlockingMetaHandler interface {
+	NonBlockingMetaHandler() bool
+}
+
+// IsNonBlockingMetaHandler reports whether h is one of the framework's
+// synchronous built-in handlers. The byted wrappers expose the marker method;
+// the cloudwego originals are identified by identity.
+func IsNonBlockingMetaHandler(h any) bool {
+	switch h {
+	case MetainfoClientHandler, ClientTTHeaderHandler, ClientHTTP2Handler:
+		return true
+	}
+	nb, ok := h.(nonBlockingMetaHandler)
+	return ok && nb.NonBlockingMetaHandler()
+}

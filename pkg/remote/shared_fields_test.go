@@ -137,3 +137,40 @@ func TestSharedFieldsAppendStringPairs(t *testing.T) {
 		}
 	}
 }
+
+// A duplicate wire header must resolve to the last occurrence. The native
+// response block keeps both entries in wire order (the C++ side marks the old
+// one deleted, but a block written by an older native library may not), so the
+// linear scan has to walk backwards instead of returning the first match.
+func TestSharedFieldsDuplicateStringKeyLastWins(t *testing.T) {
+	ti := newTransInfo().(*transInfo)
+	h := enableShared(ti, true)
+	h.SetString("biz-status", "0")
+	data, _ := h.NativeBlock()
+	strKind, _ := ti.shared.kinds()
+
+	capacity := int(binary.LittleEndian.Uint32(data[4:]))
+	count := int(binary.LittleEndian.Uint32(data[12:]))
+	end := int(binary.LittleEndian.Uint32(data[8:]))
+	key, val := "biz-status", "731"
+	keyAt := end
+	end += copy(data[keyAt:], key)
+	valAt := end
+	end += copy(data[valAt:], val)
+	binary.LittleEndian.PutUint32(data[8:], uint32(end))
+	binary.LittleEndian.PutUint32(data[12:], uint32(count+1))
+
+	entryAt := capacity - (count+1)*headerBlockEntrySize
+	p := data[entryAt : entryAt+headerBlockEntrySize]
+	binary.LittleEndian.PutUint16(p[0:], strKind)
+	binary.LittleEndian.PutUint16(p[2:], 0)
+	binary.LittleEndian.PutUint32(p[4:], 0)
+	binary.LittleEndian.PutUint32(p[8:], uint32(keyAt))
+	binary.LittleEndian.PutUint32(p[12:], uint32(len(key)))
+	binary.LittleEndian.PutUint32(p[16:], uint32(valAt))
+	binary.LittleEndian.PutUint32(p[20:], uint32(len(val)))
+
+	if got := h.String("biz-status"); got != "731" {
+		t.Fatalf("duplicate header = %q, want last value 731", got)
+	}
+}

@@ -57,6 +57,29 @@ var transportBuffers = []struct {
 	},
 }
 
+func TestUnaryThriftReplyProtocol(t *testing.T) {
+	for _, tc := range []struct {
+		req, want transport.Protocol
+		header    bool
+	}{
+		{transport.TTHeaderFramed, transport.TTHeader, true},
+		{transport.TTHeaderFramed, transport.PurePayload, false},
+		{transport.TTHeaderFramed | transport.TTHeaderStreaming, transport.TTHeaderFramed | transport.TTHeaderStreaming, true},
+	} {
+		cfg := rpcinfo.NewRPCConfig()
+		_ = rpcinfo.AsMutableRPCConfig(cfg).SetTransportProtocol(tc.req)
+		ri := rpcinfo.NewRPCInfo(nil, nil, rpcinfo.NewInvocation("", ""), cfg, rpcinfo.NewRPCStats())
+		msg := remote.NewMessage(nil, ri, remote.Reply, remote.Client)
+		b := make([]byte, 8)
+		binary.BigEndian.PutUint32(b, ThriftV1Magic)
+		err := checkPayload(b, msg, nil, tc.header, 0, false)
+		remote.RecycleMessage(msg)
+		if err != nil || cfg.TransportProtocol() != tc.want {
+			t.Fatalf("request %v, got %v, want %v, err %v", tc.req, cfg.TransportProtocol(), tc.want, err)
+		}
+	}
+}
+
 func TestThriftProtocolCheck(t *testing.T) {
 	for _, tb := range transportBuffers {
 		t.Run(tb.Name, func(t *testing.T) {
@@ -86,7 +109,7 @@ func TestThriftProtocolCheck(t *testing.T) {
 			rbf = tb.NewBuffer()
 			rbf.WriteBinary(flagBuf)
 			rbf.Flush()
-			err := checkPayload(flagBuf, msg, rbf, isTTheader, 10)
+			err := checkPayload(flagBuf, msg, rbf, isTTheader, 10, false)
 			test.Assert(t, err == nil, err)
 			test.Assert(t, ri.Config().TransportProtocol() == transport.TTHeader)
 			test.Assert(t, msg.RPCInfo().Config().TransportProtocol()&transport.TTHeader == transport.TTHeader)
@@ -106,7 +129,7 @@ func TestThriftProtocolCheck(t *testing.T) {
 			rbf = tb.NewBuffer()
 			rbf.WriteBinary(flagBuf)
 			rbf.Flush()
-			err = checkPayload(flagBuf, msg, rbf, isTTheader, 10)
+			err = checkPayload(flagBuf, msg, rbf, isTTheader, 10, false)
 			test.Assert(t, err == nil, err)
 			test.Assert(t, ri.Config().TransportProtocol() == transport.TTHeaderFramed)
 			test.Assert(t, msg.RPCInfo().Config().TransportProtocol()&transport.TTHeaderFramed == transport.TTHeaderFramed)
@@ -122,9 +145,9 @@ func TestThriftProtocolCheck(t *testing.T) {
 			rbf = tb.NewBuffer()
 			rbf.WriteBinary(flagBuf)
 			rbf.Flush()
-			err = checkPayload(flagBuf, msg, rbf, isTTheader, 10)
+			err = checkPayload(flagBuf, msg, rbf, isTTheader, 10, false)
 			test.Assert(t, err == nil, err)
-			err = checkPayload(flagBuf, msg, rbf, isTTheader, 9)
+			err = checkPayload(flagBuf, msg, rbf, isTTheader, 9, false)
 			test.Assert(t, err != nil, err)
 			test.Assert(t, ri.Config().TransportProtocol() == transport.Framed)
 			test.Assert(t, msg.RPCInfo().Config().TransportProtocol()&transport.Framed == transport.Framed)
@@ -140,9 +163,9 @@ func TestThriftProtocolCheck(t *testing.T) {
 			rbf = tb.NewBuffer()
 			rbf.WriteBinary(flagBuf)
 			rbf.Flush()
-			err = checkPayload(flagBuf, msg, rbf, isTTheader, 10)
+			err = checkPayload(flagBuf, msg, rbf, isTTheader, 10, false)
 			test.Assert(t, err == nil, err)
-			err = checkPayload(flagBuf, msg, rbf, isTTheader, 9)
+			err = checkPayload(flagBuf, msg, rbf, isTTheader, 9, false)
 			test.Assert(t, err != nil, err)
 			test.Assert(t, ri.Config().TransportProtocol() == transport.PurePayload)
 			test.Assert(t, msg.RPCInfo().Config().TransportProtocol()&transport.PurePayload == transport.PurePayload)
@@ -174,7 +197,7 @@ func TestProtobufProtocolCheck(t *testing.T) {
 			rbf = tb.NewBuffer()
 			rbf.WriteBinary(flagBuf)
 			rbf.Flush()
-			err := checkPayload(flagBuf, msg, rbf, isTTHeader, 10)
+			err := checkPayload(flagBuf, msg, rbf, isTTHeader, 10, false)
 			test.Assert(t, err == nil, err)
 			test.Assert(t, ri.Config().TransportProtocol() == transport.TTHeaderFramed)
 			test.Assert(t, ri.Config().PayloadCodec() == serviceinfo.Protobuf)
@@ -190,9 +213,9 @@ func TestProtobufProtocolCheck(t *testing.T) {
 			rbf = tb.NewBuffer()
 			rbf.WriteBinary(flagBuf)
 			rbf.Flush()
-			err = checkPayload(flagBuf, msg, rbf, isTTHeader, 10)
+			err = checkPayload(flagBuf, msg, rbf, isTTHeader, 10, false)
 			test.Assert(t, err == nil, err)
-			err = checkPayload(flagBuf, msg, rbf, isTTHeader, 9)
+			err = checkPayload(flagBuf, msg, rbf, isTTHeader, 9, false)
 			test.Assert(t, err != nil, err)
 			test.Assert(t, ri.Config().TransportProtocol() == transport.Framed)
 			test.Assert(t, ri.Config().PayloadCodec() == serviceinfo.Protobuf)

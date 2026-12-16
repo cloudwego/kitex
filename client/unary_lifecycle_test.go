@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,10 +13,12 @@ import (
 	"github.com/cloudwego/gopkg/protocol/thrift"
 
 	"github.com/cloudwego/kitex/client"
+	"github.com/cloudwego/kitex/client/callopt"
 	kt "github.com/cloudwego/kitex/internal/mocks/thrift"
 	"github.com/cloudwego/kitex/internal/mocks/thrift/testservice"
 	"github.com/cloudwego/kitex/pkg/discovery"
 	"github.com/cloudwego/kitex/pkg/endpoint"
+	"github.com/cloudwego/kitex/pkg/kerrors"
 	"github.com/cloudwego/kitex/pkg/remote"
 	thriftcodec "github.com/cloudwego/kitex/pkg/remote/codec/thrift"
 	"github.com/cloudwego/kitex/pkg/remote/trans"
@@ -23,6 +26,7 @@ import (
 	"github.com/cloudwego/kitex/pkg/retry"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
 	"github.com/cloudwego/kitex/pkg/rpcinfo/remoteinfo"
+	"github.com/cloudwego/kitex/pkg/rpctimeout"
 	"github.com/cloudwego/kitex/pkg/utils"
 	"github.com/cloudwego/kitex/server"
 	"github.com/cloudwego/kitex/transport"
@@ -499,6 +503,11 @@ func TestUnaryLifecycleTimeoutOwnership(t *testing.T) {
 				if c.Err == nil {
 					t.Error("missing timeout at finish")
 				}
+				// The lifecycle finish must run only after the transport read
+				// returned; the read end stamp proves the IO is complete.
+				if c.ReadEnd.IsZero() {
+					t.Error("lifecycle finished before the transport read completed")
+				}
 				close(finished)
 			} else if c.Err != nil {
 				t.Errorf("second call failed: %v", c.Err)
@@ -513,11 +522,6 @@ func TestUnaryLifecycleTimeoutOwnership(t *testing.T) {
 		t.Fatal("expected timeout")
 	}
 	<-entered
-	select {
-	case <-finished:
-		t.Fatal("native state finished while IO was pending")
-	default:
-	}
 	if _, err := cli.EchoPingPong(context.Background(), &kt.Request{Message: "second"}); err != nil {
 		t.Fatal(err)
 	}
@@ -957,6 +961,459 @@ func BenchmarkUnaryLifecycleNetwork(b *testing.B) {
 				if _, err := cli.EchoPingPong(context.Background(), req); err != nil {
 					b.Fatal(err)
 				}
+			}
+		})
+	}
+}
+
+type staticMeshResolver struct{ inst discovery.Instance }
+
+func (r staticMeshResolver) Target(context.Context, rpcinfo.EndpointInfo) string { return "mesh" }
+func (r staticMeshResolver) Resolve(context.Context, string) (discovery.Result, error) {
+	return discovery.Result{Cacheable: true, CacheKey: "mesh", Instances: []discovery.Instance{r.inst}}, nil
+}
+func (r staticMeshResolver) Diff(string, discovery.Result, discovery.Result) (discovery.Change, bool) {
+	return discovery.Change{}, false
+}
+func (r staticMeshResolver) Name() string { return "static-mesh" }
+
+// TestUnaryLifecycleExplicitTargets verifies the explicit-target capture:
+// client.WithHostPorts becomes FixedTargets, callopt.WithHostPort becomes
+// ExplicitHostPort and wins over the fixed list, and mesh_proxy instances are
+// never treated as explicit host:port targets.
+func TestUnaryLifecycleExplicitTargets(t *testing.T) {
+	addr, _ := startUnaryServer(t, &unaryHooks{})
+	var fixed, explicit atomic.Value
+	h := &unaryHooks{prepare: func(_ context.Context, c *remote.UnaryCall) error {
+		fixed.Store(c.FixedTargets)
+		explicit.Store(c.ExplicitHostPort)
+		return nil
+	}}
+
+	// Client-level fixed targets.
+	cli := unaryClientWithProtocol(t, addr, h, transport.TTHeaderFramed, client.WithHostPorts(addr))
+	if _, err := cli.EchoPingPong(context.Background(), &kt.Request{Message: "fixed"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := fixed.Load().(string); got != addr {
+		t.Fatalf("FixedTargets = %q, want %q", got, addr)
+	}
+	if got, _ := explicit.Load().(string); got != "" {
+		t.Fatalf("ExplicitHostPort = %q, want empty", got)
+	}
+
+	// Per-call target wins over a dead client-level fixed list.
+	cli = unaryClientWithProtocol(t, addr, h, transport.TTHeaderFramed, client.WithHostPorts("127.0.0.1:1"))
+	ctx := client.NewCtxWithCallOptions(context.Background(), []callopt.Option{callopt.WithHostPort(addr)})
+	if _, err := cli.EchoPingPong(ctx, &kt.Request{Message: "call"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := fixed.Load().(string); got != "127.0.0.1:1" {
+		t.Fatalf("FixedTargets = %q", got)
+	}
+	if got, _ := explicit.Load().(string); got != addr {
+		t.Fatalf("ExplicitHostPort = %q, want %q", got, addr)
+	}
+
+	// mesh_proxy instances must not be captured as explicit targets.
+	mesh := discovery.NewInstance("mesh_proxy", "mesh-proxy:1", discovery.DefaultWeight, nil)
+	cli = unaryClientWithProtocol(t, addr, h, transport.TTHeaderFramed, client.WithResolver(staticMeshResolver{inst: mesh}))
+	if _, err := cli.EchoPingPong(context.Background(), &kt.Request{Message: "mesh"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := explicit.Load().(string); got != "" {
+		t.Fatalf("mesh_proxy leaked into ExplicitHostPort: %q", got)
+	}
+}
+
+// TestUnaryCallRecycleClearsTargets verifies a pooled UnaryCall never leaks the
+// previous attempt's explicit targets into the next ordinary call.
+func TestUnaryCallRecycleClearsTargets(t *testing.T) {
+	call := remote.NewUnaryCall(nil)
+	call.FixedTargets = "127.0.0.1:1"
+	call.ExplicitHostPort = "127.0.0.1:2"
+	call.Recycle()
+
+	next := remote.NewUnaryCall(nil)
+	defer next.Recycle()
+	if next.FixedTargets != "" || next.ExplicitHostPort != "" {
+		t.Fatalf("recycled call leaked targets: %q %q", next.FixedTargets, next.ExplicitHostPort)
+	}
+}
+
+// governedTimeout is an unlocked client-level default RPC timeout (the governance
+// path changes it in ClientPrepare without the lock bit).
+type governedTimeout time.Duration
+
+func (p governedTimeout) Timeouts(rpcinfo.RPCInfo) rpcinfo.Timeouts { return p }
+func (p governedTimeout) RPCTimeout() time.Duration                 { return time.Duration(p) }
+func (p governedTimeout) ConnectTimeout() time.Duration             { return time.Second }
+func (p governedTimeout) ReadWriteTimeout() time.Duration           { return 0 }
+
+func governedSlowServer(t testing.TB, delay time.Duration) string {
+	t.Helper()
+	var active sync.WaitGroup
+	addr, _ := startUnaryServer(t, nil, server.WithMiddleware(func(next endpoint.Endpoint) endpoint.Endpoint {
+		return func(ctx context.Context, req, resp interface{}) error {
+			active.Add(1)
+			defer active.Done()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(delay):
+			}
+			return next(ctx, req, resp)
+		}
+	}))
+	// Registered after the server cleanup, so it runs first (LIFO): the slow
+	// handler must finish before graceful shutdown starts.
+	t.Cleanup(active.Wait)
+	return addr
+}
+
+// governedSilentServer accepts and drains connections without ever answering, so a
+// client-side timeout path can be exercised without a Kitex server whose
+// shutdown would race with a still-running slow handler.
+func governedSilentServer(t testing.TB) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var conns sync.Map
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conns.Store(conn, struct{}{})
+			go func(c net.Conn) {
+				buf := make([]byte, 4096)
+				for {
+					if _, err := c.Read(buf); err != nil {
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		conns.Range(func(k, _ any) bool {
+			_ = k.(net.Conn).Close()
+			return true
+		})
+	})
+	return ln.Addr().String()
+}
+
+func unaryClientUnlocked(t testing.TB, addr string, h *unaryHooks, timeout time.Duration, opts ...client.Option) testservice.Client {
+	t.Helper()
+	prepare := h.prepare
+	h.prepare = func(ctx context.Context, c *remote.UnaryCall) error {
+		remoteinfo.AsRemoteInfo(c.Request.RPCInfo().To()).SetInstance(discovery.NewInstance("tcp", addr, 1, nil))
+		if prepare != nil {
+			return prepare(ctx, c)
+		}
+		return nil
+	}
+	base := []client.Option{
+		client.WithUnaryLifecycle(h),
+		client.WithTransportProtocol(transport.TTHeaderFramed),
+		client.WithTimeoutProvider(governedTimeout(timeout)),
+	}
+	cli, err := testservice.NewClient("meshlib.test", append(base, opts...)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cli
+}
+
+// TestUnaryLifecycleGovernedTimeoutExtension pins the governed deadline rearm: a
+// ClientPrepare that changes the unlocked RPC budget must move the attempt
+// timer in both directions instead of only shrinking it.
+func TestUnaryLifecycleGovernedTimeoutExtension(t *testing.T) {
+	// 50 ms default extended to 3 s by prepare: a 120 ms server must succeed.
+	addr := governedSlowServer(t, 120*time.Millisecond)
+	h := &unaryHooks{prepareOnCaller: true, prepare: func(_ context.Context, c *remote.UnaryCall) error {
+		return rpcinfo.AsMutableRPCConfig(c.Request.RPCInfo().Config()).SetRPCTimeout(3 * time.Second)
+	}}
+	res, err := unaryClientUnlocked(t, addr, h, 50*time.Millisecond).EchoPingPong(context.Background(), &kt.Request{Message: "extend"})
+	if err != nil || res == nil || res.Message != "echo:extend" {
+		t.Fatalf("governed extension: response=%v err=%v", res, err)
+	}
+
+	// 5 s default shrunk to 300 ms by prepare: a silent peer must time out.
+	addr = governedSilentServer(t)
+	h = &unaryHooks{prepareOnCaller: true, prepare: func(_ context.Context, c *remote.UnaryCall) error {
+		return rpcinfo.AsMutableRPCConfig(c.Request.RPCInfo().Config()).SetRPCTimeout(300 * time.Millisecond)
+	}}
+	start := time.Now()
+	_, err = unaryClientUnlocked(t, addr, h, 5*time.Second).EchoPingPong(context.Background(), &kt.Request{Message: "shrink"})
+	spent := time.Since(start)
+	if !errors.Is(err, kerrors.ErrRPCTimeout) {
+		t.Fatalf("governed shrink: err=%v, want 103", err)
+	}
+	if spent < 250*time.Millisecond || spent > 550*time.Millisecond {
+		t.Fatalf("governed shrink fired at %v, want about 300 ms", spent)
+	}
+}
+
+func setFineGrainedTimeoutCodes(t *testing.T, enabled bool) {
+	t.Helper()
+	prev := rpctimeout.LoadGlobalNeedFineGrainedErrCode()
+	if enabled {
+		rpctimeout.EnableGlobalNeedFineGrainedErrCode()
+	} else {
+		rpctimeout.DisableGlobalNeedFineGrainedErrCode()
+	}
+	t.Cleanup(func() {
+		if prev {
+			rpctimeout.EnableGlobalNeedFineGrainedErrCode()
+		} else {
+			rpctimeout.DisableGlobalNeedFineGrainedErrCode()
+		}
+	})
+}
+
+// TestUnaryLifecycleTimeoutAttribution pins the non-Ring 123/124/103
+// mapping on the prepare-on-caller workerless path.
+func TestUnaryLifecycleTimeoutAttribution(t *testing.T) {
+	setFineGrainedTimeoutCodes(t, true)
+	addr := governedSilentServer(t)
+	newCli := func(opts ...client.Option) testservice.Client {
+		return unaryClientWithProtocol(t, addr, &unaryHooks{prepareOnCaller: true}, transport.TTHeaderFramed, opts...)
+	}
+
+	t.Run("parent cancel", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(40*time.Millisecond, cancel)
+		defer cancel()
+		_, err := newCli().EchoPingPong(ctx, &kt.Request{Message: "cancel"})
+		if !errors.Is(err, kerrors.ErrCanceledByBusiness) {
+			t.Fatalf("parent cancel = %v, want 123", err)
+		}
+	})
+
+	t.Run("parent deadline", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+		defer cancel()
+		_, err := newCli().EchoPingPong(ctx, &kt.Request{Message: "deadline"})
+		if !errors.Is(err, kerrors.ErrTimeoutByBusiness) || kerrors.IsTimeoutError(err) {
+			t.Fatalf("parent deadline = %v, want 124 (not IsTimeoutError)", err)
+		}
+	})
+
+	t.Run("rpc budget", func(t *testing.T) {
+		_, err := newCli(client.WithRPCTimeout(40*time.Millisecond)).EchoPingPong(context.Background(), &kt.Request{Message: "budget"})
+		if !errors.Is(err, kerrors.ErrRPCTimeout) || !kerrors.IsTimeoutError(err) {
+			t.Fatalf("RPC budget = %v, want 103 (IsTimeoutError)", err)
+		}
+	})
+}
+
+func TestUnaryLifecycleTimeoutAttributionFineGrainedOff(t *testing.T) {
+	setFineGrainedTimeoutCodes(t, false)
+	addr := governedSilentServer(t)
+	cli := unaryClientWithProtocol(t, addr, &unaryHooks{prepareOnCaller: true}, transport.TTHeaderFramed)
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(40*time.Millisecond, cancel)
+	defer cancel()
+	_, err := cli.EchoPingPong(ctx, &kt.Request{Message: "cancel"})
+	if !errors.Is(err, kerrors.ErrRPCTimeout) {
+		t.Fatalf("fine-grained off parent cancel = %v, want 103", err)
+	}
+}
+
+// TestUnaryLifecyclePrepareErrorAttribution pins the preparation-phase
+// attribution on the non-Ring path: a real parent cancel/deadline and an
+// exhausted attempt budget map to 123/124/103, while a handler's own
+// context error with a live parent and unspent budget stays a local failure.
+func TestUnaryLifecyclePrepareErrorAttribution(t *testing.T) {
+	setFineGrainedTimeoutCodes(t, true)
+	addr, handler := startUnaryServer(t, &unaryHooks{})
+	blockingPrepare := func(ctx context.Context, _ *remote.UnaryCall) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	ownFailure := func(t *testing.T, err error) {
+		t.Helper()
+		if kerrors.IsTimeoutError(err) || errors.Is(err, kerrors.ErrRPCTimeout) ||
+			errors.Is(err, kerrors.ErrTimeoutByBusiness) || errors.Is(err, kerrors.ErrCanceledByBusiness) {
+			t.Fatalf("handler-owned context error must stay a local failure: %v", err)
+		}
+	}
+	cases := []struct {
+		name    string
+		prepare func(context.Context, *remote.UnaryCall) error
+		parent  func() (context.Context, context.CancelFunc)
+		timeout time.Duration
+		check   func(*testing.T, error)
+	}{
+		{
+			name:    "parent cancel",
+			prepare: blockingPrepare,
+			parent: func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(context.Background())
+				time.AfterFunc(30*time.Millisecond, cancel)
+				return ctx, cancel
+			},
+			timeout: 2 * time.Second,
+			check: func(t *testing.T, err error) {
+				if !errors.Is(err, kerrors.ErrCanceledByBusiness) {
+					t.Fatalf("parent cancel during prepare = %v, want 123", err)
+				}
+			},
+		},
+		{
+			name:    "parent deadline",
+			prepare: blockingPrepare,
+			parent: func() (context.Context, context.CancelFunc) {
+				return context.WithTimeout(context.Background(), 40*time.Millisecond)
+			},
+			timeout: 2 * time.Second,
+			check: func(t *testing.T, err error) {
+				if !errors.Is(err, kerrors.ErrTimeoutByBusiness) || kerrors.IsTimeoutError(err) {
+					t.Fatalf("parent deadline during prepare = %v, want 124 (not IsTimeoutError)", err)
+				}
+			},
+		},
+		{
+			name:    "rpc budget",
+			prepare: blockingPrepare,
+			parent:  func() (context.Context, context.CancelFunc) { return context.WithCancel(context.Background()) },
+			timeout: 40 * time.Millisecond,
+			check: func(t *testing.T, err error) {
+				if !errors.Is(err, kerrors.ErrRPCTimeout) || !kerrors.IsTimeoutError(err) {
+					t.Fatalf("prepare budget = %v, want 103 (IsTimeoutError)", err)
+				}
+			},
+		},
+		{
+			name: "handler own deadline",
+			prepare: func(context.Context, *remote.UnaryCall) error {
+				return context.DeadlineExceeded
+			},
+			parent:  func() (context.Context, context.CancelFunc) { return context.WithCancel(context.Background()) },
+			timeout: 2 * time.Second,
+			check:   ownFailure,
+		},
+		{
+			name: "handler own cancel",
+			prepare: func(context.Context, *remote.UnaryCall) error {
+				return context.Canceled
+			},
+			parent:  func() (context.Context, context.CancelFunc) { return context.WithCancel(context.Background()) },
+			timeout: 2 * time.Second,
+			check:   ownFailure,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			handler.calls.Store(0)
+			cli := unaryClient(t, addr, &unaryHooks{prepareOnCaller: true, prepare: tc.prepare},
+				client.WithRPCTimeout(tc.timeout))
+			parent, cancel := tc.parent()
+			defer cancel()
+			_, err := cli.EchoPingPong(parent, &kt.Request{Message: tc.name})
+			tc.check(t, err)
+			if handler.calls.Load() != 0 {
+				t.Fatalf("%s deliveries = %d, want 0", tc.name, handler.calls.Load())
+			}
+		})
+	}
+
+	// The locked worker path prepares inside the timeout worker; a parent
+	// cancel must still be attributed on the original parent (123), not as the
+	// worker's own 103.
+	t.Run("worker prepare parent cancel", func(t *testing.T) {
+		handler.calls.Store(0)
+		cli := unaryClient(t, addr, &unaryHooks{prepare: blockingPrepare}, client.WithRPCTimeout(5*time.Second))
+		parent, cancel := context.WithCancel(context.Background())
+		time.AfterFunc(30*time.Millisecond, cancel)
+		defer cancel()
+		ctx := client.NewCtxWithCallOptions(parent, []callopt.Option{callopt.WithRPCTimeout(5 * time.Second)})
+		_, err := cli.EchoPingPong(ctx, &kt.Request{Message: "worker-cancel"})
+		if !errors.Is(err, kerrors.ErrCanceledByBusiness) {
+			t.Fatalf("worker prepare parent cancel = %v, want 123", err)
+		}
+		if handler.calls.Load() != 0 {
+			t.Fatalf("worker prepare deliveries = %d, want 0", handler.calls.Load())
+		}
+	})
+}
+
+type derivedLifetimeKey struct{}
+
+// derivedLifetimeMeta returns a short-deadline or canceled child context from
+// WriteMeta and records what ReadMeta observes.
+type derivedLifetimeMeta struct {
+	key      any
+	deadline time.Duration
+	cancel   bool
+	sawValue atomic.Value
+	sawErr   atomic.Value
+}
+
+func (m *derivedLifetimeMeta) WriteMeta(ctx context.Context, _ remote.Message) (context.Context, error) {
+	child, cancel := context.WithTimeout(ctx, m.deadline)
+	if m.cancel {
+		cancel()
+	} else {
+		time.AfterFunc(time.Second, cancel)
+	}
+	return context.WithValue(child, m.key, "kept"), nil
+}
+
+func (m *derivedLifetimeMeta) ReadMeta(ctx context.Context, _ remote.Message) (context.Context, error) {
+	if v := ctx.Value(m.key); v != nil {
+		m.sawValue.Store(v)
+	}
+	if err := ctx.Err(); err != nil {
+		m.sawErr.Store(err.Error())
+	}
+	return ctx, nil
+}
+
+// TestUnaryLifecycleWriteMetaDerivedLifetime pins the prepare boundary: a
+// WriteMeta child that expires (or is already canceled) before the I/O phase
+// must not leak its lifetime, while its Value stays visible to ReadMeta.
+func TestUnaryLifecycleWriteMetaDerivedLifetime(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		cancel bool
+	}{
+		{"derived deadline", false},
+		{"canceled child", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			addr, h := startUnaryServer(t, nil)
+			meta := &derivedLifetimeMeta{
+				key:      derivedLifetimeKey{},
+				deadline: 10 * time.Millisecond,
+				cancel:   tc.cancel,
+			}
+			hooks := &unaryHooks{prepare: func(ctx context.Context, c *remote.UnaryCall) error {
+				time.Sleep(30 * time.Millisecond)
+				return nil
+			}}
+			cli := unaryClient(t, addr, hooks, client.WithMetaHandler(meta))
+			resp, err := cli.EchoPingPong(context.Background(), &kt.Request{Message: "derived"})
+			if err != nil {
+				t.Fatalf("%s cut the I/O phase: %v", tc.name, err)
+			}
+			if resp.Message != "echo:derived" {
+				t.Fatalf("reply = %q", resp.Message)
+			}
+			if h.calls.Load() != 1 {
+				t.Fatalf("deliveries = %d, want 1", h.calls.Load())
+			}
+			if v, _ := meta.sawValue.Load().(string); v != "kept" {
+				t.Fatalf("ReadMeta lost the WriteMeta value: %q", v)
+			}
+			if v := meta.sawErr.Load(); v != nil {
+				t.Fatalf("prepare leaked the derived lifetime: %v", v)
 			}
 		})
 	}

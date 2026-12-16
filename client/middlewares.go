@@ -172,8 +172,20 @@ func newResolveMWBuilder(lbf *lbcache.BalancerFactory) endpoint.MiddlewareBuilde
 	}
 }
 
+// isUnaryTimeout checks only the outer classification. A dial error with
+// a timeout cause must retain its own retry policy.
+func isUnaryTimeout(err error) bool {
+	if de, ok := err.(*kerrors.DetailedError); ok && de != nil {
+		switch de.ErrorType() {
+		case kerrors.ErrRPCTimeout, kerrors.ErrCanceledByBusiness, kerrors.ErrTimeoutByBusiness:
+			return true
+		}
+	}
+	return false
+}
+
 // newIOErrorHandleMW provides a hook point for io error handling.
-func newIOErrorHandleMW(errHandle func(context.Context, error) error) endpoint.Middleware {
+func newIOErrorHandleMW(errHandle func(context.Context, error) error, unaryLifecycle bool) endpoint.Middleware {
 	if errHandle == nil {
 		errHandle = DefaultClientErrorHandler
 	}
@@ -182,6 +194,13 @@ func newIOErrorHandleMW(errHandle func(context.Context, error) error) endpoint.M
 			err = next(ctx, request, response)
 			if err == nil {
 				return
+			}
+			// rpcTimeoutMW normally reports these outside the I/O middleware.
+			// A unary lifecycle has already attributed them inside the endpoint.
+			// A local metadata failure is already classified, including on
+			// ordinary Thrift clients. An I/O hook must not make it retryable.
+			if kerrors.IsUnaryHandlerError(err) || (unaryLifecycle && isUnaryTimeout(err)) {
+				return err
 			}
 			return errHandle(ctx, err)
 		}
@@ -208,6 +227,9 @@ func isRemoteErr(err error) bool {
 // when no ErrorHandler is specified with Option `client.WithErrorHandler`, this ErrorHandler will be injected.
 // for thrift、KitexProtobuf, >= v0.4.0 wrap protocol error to TransError, which will be more friendly.
 func DefaultClientErrorHandler(ctx context.Context, err error) error {
+	if kerrors.IsUnaryHandlerError(err) {
+		return err
+	}
 	if isRemoteErr(err) {
 		// Add 'remote' prefix to distinguish with local err.
 		// Because it cannot make sure which side err when decode err happen
@@ -218,6 +240,9 @@ func DefaultClientErrorHandler(ctx context.Context, err error) error {
 
 // ClientErrorHandlerWithAddr is ErrorHandler for client, which will add remote addr info into error
 func ClientErrorHandlerWithAddr(ctx context.Context, err error) error {
+	if kerrors.IsUnaryHandlerError(err) {
+		return err
+	}
 	addrStr := getRemoteAddr(ctx)
 	if isRemoteErr(err) {
 		// Add 'remote' prefix to distinguish with local err.

@@ -111,7 +111,9 @@ func (t ttHeader) decode(ctx context.Context, message remote.Message, in remote.
 		// some framework doesn't write correct seqID in TTheader, to ignore err only check it in payload
 		// print log to push the downstream framework to refine it.
 	}
-	fillBasicInfoOfTTHeader(message)
+	if message.RPCRole() == remote.Server {
+		fillBasicInfoOfTTHeader(message)
+	}
 	message.SetPayloadLen(param.PayloadLen)
 	return nil
 }
@@ -213,14 +215,14 @@ func (m meshHeader) decode(ctx context.Context, message remote.Message, in remot
 	if err = decodeMeshHeaderStrings(message, headerInfo); err != nil {
 		return perrors.NewProtocolErrorWithMsg(fmt.Sprintf("meshHeader read kv info failed, %s", err.Error()))
 	}
-	fillBasicInfoOfTTHeader(message)
+	if message.RPCRole() == remote.Server {
+		fillBasicInfoOfTTHeader(message)
+	}
 	return nil
 }
 
-// Fill basic from_info(from service, from address) which carried by ttheader to rpcinfo.
-// It is better to fill rpcinfo in matahandlers in terms of design,
-// but metahandlers are executed after payloadDecode, we don't know from_info when error happen in payloadDecode.
-// So 'fillBasicInfoOfTTHeader' is just for getting more info to output log when decode error happen.
+// Servers use the caller identity for decode diagnostics. Clients must only
+// commit the returned address after the response payload has been validated.
 func fillBasicInfoOfTTHeader(msg remote.Message) {
 	headers := remote.Headers(msg)
 	if msg.RPCRole() == remote.Server {

@@ -23,11 +23,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/cloudwego/gopkg/protocol/thrift"
-
 	"github.com/cloudwego/kitex/pkg/kerrors"
 	"github.com/cloudwego/kitex/pkg/remote"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
+	"github.com/cloudwego/kitex/pkg/rpcinfo/remoteinfo"
 )
 
 // Client implementation may be different between mux and non-mux clients.
@@ -49,6 +48,7 @@ type client struct {
 	connManager *ConnWrapper
 	conn        net.Conn
 	unary       bool
+	writeCtx    context.Context
 }
 
 // NewClient creates a new Client using the given params.
@@ -91,7 +91,7 @@ func NewClient(ctx context.Context, ri rpcinfo.RPCInfo, handler remote.TransHand
 	}
 	cli := clientPool.Get().(*client)
 	cli.init(handler, cm, rawConn)
-	cli.unary = call != nil
+	cli.unary = call != nil || remote.IsUnaryThrift(ri)
 	return cli, nil
 }
 
@@ -103,6 +103,7 @@ func (c *client) Recycle() {
 	c.connManager = nil
 	c.conn = nil
 	c.unary = false
+	c.writeCtx = nil
 	clientPool.Put(c)
 }
 
@@ -114,7 +115,12 @@ func (c *client) init(handler remote.TransHandler, cm *ConnWrapper, conn net.Con
 
 // Send is blocked.
 func (c *client) Send(ctx context.Context, ri rpcinfo.RPCInfo, req remote.Message) (err error) {
-	_, err = c.transHdlr.Write(ctx, c.conn, req)
+	written, err := c.transHdlr.Write(ctx, c.conn, req)
+	if err == nil && remote.UnaryCallFromContext(ctx) == nil && remote.IsUnaryThrift(ri) {
+		// Ordinary Send and Recv are separate calls. Carry the values from
+		// WriteMeta across that boundary without adopting its timeout.
+		c.writeCtx = written
+	}
 	if err != nil {
 		if call := remote.UnaryCallFromContext(ctx); call != nil {
 			call.FailureStage = remote.UnaryFailureSend
@@ -136,18 +142,84 @@ func (c *client) Send(ctx context.Context, ri rpcinfo.RPCInfo, req remote.Messag
 
 // Recv is blocked.
 func (c *client) Recv(ctx context.Context, ri rpcinfo.RPCInfo, resp remote.Message) (err error) {
+	releaseRI := ri
 	// resp is nil means oneway
 	if resp != nil {
+		if c.writeCtx != nil {
+			ctx = remote.WithUnaryMetaValues(ctx, c.writeCtx)
+		}
 		ctx, err = c.transHdlr.Read(ctx, c.conn, resp)
-		if call := remote.UnaryCallFromContext(ctx); call != nil {
+		call := remote.UnaryCallFromContext(ctx)
+		if call != nil {
 			err = call.FinishClient(ctx, err)
+		}
+		// The ordinary Thrift client (including SHMIPC) and the unary
+		// lifecycle must agree on which replies may publish metadata and
+		// on the retry classification of a failed metadata handler.
+		if call != nil || remote.IsUnaryThrift(ri) {
+			reuse := false
+			if call == nil && ctx.Err() != nil {
+				// The caller may have returned while Read was blocked.
+				err = ctx.Err()
+			}
 			if err == nil {
-				ctx, err = c.transHdlr.OnMessage(ctx, nil, resp)
-			} else if isApplicationException(resp, err) {
+				_, err = c.transHdlr.OnMessage(ctx, nil, resp)
+				if err != nil {
+					// A BizStatusError is the framework's standard business
+					// outcome: publish it on the invocation and let the client
+					// deliver it as-is instead of a retryable wrapper (119).
+					// An already parsed server biz-status stays authoritative;
+					// only the explicit SetBizStatusErr setter may override it.
+					if bizErr, ok := kerrors.FromBizStatusError(err); ok {
+						if setter, ok := ri.Invocation().(rpcinfo.InvocationSetter); ok {
+							if ri.Invocation().BizStatusErr() == nil {
+								setter.SetBizStatusErr(bizErr)
+							}
+							err = nil
+						}
+					}
+				}
+				if err != nil {
+					// The frame decoded successfully. A response-metadata
+					// failure must stay a business-stage error: a raw error
+					// here would be classified as a retryable network receive
+					// failure (119) and could re-deliver the request. Only a
+					// genuinely finished attempt explains the failure; a
+					// handler-owned cancel/deadline stays internal.
+					var attemptErr error
+					if call != nil && call.Attempt != nil {
+						attemptErr = call.Attempt.Err()
+					}
+					if attemptErr != nil {
+						err = attemptErr
+					} else {
+						err = internalMetaError(err)
+					}
+				}
+				reuse = err == nil
+			} else if remote.IsThriftApplicationException(resp, err) {
 				// A legal TApplicationException is a decoded business failure:
 				// run OnMessage exactly once so its response metadata is
 				// delivered, but keep the original exception as the outcome.
-				ctx, _ = c.transHdlr.OnMessage(ctx, nil, resp)
+				_, metaErr := c.transHdlr.OnMessage(ctx, nil, resp)
+				reuse = metaErr == nil
+				if !reuse {
+					_, reuse = kerrors.FromBizStatusError(metaErr)
+					if !reuse {
+						// Disallow ConnKeepTag on a failed metadata callback.
+						releaseRI = nil
+					}
+				}
+			}
+			if call != nil && (call.PendingReuse != nil || call.KeepOnError) {
+				_, reset := ri.To().Tag(rpcinfo.ConnResetTag)
+				keep := reuse && !reset && (call.Attempt == nil || call.Attempt.Err() == nil)
+				if keep && call.KeepOnError {
+					if to := remoteinfo.AsRemoteInfo(ri.To()); to != nil {
+						to.ForceSetTag(rpcinfo.ConnKeepTag, "1")
+					}
+				}
+				call.FinishPendingReuse(keep)
 			}
 		} else {
 			c.transHdlr.OnMessage(ctx, nil, resp)
@@ -164,18 +236,13 @@ func (c *client) Recv(ctx context.Context, ri rpcinfo.RPCInfo, resp remote.Messa
 		// cancel cannot close a connection that is already reusable.
 		call.Attempt.ClearCancelHook()
 	}
-	c.connManager.ReleaseConn(err, ri)
-	c.connManager = nil
+	if c.connManager != nil {
+		c.connManager.ReleaseConn(err, releaseRI)
+		c.connManager = nil
+	}
 	return err
 }
 
-// isApplicationException reports whether err is a legal TApplicationException
-// carried by resp. Only then may OnMessage run on an error path; transport,
-// protocol and timeout errors must not deliver response metadata.
-func isApplicationException(resp remote.Message, err error) bool {
-	if resp == nil || resp.MessageType() != remote.Exception {
-		return false
-	}
-	var appErr *thrift.ApplicationException
-	return errors.As(err, &appErr)
+func internalMetaError(err error) error {
+	return kerrors.NewUnaryHandlerError(err)
 }

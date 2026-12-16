@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cloudwego/gopkg/protocol/thrift"
+
 	"github.com/cloudwego/kitex/internal"
 	"github.com/cloudwego/kitex/pkg/remote/transmeta"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
@@ -23,6 +25,23 @@ var ErrUnaryLifecycleProtocol = errors.New("unary lifecycle requires TTHeader Th
 func UsesSharedHeaders(h UnaryLifecycle) bool {
 	s, ok := h.(interface{ UsesSharedHeaders() bool })
 	return ok && s.UsesSharedHeaders()
+}
+
+// IsUnaryThrift reports whether the ordinary client uses Thrift call/reply
+// semantics. gRPC has a separate metadata and stream lifecycle.
+func IsUnaryThrift(ri rpcinfo.RPCInfo) bool {
+	return ri != nil && ri.Config() != nil && ri.Config().PayloadCodec() == serviceinfo.Thrift &&
+		ri.Config().TransportProtocol()&(transport.GRPC|transport.TTHeaderStreaming) == 0
+}
+
+// IsThriftApplicationException distinguishes a fully decoded exception from
+// a bad envelope, a payload decode failure or an interrupted read.
+func IsThriftApplicationException(resp Message, err error) bool {
+	if err == nil || resp == nil || resp.MessageType() != Exception {
+		return false
+	}
+	var app *thrift.ApplicationException
+	return errors.As(err, &app)
 }
 
 type UnaryLifecycle interface {
@@ -42,6 +61,15 @@ type UnaryLifecycle interface {
 // timeout worker.
 type UnaryLifecyclePrepareOnCaller interface {
 	PrepareOnCaller() bool
+}
+
+// UnaryTargetPreparer lets a lifecycle publish explicit targets before meta
+// handlers encode the request. The regular proxy path merges callopt targets
+// into the egress instance; a lifecycle skips that proxy, so it must restore
+// the same dest-address header itself. The hook runs before WriteMeta on every
+// attempt and must not overwrite a caller-provided target tag.
+type UnaryTargetPreparer interface {
+	PrepareUnaryTargets(context.Context, *UnaryCall)
 }
 
 type UnaryFailureStage uint8
@@ -68,9 +96,14 @@ type UnaryCall struct {
 	WriteStart, WriteEnd, ReadEnd   time.Time
 	HandlerStart, HandlerEnd        time.Time
 	Reused                          bool
-	MetaPrepared                    bool
-	Started                         bool
-	Finished                        bool
+	// ShortConnection is set by the client or ClientPrepare for this attempt.
+	// A short request must neither borrow nor return an idle connection.
+	ShortConnection bool
+	// KeepOnError is provisional until the metadata callbacks finish.
+	KeepOnError  bool
+	MetaPrepared bool
+	Started      bool
+	Finished     bool
 	// WriteDeferred means the transport owns the write result and completes
 	// the lifecycle after the send resolves. The request epilogue must not
 	// complete, recycle or reset this call.
@@ -79,8 +112,18 @@ type UnaryCall struct {
 	// config. ClientPrepare may change the effective wire protocol; the
 	// response lifecycle check must use the declared protocol instead.
 	DeclaredProtocol transport.Protocol
-	Lifecycle        UnaryLifecycle
-	dialer           Dialer
+	// FixedTargets is the client-level explicit target list
+	// (client.WithHostPorts). ExplicitHostPort is the per-call target
+	// (callopt.WithHostPort) captured before any attempt rewrites ri.To().
+	// Both are read-only during an attempt; the lifecycle publishes them as
+	// the dest-address tag before meta handlers run.
+	FixedTargets     string
+	ExplicitHostPort string
+	// PendingReuse holds a transport slot that ClientFinish found reusable.
+	// Only OnMessage can confirm it after applying response metadata.
+	PendingReuse interface{ Finish(reuse bool) }
+	Lifecycle    UnaryLifecycle
+	dialer       Dialer
 }
 
 type UnaryWire struct {
@@ -119,8 +162,18 @@ func UnaryCallFromContext(ctx context.Context) *UnaryCall {
 }
 
 func (c *UnaryCall) Recycle() {
+	// A panic or early return before OnMessage completed must drop the slot.
+	c.FinishPendingReuse(false)
 	*c = UnaryCall{}
 	unaryCallPool.Put(c)
+}
+
+// FinishPendingReuse releases the slot exactly once, including during unwind.
+func (c *UnaryCall) FinishPendingReuse(reuse bool) {
+	if slot := c.PendingReuse; slot != nil {
+		c.PendingReuse = nil
+		slot.Finish(reuse)
+	}
 }
 
 func (c *UnaryCall) FinishClient(ctx context.Context, err error) error {

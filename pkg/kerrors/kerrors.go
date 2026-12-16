@@ -17,9 +17,11 @@
 package kerrors
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"strings"
 )
@@ -114,10 +116,35 @@ func (be *basicError) Timeout() bool {
 
 // DetailedError contains more information.
 type DetailedError struct {
-	basic    *basicError
-	cause    error
-	stack    string
-	extraMsg string
+	basic        *basicError
+	cause        error
+	stack        string
+	extraMsg     string
+	unaryHandler bool
+}
+
+// NewUnaryHandlerError classifies a local unary handler failure.
+// Keep ordinary causes inspectable. A handler's own framework, timeout or
+// stream termination error does not describe the completed RPC transport.
+func NewUnaryHandlerError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var basic *basicError // DetailedError.As also exposes its basic error.
+	var network net.Error
+	if errors.As(err, &basic) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, net.ErrClosed) || errors.Is(err, context.Canceled) ||
+		errors.Is(err, context.DeadlineExceeded) || os.IsTimeout(err) ||
+		(errors.As(err, &network) && network.Timeout()) {
+		err = errors.New(err.Error())
+	}
+	return &DetailedError{basic: ErrInternalException, cause: err, unaryHandler: true}
+}
+
+// IsUnaryHandlerError distinguishes local handler failures from I/O errors.
+func IsUnaryHandlerError(err error) bool {
+	de, ok := err.(*DetailedError)
+	return ok && de != nil && de.unaryHandler
 }
 
 // Error implements the error interface.

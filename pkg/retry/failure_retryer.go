@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cloudwego/kitex/internal/backward"
 	"github.com/cloudwego/kitex/pkg/circuitbreak"
 	"github.com/cloudwego/kitex/pkg/kerrors"
 	"github.com/cloudwego/kitex/pkg/klog"
@@ -95,6 +96,7 @@ func (r *failureRetryer) Do(ctx context.Context, rpcCall RPCCallFunc, firstRI rp
 	}()
 	startTime := time.Now()
 	var curResp interface{}
+	var attemptCtx context.Context
 	newRespFunc := getNewRespFunc(firstRI.Invocation().MethodInfo())
 	for i := 0; i <= retryTimes; i++ {
 		var callStart time.Time
@@ -121,16 +123,18 @@ func (r *failureRetryer) Do(ctx context.Context, rpcCall RPCCallFunc, firstRI rp
 			recordRetryStat(cbKey, r.cbContainer.cbPanel, callTimes)
 		}
 		curResp = newRespFunc()
-		cRI, err = rpcCall(ctx, r, req, curResp)
+		attemptCtx = backward.Fork(ctx)
+		cRI, err = rpcCall(attemptCtx, r, req, curResp)
 		callCosts.WriteString(strconv.FormatInt(time.Since(callStart).Microseconds(), 10))
 
 		if !r.cbContainer.enablePercentageLimit && r.cbContainer.cbStat {
 			circuitbreak.RecordStat(ctx, req, nil, err, cbKey, r.cbContainer.cbCtl, r.cbContainer.cbPanel)
 		}
-		if !r.isRetryResult(ctx, cRI, curResp, err, r.policy) {
+		if !r.isRetryResult(attemptCtx, cRI, curResp, err, r.policy) {
 			break
 		}
 	}
+	backward.Publish(attemptCtx)
 	shallowCopyResults(curResp, resp)
 	recordRetryInfo(cRI, callTimes, callCosts.String())
 	if err == nil && callTimes == 1 {

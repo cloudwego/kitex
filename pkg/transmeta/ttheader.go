@@ -18,11 +18,13 @@ package transmeta
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
 
 	"github.com/cloudwego/kitex/pkg/kerrors"
+	"github.com/cloudwego/kitex/pkg/klog"
 	"github.com/cloudwego/kitex/pkg/remote"
 	"github.com/cloudwego/kitex/pkg/remote/transmeta"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
@@ -89,19 +91,56 @@ func (ch *clientTTHeaderHandler) ReadMeta(ctx context.Context, msg remote.Messag
 	ri := msg.RPCInfo()
 	headers := remote.Headers(msg)
 
-	bizErr, err := parseBizStatusErr(headers.String)
+	// The peer's drain signal remains valid even if biz-status is malformed.
+	if val := ReadConnResetTag(headers); val != "" {
+		if ei := rpcinfo.AsTaggable(ri.To()); ei != nil {
+			ei.SetTag(rpcinfo.ConnResetTag, val)
+		}
+	}
+	bizErr, err := ReadUnaryBizStatus(ctx, headers)
 	if err != nil {
 		return ctx, err
 	}
 	if setter, ok := ri.Invocation().(rpcinfo.InvocationSetter); ok && bizErr != nil {
 		setter.SetBizStatusErr(bizErr)
 	}
-	if val, ok := headers.StringValue(transmeta.HeaderConnectionReadyToReset); ok {
-		if ei := rpcinfo.AsTaggable(ri.To()); ei != nil {
-			ei.SetTag(rpcinfo.ConnResetTag, val)
-		}
-	}
 	return ctx, nil
+}
+
+// ReadConnResetTag returns the client's drain decision. The presence of
+// crrst requests a reset even if its wire value is empty. Keep the original
+// response header unchanged for backward metadata consumers.
+func ReadConnResetTag(headers remote.HeaderAccess) string {
+	v, ok := headers.StringValue(transmeta.HeaderConnectionReadyToReset)
+	if ok && v == "" {
+		return "1"
+	}
+	return v
+}
+
+// ReadUnaryBizStatus treats an empty status as absent for older peers.
+// Optional diagnostics cannot invalidate a valid server business code.
+func ReadUnaryBizStatus(ctx context.Context, headers remote.HeaderAccess) (kerrors.BizStatusErrorIface, error) {
+	s, present := headers.StringValue(bizStatus)
+	if !present || s == "" {
+		return nil, nil
+	}
+	n, err := strconv.ParseInt(s, 10, 32)
+	if err != nil {
+		return nil, errors.New("kitex: invalid biz-status, expected a signed 32-bit decimal integer")
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	code, msg := int32(n), headers.String(bizMessage)
+	if raw := headers.String(bizExtra); raw != "" {
+		extra, err := utils.JSONStr2Map(raw)
+		if err == nil {
+			return kerrors.NewBizStatusErrorWithExtra(code, msg, extra), nil
+		}
+		klog.CtxWarnf(ctx, "KITEX: malformed biz-extra, code=%d, extra_len=%d", code, len(raw))
+	}
+	return kerrors.NewBizStatusError(code, msg), nil
 }
 
 func ParseBizStatusErr(strInfo map[string]string) (kerrors.BizStatusErrorIface, error) {

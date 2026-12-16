@@ -214,12 +214,15 @@ func (p *recordingConnPool) Discard(net.Conn) error {
 
 func (p *recordingConnPool) Close() error { return nil }
 
-func newReleaseConnRPCInfo(addr net.Addr, keepTag bool) rpcinfo.RPCInfo {
+func newReleaseConnRPCInfo(addr net.Addr, keepTag, resetTag bool) rpcinfo.RPCInfo {
 	from := rpcinfo.NewEndpointInfo("from", "method", nil, nil)
 	to := remoteinfo.NewRemoteInfo(&rpcinfo.EndpointBasicInfo{}, "")
 	to.SetInstance(discovery.NewInstance(addr.Network(), addr.String(), discovery.DefaultWeight, nil))
 	if keepTag {
 		to.ForceSetTag(rpcinfo.ConnKeepTag, "1")
+	}
+	if resetTag {
+		to.ForceSetTag(rpcinfo.ConnResetTag, "1")
 	}
 	conf := rpcinfo.NewRPCConfig()
 	return rpcinfo.NewRPCInfo(from, to, rpcinfo.NewInvocation("", ""), conf, rpcinfo.NewRPCStats())
@@ -227,7 +230,9 @@ func newReleaseConnRPCInfo(addr net.Addr, keepTag bool) rpcinfo.RPCInfo {
 
 // TestReleaseConnKeepsConnOnApplicationError covers the sidecar-alignment
 // rule: an application-level error (decoded Thrift exception / biz status)
-// leaves the connection healthy; only transport errors discard it.
+// leaves the connection healthy; only transport errors discard it. An
+// explicit ConnResetTag always wins, even when the error itself would keep
+// the connection (application exception / biz status).
 func TestReleaseConnKeepsConnOnApplicationError(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -238,18 +243,22 @@ func TestReleaseConnKeepsConnOnApplicationError(t *testing.T) {
 		name        string
 		err         error
 		keepTag     bool
+		resetTag    bool
 		wantPut     int
 		wantDiscard int
 	}{
-		{"transport error", errors.New("connection reset by peer"), false, 0, 1},
-		{"application error with keep tag", errors.New("unknown method"), true, 1, 0},
-		{"biz status error", kerrors.NewBizStatusError(1001, "biz"), false, 1, 0},
+		{"transport error", errors.New("connection reset by peer"), false, false, 0, 1},
+		{"application error with keep tag", errors.New("unknown method"), true, false, 1, 0},
+		{"biz status error", kerrors.NewBizStatusError(1001, "biz"), false, false, 1, 0},
+		{"application error with reset tag", errors.New("unknown method"), true, true, 0, 1},
+		{"biz status with reset tag", kerrors.NewBizStatusError(1001, "biz"), false, true, 0, 1},
+		{"reset tag without keep", errors.New("unknown method"), false, true, 0, 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			pool := &recordingConnPool{}
 			cm := &ConnWrapper{connPool: pool, conn: conn}
-			cm.ReleaseConn(tc.err, newReleaseConnRPCInfo(addr, tc.keepTag))
+			cm.ReleaseConn(tc.err, newReleaseConnRPCInfo(addr, tc.keepTag, tc.resetTag))
 			test.Assert(t, pool.puts == tc.wantPut, pool.puts)
 			test.Assert(t, pool.discards == tc.wantDiscard, pool.discards)
 		})

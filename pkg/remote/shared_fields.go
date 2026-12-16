@@ -119,7 +119,10 @@ func (s *sharedFields) find(integer bool, id uint16, key string) []byte {
 		}
 		return nil
 	}
-	for i := 0; i < s.block.count; i++ {
+	// Scan backwards: the block appends entries in wire order and a duplicate
+	// key must resolve to the last occurrence, matching the full TTHeader
+	// decoder and the fixed slot table (which also stores the latest entry).
+	for i := s.block.count - 1; i >= 0; i-- {
 		e := s.entry(i)
 		if binary.LittleEndian.Uint16(e) == kind &&
 			((integer && binary.LittleEndian.Uint16(e[2:]) == id) || (!integer && s.span(e[8:]) == key)) {

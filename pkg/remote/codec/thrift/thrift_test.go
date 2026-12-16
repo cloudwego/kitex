@@ -187,8 +187,8 @@ func TestNormal(t *testing.T) {
 			wl := bw.WrittenLen()
 			bw.Flush()
 
-			// decode server side
-			recvMsg := newMsg(nil)
+			// The response belongs to the invocation used by the encoder.
+			recvMsg := initClientRecvMsg(sendMsg.RPCInfo())
 			recvMsg.SetPayloadLen(wl)
 			test.Assert(t, err == nil, err)
 			err = payloadCodec.Unmarshal(ctx, recvMsg, bb)
@@ -411,4 +411,42 @@ func prepareReq() *mt.MockReq {
 
 func newMockTestArgs() interface{} {
 	return mt.NewMockTestArgs()
+}
+
+func TestThriftExceptionIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name, method string
+		seq          int32
+		wantApp      bool
+		wantSeq      bool
+	}{
+		{"valid", "mock", 23, true, false},
+		{"proxy", "mock", 0, true, false},
+		{"anonymous proxy", "", 0, true, false},
+		{"wrong method", "other", 23, false, false},
+		{"wrong proxy method", "other", 0, false, false},
+		{"missing method", "", 23, false, false},
+		{"wrong sequence", "mock", 24, false, true},
+		{"negative sequence", "mock", -1, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			ex := thrift.NewApplicationException(remote.InternalError, "failure")
+			data := make([]byte, thrift.Binary.MessageBeginLength(tc.method)+ex.BLength())
+			n := thrift.Binary.WriteMessageBegin(data, tc.method, thrift.EXCEPTION, tc.seq)
+			ex.FastWriteNocopy(data[n:], nil)
+			recv := newMsg(nil)
+			defer remote.RecycleMessage(recv)
+			recv.SetMessageType(remote.Reply)
+			recv.RPCInfo().Invocation().(rpcinfo.InvocationSetter).SetSeqID(23)
+			recv.SetPayloadLen(len(data))
+			in := remote.NewReaderBuffer(data)
+			defer in.Release(nil)
+			err := payloadCodec.Unmarshal(ctx, recv, in)
+			var trans *remote.TransError
+			if err == nil || remote.IsThriftApplicationException(recv, err) != tc.wantApp || (errors.As(err, &trans) && trans.TypeID() == remote.BadSequenceID) != tc.wantSeq {
+				t.Fatalf("sequence=%d method=%q: %v", tc.seq, tc.method, err)
+			}
+		})
+	}
 }

@@ -23,6 +23,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bytedance/gopkg/cloud/metainfo"
+
 	"github.com/cloudwego/kitex/internal/test"
 	"github.com/cloudwego/kitex/pkg/endpoint"
 	"github.com/cloudwego/kitex/pkg/kerrors"
@@ -325,5 +327,40 @@ func BenchmarkRPCTimeoutMW(b *testing.B) {
 	ep := mw(func(ctx context.Context, req, resp interface{}) (err error) { return nil })
 	for i := 0; i < b.N; i++ {
 		ep(ctx, b, b)
+	}
+}
+
+func TestTimeoutWorkerBackwardIsolation(t *testing.T) {
+	ctx := metainfo.WithBackwardValues(rpcinfo.NewCtxWithRPCInfo(context.Background(), mockRPCInfo(time.Second)))
+	metainfo.SetBackwardValue(ctx, "prior", "keep")
+	base, cancel := context.WithCancel(ctx)
+	defer cancel()
+	release, done := make(chan struct{}), make(chan struct{})
+	mw := rpcTimeoutMW(context.Background())(func(worker context.Context, _, _ interface{}) error {
+		metainfo.SetBackwardValue(worker, "prior", "worker")
+		cancel()
+		<-release
+		metainfo.SetBackwardValue(worker, "late", "discard")
+		close(done)
+		return nil
+	})
+	err := mw(base, nil, nil)
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("worker did not finish")
+	}
+	got := metainfo.RecvAllBackwardValues(ctx)
+	if err == nil || len(got) != 1 || got["prior"] != "keep" {
+		t.Fatalf("error=%v receiver=%v", err, got)
+	}
+	// The same canceled parent must not dispatch another request.
+	mw = rpcTimeoutMW(context.Background())(func(context.Context, interface{}, interface{}) error {
+		t.Error("dispatched with canceled parent")
+		return nil
+	})
+	if mw(base, nil, nil) == nil {
+		t.Fatal("canceled call succeeded")
 	}
 }

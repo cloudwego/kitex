@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cloudwego/kitex/internal/backward"
 	"github.com/cloudwego/kitex/pkg/circuitbreak"
 	"github.com/cloudwego/kitex/pkg/gofunc"
 	"github.com/cloudwego/kitex/pkg/klog"
@@ -122,6 +123,7 @@ func (r *mixedRetryer) Do(ctx context.Context, rpcCall RPCCallFunc, firstRI rpci
 				if atomic.LoadInt32(&abort) == 1 {
 					return
 				}
+				attemptCtx := backward.Fork(ctx)
 				var (
 					e       error
 					cRI     rpcinfo.RPCInfo
@@ -131,7 +133,7 @@ func (r *mixedRetryer) Do(ctx context.Context, rpcCall RPCCallFunc, firstRI rpci
 					if panicInfo := recover(); panicInfo != nil {
 						e = panicToErr(ctx, panicInfo, firstRI)
 					}
-					callDone <- resultWrapper{cRI, curResp, e}
+					callDone <- resultWrapper{ctx: attemptCtx, ri: cRI, resp: curResp, err: e}
 				}()
 				ct := atomic.AddInt32(&callTimes, 1)
 				callStart := time.Now()
@@ -139,7 +141,7 @@ func (r *mixedRetryer) Do(ctx context.Context, rpcCall RPCCallFunc, firstRI rpci
 					// record stat before call since requests may be slow, making the limiter more accurate
 					recordRetryStat(cbKey, r.cbContainer.cbPanel, ct)
 				}
-				cRI, e = rpcCall(ctx, r, req, curResp)
+				cRI, e = rpcCall(attemptCtx, r, req, curResp)
 				recordCost(ct, callStart, &recordCostDoing, &callCosts, &abort, e)
 				if !r.cbContainer.enablePercentageLimit && r.cbContainer.cbStat {
 					circuitbreak.RecordStat(ctx, req, nil, e, cbKey, r.cbContainer.cbCtl, r.cbContainer.cbPanel)
@@ -159,7 +161,7 @@ func (r *mixedRetryer) Do(ctx context.Context, rpcCall RPCCallFunc, firstRI rpci
 			if doneCount < retryTimes+1 {
 				if callCount < retryTimes+1 {
 					// Check if the result needs retry first to avoid unnecessary backoff on success
-					if r.isRetryResult(ctx, res.ri, res.resp, res.err, &r.policy.FailurePolicy) {
+					if r.isRetryResult(res.ctx, res.ri, res.resp, res.err, &r.policy.FailurePolicy) {
 						// there is potential backoff logic in ShouldRetry
 						if msg, ok := r.ShouldRetry(ctx, nil, callCount, req, cbKey); ok {
 							doCall = true
@@ -170,12 +172,13 @@ func (r *mixedRetryer) Do(ctx context.Context, rpcCall RPCCallFunc, firstRI rpci
 							appendErrMsg(res.err, appendMsg)
 						}
 					}
-				} else if r.isRetryResult(ctx, res.ri, res.resp, res.err, &r.policy.FailurePolicy) {
+				} else if r.isRetryResult(res.ctx, res.ri, res.resp, res.err, &r.policy.FailurePolicy) {
 					continue
 				}
 			}
 			atomic.StoreInt32(&abort, 1)
 			recordRetryInfo(res.ri, atomic.LoadInt32(&callTimes), callCosts.String())
+			backward.Publish(res.ctx)
 			shallowCopyResults(res.resp, resp)
 			return res.ri, false, res.err
 		}

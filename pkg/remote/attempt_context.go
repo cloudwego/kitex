@@ -26,10 +26,13 @@ type AttemptContext struct {
 	parentKnown bool
 	initialized bool // Done belongs to the attempt after Init, guarded by mu
 
-	dl  time.Time
-	ch  chan struct{}
-	mu  sync.Mutex
-	err error
+	dl time.Time
+	// parentDL is the caller's original deadline. A governed ClientPrepare may
+	// lengthen the RPC budget, but the attempt must never outlive the parent.
+	parentDL time.Time
+	ch       chan struct{}
+	mu       sync.Mutex
+	err      error
 	// Publish err once. It is immutable after canceled becomes true.
 	canceled atomic.Bool
 
@@ -53,7 +56,7 @@ func NewAttemptContext(ctx context.Context, call *UnaryCall, timeout time.Durati
 		call.Attempt = a
 	}
 	if deadline, ok := ctx.Deadline(); ok {
-		a.dl = deadline
+		a.dl, a.parentDL = deadline, deadline
 	}
 	if timeout != 0 {
 		dl := time.Now().Add(timeout)
@@ -64,16 +67,27 @@ func NewAttemptContext(ctx context.Context, call *UnaryCall, timeout time.Durati
 	return a
 }
 
-// SetDeadline arms or extends the attempt deadline before the IO phase runs.
+// SetDeadline recomputes the attempt deadline before the IO phase runs. The
+// value is min(now+timeout, parentDL), so a ClientPrepare that changes the
+// unlocked RPC budget can both shorten (5 s -> 3 s) and lengthen (50 ms -> 3 s)
+// the attempt, while the caller's deadline always stays authoritative.
 func (a *AttemptContext) SetDeadline(timeout time.Duration) {
 	dl := time.Now().Add(timeout)
-	if a.dl.IsZero() || dl.Before(a.dl) {
-		a.dl = dl
+	if !a.parentDL.IsZero() && dl.After(a.parentDL) {
+		dl = a.parentDL
 	}
+	a.dl = dl
 }
 
 // Deadline implements context.Context.
 func (a *AttemptContext) Deadline() (time.Time, bool) { return a.dl, !a.dl.IsZero() }
+
+// TimerDeadline reports when a local alarm is needed. If the parent's
+// deadline wins, its watcher delivers the cancellation and its custom cause.
+// A second timer at exactly that deadline could run before the parent's.
+func (a *AttemptContext) TimerDeadline() (time.Time, bool) {
+	return a.dl, !a.dl.IsZero() && (a.parentDone == nil || !a.dl.Equal(a.parentDL))
+}
 
 // An attempt canceled before its first Done observer can share a closed
 // channel. An observed channel stays private for the lifetime of the attempt.
@@ -149,6 +163,19 @@ func (a *AttemptContext) Err() error {
 		return a.err
 	}
 	return a.parentErr()
+}
+
+// CheckBeforeSend also checks the wall clock. A synchronous dial or encode
+// can use up the budget before the attempt timer gets a chance to run.
+func (a *AttemptContext) CheckBeforeSend(now time.Time) error {
+	if err := a.Err(); err != nil {
+		return err
+	}
+	if !a.dl.IsZero() && !now.Before(a.dl) {
+		a.Cancel(context.DeadlineExceeded)
+		return a.Err()
+	}
+	return nil
 }
 
 // SetCancelHook registers a function that wakes a blocking transport read.
@@ -247,6 +274,47 @@ func (a *AttemptContext) Cancel(err error) {
 		return
 	}
 	a.mu.Unlock()
+}
+
+// attemptValuesCtx keeps values produced by WriteMeta while the lifetime
+// (deadline/Done/Err) comes from the attempt context, so a derived short
+// deadline or a canceled child context never leaks into the I/O phase.
+type attemptValuesCtx struct {
+	context.Context
+	values context.Context
+}
+
+func (c attemptValuesCtx) Value(key any) any {
+	return UnaryMetaValue(c.values, c.Context, key)
+}
+
+// WithUnaryMetaValues keeps the values of derived while the lifetime comes
+// from base. A nil or identical context returns base, and a context that only
+// added values (the common case) is returned as is, so both paths allocate
+// nothing; only a changed Done channel or deadline needs the wrapper.
+func WithUnaryMetaValues(base, derived context.Context) context.Context {
+	if derived == nil || derived == base {
+		return base
+	}
+	derivedDL, hasDerivedDL := derived.Deadline()
+	baseDL, hasBaseDL := base.Deadline()
+	if derived.Done() == base.Done() && hasDerivedDL == hasBaseDL && derivedDL.Equal(baseDL) {
+		return derived
+	}
+	return attemptValuesCtx{Context: base, values: derived}
+}
+
+// UnaryMetaValue reads WriteMeta values while keeping the cancellation cause
+// of the actual attempt. A nil value may intentionally shadow the parent's
+// value. Only inherit state filtered out by WithoutCancel, not ordinary keys.
+func UnaryMetaValue(values, lifetime context.Context, key any) any {
+	if v := context.WithoutCancel(values).Value(key); v != nil {
+		return v
+	}
+	if v := lifetime.Value(key); v != nil && context.WithoutCancel(lifetime).Value(key) == nil {
+		return v
+	}
+	return nil
 }
 
 // Value implements context.Context: the attempt's UnaryCall first, then the

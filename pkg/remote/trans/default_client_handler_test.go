@@ -20,6 +20,7 @@ import (
 	"context"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/cloudwego/kitex/internal/mocks"
 	mockmessage "github.com/cloudwego/kitex/internal/mocks/message"
@@ -78,4 +79,57 @@ func TestDefaultCliTransHandler(t *testing.T) {
 	test.Assert(t, err == nil, err)
 	test.Assert(t, tagEncode == 1, tagEncode)
 	test.Assert(t, tagDecode == 1, tagDecode)
+}
+
+type observeFlush struct {
+	remote.ByteBuffer
+	flushed bool
+}
+
+func (b *observeFlush) Flush() error {
+	b.flushed = true
+	return nil
+}
+
+func TestUnaryClientSkipsFlushAfterDeadline(t *testing.T) {
+	call := &remote.UnaryCall{}
+	ctx := remote.NewAttemptContext(context.Background(), call, time.Minute)
+	defer ctx.Close()
+	buf := &observeFlush{ByteBuffer: remote.NewReaderWriterBuffer(16)}
+	ext := &MockExtension{
+		NewWriteByteBufferFunc: func(context.Context, net.Conn, remote.Message) remote.ByteBuffer { return buf },
+	}
+	opt := &remote.ClientOption{Codec: &MockCodec{
+		EncodeFunc: func(context.Context, remote.Message, remote.ByteBuffer) error {
+			// No timer is armed. Only the pre-flush clock check can catch this.
+			ctx.SetDeadline(-time.Second)
+			return nil
+		},
+	}}
+	handler, err := NewDefaultCliTransHandler(opt, ext)
+	test.Assert(t, err == nil)
+	msg := &mockmessage.MockMessage{RPCInfoFunc: func() rpcinfo.RPCInfo { return newMockRPCInfo() }}
+	_, err = handler.Write(ctx, &mocks.Conn{}, msg)
+	if err != context.DeadlineExceeded || ctx.Err() != err || buf.flushed || !call.WriteStart.IsZero() {
+		t.Fatalf("err=%v ctx=%v flushed=%v write=%v", err, ctx.Err(), buf.flushed, call.WriteStart)
+	}
+}
+
+func TestOrdinaryClientSkipsFlushAfterCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	buf := &observeFlush{ByteBuffer: remote.NewReaderWriterBuffer(16)}
+	ext := &MockExtension{NewWriteByteBufferFunc: func(context.Context, net.Conn, remote.Message) remote.ByteBuffer { return buf }}
+	opt := &remote.ClientOption{Codec: &MockCodec{EncodeFunc: func(context.Context, remote.Message, remote.ByteBuffer) error {
+		cancel()
+		return nil
+	}}}
+	handler, err := NewDefaultCliTransHandler(opt, ext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := &mockmessage.MockMessage{RPCInfoFunc: func() rpcinfo.RPCInfo { return newMockRPCInfo() }}
+	if _, err = handler.Write(ctx, &mocks.Conn{}, msg); err != context.Canceled || buf.flushed {
+		t.Fatalf("err=%v flushed=%v", err, buf.flushed)
+	}
 }

@@ -57,16 +57,19 @@ func fastMarshal(out bufiox.Writer, methodName string, msgType remote.MessageTyp
 	return nw.MallocAck(mallocLen)
 }
 
-func fastUnmarshal(trans bufiox.Reader, data interface{}, dataLen int) error {
+func fastUnmarshal(trans bufiox.Reader, data interface{}, dataLen int, checkSize bool) error {
 	msg := data.(thrift.FastCodec)
 	if dataLen > 0 {
 		buf, err := trans.Next(dataLen)
 		if err != nil {
 			return remote.NewTransError(remote.ProtocolError, err)
 		}
-		_, err = msg.FastRead(buf)
+		n, err := msg.FastRead(buf)
 		if err != nil {
 			return remote.NewTransError(remote.ProtocolError, err)
+		}
+		if checkSize {
+			return checkThriftSize(n, dataLen)
 		}
 		return nil
 	}
