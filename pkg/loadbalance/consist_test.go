@@ -422,3 +422,56 @@ func BenchmarkConsistPicker_RandomDistributionKey(bb *testing.B) {
 		n *= 10
 	}
 }
+
+func TestConsistPicker_Next_NonPositiveWeight(t *testing.T) {
+	var key string
+	opt := newTestConsistentHashOption()
+	opt.Weighted = true
+	opt.GetKey = func(ctx context.Context, request interface{}) string {
+		return key
+	}
+	cb := NewConsistBalancer(opt)
+
+	// pick returns the picked instance, and reports whether picking panicked.
+	pick := func(res discovery.Result) (ins discovery.Instance, panicked bool) {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		return cb.GetPicker(res).Next(context.TODO(), nil), false
+	}
+
+	allBad := discovery.Result{Instances: []discovery.Instance{
+		discovery.NewInstance("tcp", "addr1", 0, nil),
+		discovery.NewInstance("tcp", "addr2", -1, nil),
+	}}
+	allZero := discovery.Result{Instances: []discovery.Instance{
+		discovery.NewInstance("tcp", "addr1", 0, nil),
+	}}
+	for _, res := range []discovery.Result{allBad, allZero} {
+		ins, panicked := pick(res)
+		test.Assert(t, !panicked)
+		test.Assert(t, ins == nil)
+	}
+
+	good := discovery.NewInstance("tcp", "addr3", 10, nil)
+	mixed := discovery.Result{Instances: []discovery.Instance{
+		discovery.NewInstance("tcp", "addr1", 0, nil),
+		discovery.NewInstance("tcp", "addr2", -5, nil),
+		good,
+	}}
+	for i := 0; i < 100; i++ {
+		key = strconv.Itoa(i)
+		ins, panicked := pick(mixed)
+		test.Assert(t, !panicked)
+		test.Assert(t, ins == good)
+	}
+
+	// Without Weighted, weights are ignored by design, so every instance gets virtual nodes.
+	opt.Weighted = false
+	cb = NewConsistBalancer(opt)
+	ins, panicked := pick(allBad)
+	test.Assert(t, !panicked)
+	test.Assert(t, ins != nil)
+}
