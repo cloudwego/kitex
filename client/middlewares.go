@@ -197,9 +197,9 @@ func newIOErrorHandleMW(errHandle func(context.Context, error) error, unaryLifec
 			}
 			// rpcTimeoutMW normally reports these outside the I/O middleware.
 			// A unary lifecycle has already attributed them inside the endpoint.
-			// A local metadata failure is already classified, including on
-			// ordinary Thrift clients. An I/O hook must not make it retryable.
-			if kerrors.IsUnaryHandlerError(err) || (unaryLifecycle && isUnaryTimeout(err)) {
+			// Local unary and metadata failures are already classified. An I/O
+			// hook must not turn them into retryable network errors.
+			if kerrors.IsUnaryHandlerError(err) || kerrors.IsUnaryLocalError(err) || (unaryLifecycle && isUnaryTimeout(err)) {
 				return err
 			}
 			return errHandle(ctx, err)
@@ -227,7 +227,7 @@ func isRemoteErr(err error) bool {
 // when no ErrorHandler is specified with Option `client.WithErrorHandler`, this ErrorHandler will be injected.
 // for thrift、KitexProtobuf, >= v0.4.0 wrap protocol error to TransError, which will be more friendly.
 func DefaultClientErrorHandler(ctx context.Context, err error) error {
-	if kerrors.IsUnaryHandlerError(err) {
+	if kerrors.IsUnaryHandlerError(err) || kerrors.IsUnaryLocalError(err) {
 		return err
 	}
 	if isRemoteErr(err) {
@@ -240,7 +240,7 @@ func DefaultClientErrorHandler(ctx context.Context, err error) error {
 
 // ClientErrorHandlerWithAddr is ErrorHandler for client, which will add remote addr info into error
 func ClientErrorHandlerWithAddr(ctx context.Context, err error) error {
-	if kerrors.IsUnaryHandlerError(err) {
+	if kerrors.IsUnaryHandlerError(err) || kerrors.IsUnaryLocalError(err) {
 		return err
 	}
 	addrStr := getRemoteAddr(ctx)

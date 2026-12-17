@@ -201,6 +201,27 @@ func TestReadMetaErrorHandlers(t *testing.T) {
 	}
 }
 
+func TestUnaryLocalErrorClassification(t *testing.T) {
+	cause := errors.New("ring full")
+	local := kerrors.NewUnaryLocalError(kerrors.ErrOverlimit.WithCause(cause))
+	for _, handler := range []func(context.Context, error) error{nil, DefaultClientErrorHandler, ClientErrorHandlerWithAddr} {
+		for _, lifecycle := range []bool{false, true} {
+			ep := newIOErrorHandleMW(handler, lifecycle)(func(context.Context, any, any) error { return local })
+			got := ep(context.Background(), nil, nil)
+			if got != local || !errors.Is(got, kerrors.ErrOverlimit) || !errors.Is(got, cause) ||
+				errors.Is(got, kerrors.ErrRemoteOrNetwork) {
+				t.Fatalf("local overload was reclassified: %v", got)
+			}
+		}
+		wrapped := kerrors.ErrGetConnection.WithCause(local)
+		ep := newIOErrorHandleMW(handler, true)(func(context.Context, any, any) error { return wrapped })
+		got := ep(context.Background(), nil, nil)
+		if !errors.Is(got, kerrors.ErrRemoteOrNetwork) || !errors.Is(got, kerrors.ErrGetConnection) {
+			t.Fatalf("outer connection failure lost its classification: %v", got)
+		}
+	}
+}
+
 func TestDefaultErrorHandler(t *testing.T) {
 	tcpAddr, _ := net.ResolveTCPAddr("tcp", tcpAddrStr)
 	ri := rpcinfo.NewRPCInfo(nil, rpcinfo.NewEndpointInfo("mockService", "mockMethod", tcpAddr, nil),

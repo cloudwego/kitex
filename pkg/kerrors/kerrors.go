@@ -121,6 +121,39 @@ type DetailedError struct {
 	stack        string
 	extraMsg     string
 	unaryHandler bool
+	unaryLocal   bool
+}
+
+// NewUnaryLocalError marks an already classified unary failure as local, so
+// client I/O error handlers do not turn it into a remote or network failure.
+// Detailed errors retain their type, cause and diagnostic fields. Only use it
+// when the failure is known to have occurred locally.
+func NewUnaryLocalError(err error) error {
+	switch e := err.(type) {
+	case nil:
+		return nil
+	case *DetailedError:
+		if e == nil {
+			return nil
+		}
+		marked := *e
+		marked.unaryLocal = true
+		return &marked
+	case *basicError:
+		if e == nil {
+			return nil
+		}
+		return &DetailedError{basic: e, unaryLocal: true}
+	default:
+		return &DetailedError{basic: ErrInternalException, cause: err, unaryLocal: true}
+	}
+}
+
+// IsUnaryLocalError checks the outer classification. A transport error that
+// wraps a local error must keep its own classification.
+func IsUnaryLocalError(err error) bool {
+	de, ok := err.(*DetailedError)
+	return ok && de != nil && de.unaryLocal
 }
 
 // NewUnaryHandlerError classifies a local unary handler failure.

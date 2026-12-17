@@ -63,6 +63,32 @@ func TestIsKitexError(t *testing.T) {
 	test.Assert(t, IsKitexError(e))
 }
 
+func TestUnaryLocalError(t *testing.T) {
+	cause := errors.New("ring full")
+	original := ErrOverlimit.WithCauseAndExtraMsg(cause, "local")
+	marked := NewUnaryLocalError(original)
+	if !IsUnaryLocalError(marked) || IsUnaryLocalError(original) {
+		t.Fatalf("local marker changed the original error: original=%v marked=%v", original, marked)
+	}
+	if marked.Error() != original.Error() || !errors.Is(marked, ErrOverlimit) || !errors.Is(marked, cause) {
+		t.Fatalf("local marker lost classification or cause: %v", marked)
+	}
+	if got := marked.(*DetailedError).ErrorType(); got != ErrOverlimit {
+		t.Fatalf("ErrorType() = %v, want ErrOverlimit", got)
+	}
+	outer := ErrGetConnection.WithCause(marked)
+	if IsUnaryLocalError(outer) || !errors.Is(outer, ErrGetConnection) {
+		t.Fatalf("outer connection failure inherited the local marker: %v", outer)
+	}
+	if NewUnaryLocalError(nil) != nil || !errors.Is(NewUnaryLocalError(ErrOverlimit), ErrOverlimit) {
+		t.Fatal("local marker did not preserve nil or basic errors")
+	}
+	plain := NewUnaryLocalError(cause)
+	if !IsUnaryLocalError(plain) || !errors.Is(plain, ErrInternalException) || !errors.Is(plain, cause) {
+		t.Fatalf("plain local error lost its cause: %v", plain)
+	}
+}
+
 func TestIs(t *testing.T) {
 	any := errors.New("any error")
 
