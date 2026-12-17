@@ -422,3 +422,25 @@ func BenchmarkConsistPicker_RandomDistributionKey(bb *testing.B) {
 		n *= 10
 	}
 }
+
+func TestConsistPicker_Next_NonPositiveWeight(t *testing.T) {
+	opt := newTestConsistentHashOption()
+	opt.GetKey = func(ctx context.Context, request interface{}) string {
+		return "key"
+	}
+	cb := NewConsistBalancer(opt)
+
+	allBad := discovery.Result{Instances: []discovery.Instance{
+		discovery.NewInstance("tcp", "addr1", 0, nil),
+		discovery.NewInstance("tcp", "addr2", -1, nil),
+	}}
+	test.Assert(t, cb.GetPicker(allBad).Next(context.TODO(), nil) == nil)
+
+	good := discovery.NewInstance("tcp", "addr3", 10, nil)
+	mixed := discovery.Result{Instances: []discovery.Instance{
+		discovery.NewInstance("tcp", "addr1", 0, nil),
+		discovery.NewInstance("tcp", "addr2", -5, nil),
+		good,
+	}}
+	test.Assert(t, cb.GetPicker(mixed).Next(context.TODO(), nil) == good)
+}

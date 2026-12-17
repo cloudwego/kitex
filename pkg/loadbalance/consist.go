@@ -151,7 +151,7 @@ func (cp *consistPicker) Recycle() {
 
 // Next is not concurrency safe.
 func (cp *consistPicker) Next(ctx context.Context, request interface{}) discovery.Instance {
-	if len(cp.info.realNodes) == 0 {
+	if len(cp.info.virtualNodes) == 0 {
 		return nil
 	}
 	key := cp.cb.opt.GetKey(ctx, request)
@@ -341,6 +341,10 @@ func (cb *consistBalancer) buildVirtualNodes(rNodes []realNode) []virtualNode {
 // if cb.opt.Weighted option is false, multiplier is 1, virtual node number is equal to VirtualFactor.
 func (cb *consistBalancer) getVirtualNodeLen(rNode realNode) int {
 	if cb.opt.Weighted {
+		// instances with non-positive weight take no traffic, same as the weighted balancers
+		if rNode.Ins.Weight() <= 0 {
+			return 0
+		}
 		return rNode.Ins.Weight() * int(cb.opt.VirtualFactor)
 	}
 	return int(cb.opt.VirtualFactor)
