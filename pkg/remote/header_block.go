@@ -61,6 +61,9 @@ func (b *headerBlock) recycle() {
 		return
 	}
 	if b.native {
+		if b.pins != nil {
+			b.pins.release()
+		}
 		return
 	}
 	if !b.grown {
@@ -93,6 +96,9 @@ func (b *headerBlock) reset() {
 	if b.native {
 		// The native slot owns this memory. Drop the reference instead of
 		// clearing bytes the connection will reuse for the next request.
+		if b.pins != nil {
+			b.pins.release()
+		}
 		b.native = false
 		b.data = nil
 		b.dataEnd, b.count, b.used = headerBlockHeadSize, 0, false
@@ -161,6 +167,10 @@ func (b *headerBlock) grow(size int) bool {
 	}
 	b.external = false
 	if b.pins != nil {
+		// The old Go buffer is copied; release its pin before pinning the new
+		// backing array so a long-lived reused message does not retain every
+		// historical growth step.
+		b.pins.release()
 		b.pins.pin(data)
 	}
 	b.data = data
@@ -224,9 +234,10 @@ func (b *headerBlock) append(kind, id uint16, op uint32, key, value string, slot
 		if b.count > 64 {
 			b.metaMaskValid = false
 		} else {
-			b.metaMask <<= 1
+			// Entry indices are append order (entry(0) is the first entry), so
+			// existing bits stay in place and the new entry is bit count-1.
 			if _, _, ok := metaKeyCategory(key); ok {
-				b.metaMask |= 1
+				b.metaMask |= 1 << uint(b.count-1)
 			}
 			b.metaMaskCount = b.count
 		}

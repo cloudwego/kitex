@@ -12,12 +12,11 @@ import (
 // intermediate pair slice or a second prefix classification. It reports false
 // when no entry matched: the block coalesces duplicate keys, and the pair/map
 // fallbacks apply the same prefix and empty-value rules, so they cannot add an
-// entry this scan did not see. The entry strings borrow the shared block (the
-// node is request-scoped, like the wire-owned substrings the cloning path
-// returned), so the scan allocates nothing and never copies the wire section.
+// entry this scan did not see. The returned context may outlive the message, so
+// the keys and values must be owned rather than borrowing the reusable block.
 func readMetaInfoDirect(ctx context.Context, h remote.HeaderAccess) (context.Context, bool) {
 	var small [64]metainfo.Entry
-	entries := h.AppendMetaEntriesBorrowed(small[:0])
+	entries := h.AppendMetaEntries(small[:0])
 	if len(entries) == 0 {
 		return ctx, false
 	}

@@ -54,6 +54,12 @@ func (s *sharedFields) bindNative(data []byte, infoSize int, shortKeys, metaMask
 		return false
 	}
 	b := &s.block
+	if b.pins != nil {
+		// A previous ordinary decode pinned its Go backing array. Replacing
+		// the block with the native view must release those pins or the old
+		// arrays stay reachable until the message is recycled.
+		b.pins.release()
+	}
 	b.data = data
 	b.native = true
 	b.used = true
@@ -85,9 +91,9 @@ func (s *sharedFields) sync() {
 			b.metaMaskValid = false
 		} else if b.count > b.metaMaskCount {
 			strKind, _ := s.kinds()
-			shift := b.count - b.metaMaskCount
-			b.metaMask <<= uint(shift)
-			for j := 0; j < shift; j++ {
+			// Entry indices are append order: existing bits keep their
+			// positions and only the newly appended entries need folding.
+			for j := b.metaMaskCount; j < b.count; j++ {
 				e := s.entry(j)
 				if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
 					continue

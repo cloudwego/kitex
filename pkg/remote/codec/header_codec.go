@@ -250,7 +250,7 @@ func fillBasicInfoOfTTHeader(msg remote.Message) {
 				// NetAddr would lose the IPString() fast path in the tracer.
 				current := msg.RPCInfo().From().Address()
 				if current == nil || current.Network() != "tcp" || current.String() != v {
-					fi.SetAddress(utils.NewNetAddr("tcp", v))
+					fi.SetAddress(utils.NewNetAddr("tcp", strings.Clone(v)))
 				}
 			}
 			// Borrowed reads: RPCInfo retains these three short fields, so
