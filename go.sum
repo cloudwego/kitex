@@ -73,12 +73,10 @@ github.com/jhump/protoreflect v1.8.2 h1:k2xE7wcUomeqwY0LDCYA16y4WWfyTcMx5mKhk0d4
 github.com/jhump/protoreflect v1.8.2/go.mod h1:7GcYQDdMU/O/BBrl/cX6PNHpXh6cenjd8pneu5yW7Tg=
 github.com/json-iterator/go v1.1.12 h1:PV8peI4a0ysnczrg+LtxykD8LfKY9ML6u2jnxaEnrnM=
 github.com/json-iterator/go v1.1.12/go.mod h1:e30LSqwooZae/UwlEbR2852Gd8hjQvJoHmT4TnhNGBo=
-github.com/junliurs/bytedance-gopkg v0.0.0-20261204165611-e5c15f12ff34 h1:wuiae5nmC6Y5dv8ZaV/1gH8VoMESP7TTwGaK+d4rQR4=
-github.com/junliurs/bytedance-gopkg v0.0.0-20261204165611-e5c15f12ff34/go.mod h1:v1zWfPm21Fb+OsyXN2VAHdL6TBb2L88anLQgdyje6R4=
-github.com/junliurs/cloudwego-gopkg v0.0.0-20261204101536-8036ac2f0433 h1:JfgvjeNs2DOpbeRtw3LyODY9VGZxZMnjA7EDoBmZZYQ=
-github.com/junliurs/cloudwego-gopkg v0.0.0-20261204101536-8036ac2f0433/go.mod h1:TT9yzxIMKXmPmcUekuOYz49tvFz5fnKrp+sRZR8Uot4=
-github.com/junliurs/netpoll v0.0.0-20261205094624-6a18dc25ba82 h1:OO+w0cxqf9ueiPlhuXUnL3cLDOwvA+r8UF1MkTwFju0=
-github.com/junliurs/netpoll v0.0.0-20261205094624-6a18dc25ba82/go.mod h1:KiNpLI5MX9vR0xj4gKqyioOrHlp8G0XBMqIV9HsvMCc=
+github.com/junliurs/bytedance-gopkg v0.0.0-20261218095002-c2ff7a43942d h1:YuE3Z9YVt728tGGRhARmjYer/4VyUHSuZOs/Wje5n44=
+github.com/junliurs/bytedance-gopkg v0.0.0-20261218095002-c2ff7a43942d/go.mod h1:v1zWfPm21Fb+OsyXN2VAHdL6TBb2L88anLQgdyje6R4=
+github.com/junliurs/cloudwego-gopkg v0.0.0-20261218082809-b4284d5b769e h1:H3mMoJoA+hkw+MVq+GF/SmYCKWmieXfanEt67UKX6uU=
+github.com/junliurs/cloudwego-gopkg v0.0.0-20261218082809-b4284d5b769e/go.mod h1:TT9yzxIMKXmPmcUekuOYz49tvFz5fnKrp+sRZR8Uot4=
 github.com/junliurs/netpoll v0.0.0-20261207075033-ae225974a6c3 h1:4X9Vtzi6xQiuvgv1iU9TxHIN+OtEA/D7NS/9/D4zEm4=
 github.com/junliurs/netpoll v0.0.0-20261207075033-ae225974a6c3/go.mod h1:KiNpLI5MX9vR0xj4gKqyioOrHlp8G0XBMqIV9HsvMCc=
 github.com/kisielk/gotool v1.0.0/go.mod h1:XhKaO+MFFWcvkIS/tQcRk01m1F5IRFswLeQ+oQHNcck=
