@@ -19,8 +19,11 @@ package rpcinfo
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/cloudwego/kitex/internal/test"
+	"github.com/cloudwego/kitex/pkg/serviceinfo"
+	"github.com/cloudwego/kitex/pkg/streaming"
 )
 
 func TestFreezeRPCInfo(t *testing.T) {
@@ -62,4 +65,33 @@ func checkFreezeRPCInfo(t *testing.T, ri, prevRI RPCInfo) {
 	test.Assert(t, AsMutableEndpointInfo(ri.To()) == nil)
 	test.Assert(t, AsMutableRPCConfig(ri.Config()) == nil)
 	test.Assert(t, ri.Stats() == nil)
+}
+
+func TestFreezeRPCInfoPreservesCodecAndStreamTimeouts(t *testing.T) {
+	cfg := NewRPCConfig()
+	mutable := AsMutableRPCConfig(cfg)
+	timeoutCfg := streaming.TimeoutConfig{Timeout: 2 * time.Second, DisableCancelRemote: true}
+	mutable.SetPayloadCodec(serviceinfo.Protobuf)
+	mutable.SetStreamRecvTimeout(time.Second)
+	mutable.SetStreamRecvTimeoutConfig(timeoutCfg)
+
+	ri := NewRPCInfo(nil, nil, nil, cfg, nil)
+	defer PutRPCInfo(ri)
+	ctx := NewCtxWithRPCInfo(context.Background(), ri)
+	frozen := GetRPCInfo(FreezeRPCInfo(ctx)).Config()
+
+	// Changes to the original call must not affect the snapshot.
+	mutable.SetPayloadCodec(serviceinfo.Thrift)
+	mutable.SetStreamRecvTimeout(0)
+	mutable.SetStreamRecvTimeoutConfig(streaming.TimeoutConfig{})
+
+	if got, want := frozen.PayloadCodec(), serviceinfo.Protobuf; got != want {
+		t.Errorf("frozen payload codec = %v, want %v", got, want)
+	}
+	if got, want := frozen.StreamRecvTimeout(), time.Second; got != want {
+		t.Errorf("frozen stream receive timeout = %v, want %v", got, want)
+	}
+	if got := frozen.StreamRecvTimeoutConfig(); got != timeoutCfg {
+		t.Errorf("frozen stream receive timeout config = %+v, want %+v", got, timeoutCfg)
+	}
 }
