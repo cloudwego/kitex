@@ -60,6 +60,13 @@ func (c *clientRPCInfoContext) Value(key any) any {
 // GetRPCInfo gets RPCInfo from ctx.
 // Returns nil if not found.
 func GetRPCInfo(ctx context.Context) RPCInfo {
+	// Aggregate request contexts expose the slot directly; every other
+	// context keeps the original chain lookup.
+	if fc, ok := ctx.(interface{ RPCInfoValue() RPCInfo }); ok {
+		if ri := fc.RPCInfoValue(); ri != nil {
+			return ri
+		}
+	}
 	if ri, ok := ctx.Value(ctxRPCInfoKey).(RPCInfo); ok {
 		return ri
 	}

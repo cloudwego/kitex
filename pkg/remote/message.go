@@ -19,6 +19,7 @@ package remote
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
 	"github.com/cloudwego/kitex/pkg/serviceinfo"
@@ -29,6 +30,7 @@ var (
 	messagePool         sync.Pool
 	transInfoPool       sync.Pool
 	sharedTransInfoPool sync.Pool
+	sharedMessagePool   sync.Pool
 	emptyServiceInfo    serviceinfo.ServiceInfo
 )
 
@@ -36,6 +38,16 @@ func init() {
 	messagePool.New = newMessage
 	transInfoPool.New = newTransInfo
 	sharedTransInfoPool.New = func() interface{} { return &transInfo{sharedBuffer: new(sharedFields)} }
+	sharedMessagePool.New = func() interface{} { return new(sharedMessage) }
+}
+
+// sharedMessage keeps message, transInfo and the shared block in one
+// allocation, so the hot shared path performs one pool round trip instead of
+// two and the three objects share a cache line.
+type sharedMessage struct {
+	msg message
+	ti  transInfo
+	sf  sharedFields
 }
 
 // MessageType indicates the type of message.
@@ -64,6 +76,11 @@ const (
 
 	// MeshHeader use in message.Tag to check MeshHeader
 	MeshHeader string = "mHeader"
+
+	// EarlyException marks an exception reply built before the request method
+	// name is known (for example a TTHeader decode failure). The Thrift codec
+	// encodes it with an empty method name like the legacy sidecar.
+	EarlyException string = "EarlyException"
 )
 
 // ProtocolInfo is used to indicate the transport protocol and payload codec information.
@@ -82,6 +99,9 @@ type keyServiceSearcher struct{}
 
 // GetServiceSearcher returns the service searcher from context.
 func GetServiceSearcher(ctx context.Context) ServiceSearcher {
+	if fc, ok := ctx.(interface{ ServiceSearcherValue() ServiceSearcher }); ok {
+		return fc.ServiceSearcherValue()
+	}
 	svcSearcher, _ := ctx.Value(keyServiceSearcher{}).(ServiceSearcher)
 	return svcSearcher
 }
@@ -119,20 +139,101 @@ func NewMessage(data interface{}, ri rpcinfo.RPCInfo, msgType MessageType, rpcRo
 // NewMessageWithSharedHeaders constructs a message for the selected unary transport.
 // Only eligible Thrift messages passed to the native lifecycle use the shared block.
 func NewMessageWithSharedHeaders(data interface{}, ri rpcinfo.RPCInfo, msgType MessageType, rpcRole RPCRole, shared bool) Message {
+	if shared && proxylessArrayMessage(ri, msgType) {
+		owner := sharedMessagePool.Get().(*sharedMessage)
+		return initSharedMessage(owner, data, ri, msgType, rpcRole)
+	}
 	msg := messagePool.Get().(*message)
 	msg.data = data
 	msg.rpcInfo = ri
 	msg.msgType = msgType
 	msg.rpcRole = rpcRole
-	if shared && proxylessArrayMessage(ri, msgType) {
-		ti := sharedTransInfoPool.Get().(*transInfo)
-		ti.shared = ti.sharedBuffer
-		ti.shared.response = msgType == Reply || msgType == Exception
-		msg.transInfo = ti
-	} else {
-		msg.transInfo = transInfoPool.Get().(*transInfo)
-	}
+	msg.transInfo = transInfoPool.Get().(*transInfo)
 	return msg
+}
+
+// SharedMessageEligible reports whether the message can use the composite
+// shared-block wrapper. Connection-local reuse slots call it before taking a
+// cached allocation so an ineligible message keeps the general path.
+func SharedMessageEligible(ri rpcinfo.RPCInfo, msgType MessageType) bool {
+	return proxylessArrayMessage(ri, msgType)
+}
+
+// initSharedMessage re-initializes a composite allocation for one request.
+func initSharedMessage(owner *sharedMessage, data interface{}, ri rpcinfo.RPCInfo, msgType MessageType, rpcRole RPCRole) Message {
+	msg := &owner.msg
+	msg.sharedOwner = owner
+	msg.data = data
+	msg.rpcInfo = ri
+	msg.msgType = msgType
+	msg.rpcRole = rpcRole
+	ti := &owner.ti
+	ti.sharedBuffer = &owner.sf
+	ti.shared = ti.sharedBuffer
+	ti.shared.response = msgType == Reply || msgType == Exception
+	if ti.shared.response {
+		ti.shared.block.initial = headerBlockInitialSize
+	} else {
+		ti.shared.block.initial = headerBlockRequestInitialSize
+	}
+	msg.transInfo = ti
+	return msg
+}
+
+// MessageReuseSlot caches one shared message allocation for a connection.
+// Requests on one connection are strictly serial, so the same composite (and
+// its retained header block) can serve every request instead of bouncing
+// through the global sync.Pool. The slot is a lock-free atomic pointer: Take
+// swaps it to nil, Put publishes with a nil CAS, and a lost race leaves the
+// allocation to the caller's global-pool recycle.
+type MessageReuseSlot struct {
+	owner atomic.Pointer[sharedMessage]
+}
+
+// Take re-initializes the cached allocation, or returns nil when empty.
+func (s *MessageReuseSlot) Take(data interface{}, ri rpcinfo.RPCInfo, msgType MessageType, rpcRole RPCRole) Message {
+	owner := s.owner.Swap(nil)
+	if owner == nil {
+		return nil
+	}
+	return initSharedMessage(owner, data, ri, msgType, rpcRole)
+}
+
+// Put detaches and caches the composite allocation. It returns false when the
+// message is not a shared wrapper or the slot is occupied; the caller then
+// falls back to RecycleMessage.
+func (s *MessageReuseSlot) Put(msg Message) bool {
+	if msg == nil || s.owner.Load() != nil {
+		return false
+	}
+	m, ok := msg.(*message)
+	if !ok || m.sharedOwner == nil {
+		return false
+	}
+	owner := m.sharedOwner
+	m.zero()
+	m.sharedOwner = nil
+	if !s.owner.CompareAndSwap(nil, owner) {
+		// Another producer filled the slot between the load and the CAS.
+		// Restore the owner link so the caller's RecycleMessage returns the
+		// composite allocation to the global pool.
+		m.sharedOwner = owner
+		return false
+	}
+	return true
+}
+
+// Release returns the cached allocation to the global pool. The connection
+// calls it when it finishes so a Pinner-backed header block does not outlive
+// its connection.
+func (s *MessageReuseSlot) Release() {
+	owner := s.owner.Swap(nil)
+	if owner == nil {
+		return
+	}
+	m := &owner.msg
+	m.sharedOwner = owner
+	m.Recycle()
 }
 
 // RecycleMessage is used to recycle message.
@@ -143,7 +244,7 @@ func RecycleMessage(msg Message) {
 }
 
 func newMessage() interface{} {
-	return &message{tags: make(map[string]interface{})}
+	return &message{}
 }
 
 type message struct {
@@ -156,6 +257,12 @@ type message struct {
 	transInfo    *transInfo
 	tags         map[string]interface{}
 	payloadCodec PayloadCodec
+	// baseCache stores a parsed Thrift Base for a raw-Framed request so the
+	// pre-governance reader and the later meta handler parse it once. It is
+	// an opaque value owned by the byted base handler.
+	baseCache any
+	// sharedOwner points at the composite allocation on the shared path.
+	sharedOwner *sharedMessage
 }
 
 func (m *message) zero() {
@@ -165,14 +272,25 @@ func (m *message) zero() {
 	m.rpcRole = -1
 	m.compressType = NoCompress
 	m.payloadSize = 0
+	m.baseCache = nil
 	if m.transInfo != nil {
-		m.transInfo.Recycle()
+		if m.sharedOwner == nil {
+			m.transInfo.Recycle()
+		} else {
+			m.transInfo.zero()
+		}
 		m.transInfo = nil
 	}
 	for k := range m.tags {
 		delete(m.tags, k)
 	}
 }
+
+// BaseCache returns the opaque parsed-Base cache for this message.
+func (m *message) BaseCache() any { return m.baseCache }
+
+// SetBaseCache stores the opaque parsed-Base cache for this message.
+func (m *message) SetBaseCache(v any) { m.baseCache = v }
 
 // RPCInfo implements the Message interface.
 func (m *message) RPCInfo() rpcinfo.RPCInfo {
@@ -223,6 +341,9 @@ func (m *message) TransInfo() TransInfo {
 
 // Tags implements the Message interface.
 func (m *message) Tags() map[string]interface{} {
+	if m.tags == nil {
+		m.tags = make(map[string]interface{})
+	}
 	return m.tags
 }
 
@@ -257,7 +378,13 @@ func (m *message) SetPayloadCodec(pc PayloadCodec) {
 
 // Recycle is used to recycle the message.
 func (m *message) Recycle() {
+	owner := m.sharedOwner
 	m.zero()
+	if owner != nil {
+		m.sharedOwner = nil
+		sharedMessagePool.Put(owner)
+		return
+	}
 	messagePool.Put(m)
 }
 

@@ -78,11 +78,17 @@ func (ti *transInfo) DecodeHeaderBlock(info []byte, fieldsAt int) bool {
 	if !b.ensure(len(info)) {
 		return false
 	}
-	d := wireHeaderDecoder{fields: s, info: info, base: b.dataEnd, pos: fieldsAt}
-	if len(info) > 0 && &info[0] != &b.data[b.dataEnd] {
-		copy(b.data[b.dataEnd:], info)
+	base := b.dataEnd
+	d := wireHeaderDecoder{fields: s, info: info, base: base, pos: fieldsAt}
+	if len(info) > 0 && &info[0] != &b.data[base] {
+		copy(b.data[base:], info)
 	}
-	b.dataEnd += len(info)
+	// The owning accessors copy only the requested entries into the arena
+	// lazily, so client Egress responses and pure borrowed paths do not pay
+	// a per-decode copy. set() and the native journal append beyond this
+	// section, so live entry offsets stay valid.
+	s.ownedArena = nil
+	b.dataEnd = base + len(info)
 	b.used = true
 	if !d.decode() {
 		if wireHeaderDiagEnabled {

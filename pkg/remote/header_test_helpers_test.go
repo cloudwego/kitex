@@ -30,6 +30,11 @@ func enableShared(ti *transInfo, response bool) HeaderAccess {
 	}
 	ti.shared = ti.sharedBuffer
 	ti.shared.response = response
+	if response {
+		ti.shared.block.initial = headerBlockInitialSize
+	} else {
+		ti.shared.block.initial = headerBlockRequestInitialSize
+	}
 	ti.shared.reset()
 	return AccessHeaders(ti)
 }

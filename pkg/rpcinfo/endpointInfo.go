@@ -28,6 +28,11 @@ var (
 )
 
 type endpointInfo struct {
+	// The ingress ring reuses one RPCInfo per connection. Its completion
+	// dispatcher only hands the reset inputs to the connection worker through
+	// the deferred reset slot; the worker owns the endpoint fields and runs the
+	// reset before the next frame. Reads therefore need no lock and must stay
+	// cheap: the tracer and metrics finish paths read tags on every request.
 	serviceName string
 	method      string
 	address     net.Addr

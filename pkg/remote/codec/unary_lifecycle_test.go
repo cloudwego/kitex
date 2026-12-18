@@ -96,3 +96,44 @@ func (b *unaryBodyReader) Peek(n int) ([]byte, error) {
 	}
 	return b.ByteBuffer.Peek(n)
 }
+
+func TestPrepareUnaryWireReusesIdenticalResponse(t *testing.T) {
+	send := initServerSendMsg(transport.TTHeaderFramed, 16<<10)
+	defer remote.RecycleMessage(send)
+	send.SetPayloadCodec(mpc)
+	send.RPCInfo().Invocation().(rpcinfo.InvocationSetter).SetSeqID(7)
+	call := remote.NewUnaryCall(nil)
+	defer call.Recycle()
+	codec := &defaultCodec{}
+	ctx := context.Background()
+	if err := codec.PrepareUnaryWire(ctx, send, call); err != nil {
+		t.Fatal(err)
+	}
+	first := call.ResponseWire
+	if !call.ResponseWirePrepared {
+		t.Fatal("response wire was not marked prepared")
+	}
+	// The Encode call recomputes the same wire and must not change it.
+	if err := codec.PrepareUnaryWire(ctx, send, call); err != nil {
+		t.Fatal(err)
+	}
+	if call.ResponseWire != first {
+		t.Fatalf("wire changed on reuse: %+v -> %+v", first, call.ResponseWire)
+	}
+	// A new message type is a different wire and must be prepared again.
+	send.SetMessageType(remote.Exception)
+	if err := codec.PrepareUnaryWire(ctx, send, call); err != nil {
+		t.Fatal(err)
+	}
+	if call.ResponseWire.MessageType != uint32(remote.Exception) {
+		t.Fatalf("message type = %d, want %d", call.ResponseWire.MessageType, remote.Exception)
+	}
+	// An invalid protocol is still rejected even though a wire was prepared.
+	cfg := rpcinfo.AsMutableRPCConfig(send.RPCInfo().Config())
+	if err := cfg.SetTransportProtocol(transport.GRPC); err != nil {
+		t.Fatal(err)
+	}
+	if err := codec.PrepareUnaryWire(ctx, send, call); err == nil {
+		t.Fatal("invalid protocol was not rejected")
+	}
+}

@@ -3,6 +3,7 @@ package remote
 import (
 	"context"
 	"encoding/binary"
+	"math/bits"
 	"strings"
 
 	"github.com/bytedance/gopkg/cloud/metainfo"
@@ -128,6 +129,28 @@ func (a HeaderAccess) SetInt(id uint16, value string) { a.change(true, id, "", v
 func (a HeaderAccess) SetString(key, value string)    { a.change(false, 0, key, value, false) }
 func (a HeaderAccess) DeleteInt(id uint16)            { a.change(true, id, "", "", true) }
 func (a HeaderAccess) DeleteString(key string)        { a.change(false, 0, key, "", true) }
+
+// SetStringBytes writes a string header from a reusable byte buffer (for
+// example a stack [24]byte filled by strconv.AppendInt). The bytes are copied
+// into the shared block before the call returns, so the caller may reuse the
+// buffer and no heap string is allocated on the shared-block path.
+func (a HeaderAccess) SetStringBytes(key string, value []byte) {
+	if ti, ok := a.info.(*transInfo); ok {
+		ti.SetStringBytes(key, value)
+		return
+	}
+	a.SetString(key, string(value))
+}
+
+func (ti *transInfo) SetStringBytes(key string, value []byte) {
+	if ti.shared != nil {
+		if ti.setShared(false, 0, key, view(value), false) {
+			return
+		}
+		panic(sharedHeaderFull)
+	}
+	ti.SetString(key, string(value))
+}
 
 func (ti *transInfo) SetInt(id uint16, value string) {
 	if ti.shared != nil {
@@ -288,7 +311,11 @@ func (a HeaderAccess) RangeInt(visit func(uint16, string) bool) {
 			for i := 0; i < s.block.count; i++ {
 				e := s.entry(i)
 				if binary.LittleEndian.Uint32(e[4:]) == 0 && binary.LittleEndian.Uint16(e) == intKind {
-					if !visit(binary.LittleEndian.Uint16(e[2:]), strings.Clone(s.span(e[16:]))) {
+					value, owned := s.strOwned(e[16:])
+					if !owned {
+						value = strings.Clone(value)
+					}
+					if !visit(binary.LittleEndian.Uint16(e[2:]), value) {
 						return
 					}
 				}
@@ -321,7 +348,15 @@ func (a HeaderAccess) RangeString(visit func(string, string) bool) {
 			for i := 0; i < s.block.count; i++ {
 				e := s.entry(i)
 				if binary.LittleEndian.Uint32(e[4:]) == 0 && binary.LittleEndian.Uint16(e) == strKind {
-					if !visit(strings.Clone(s.span(e[8:])), strings.Clone(s.span(e[16:]))) {
+					key, keyOwned := s.strOwned(e[8:])
+					value, valueOwned := s.strOwned(e[16:])
+					if !keyOwned {
+						key = strings.Clone(key)
+					}
+					if !valueOwned {
+						value = strings.Clone(value)
+					}
+					if !visit(key, value) {
 						return
 					}
 				}
@@ -360,11 +395,18 @@ func (a HeaderAccess) RangeStringPrefix(prefixes []string, visit func(string, st
 				if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
 					continue
 				}
-				key := s.span(e[8:])
+				key, keyOwned := s.strOwned(e[8:])
 				if !hasAnyPrefix(key, prefixes) {
 					continue
 				}
-				if !visit(strings.Clone(key), strings.Clone(s.span(e[16:]))) {
+				value, valueOwned := s.strOwned(e[16:])
+				if !keyOwned {
+					key = strings.Clone(key)
+				}
+				if !valueOwned {
+					value = strings.Clone(value)
+				}
+				if !visit(key, value) {
 					return
 				}
 			}
@@ -412,6 +454,51 @@ func (a HeaderAccess) AppendMetaEntriesBorrowed(dst []metainfo.Entry) []metainfo
 	return a.appendMetaEntries(dst, false)
 }
 
+// metaKeyCategory classifies a key by its metainfo prefix. It returns the
+// category, the prefix length and whether the key is a metainfo entry.
+func metaKeyCategory(key string) (uint8, int, bool) {
+	if len(key) < 5 || key[0] != 'R' || key[1] != 'P' || key[2] != 'C' || key[3] != '_' {
+		return 0, 0, false
+	}
+	switch key[4] {
+	case 'P':
+		if strings.HasPrefix(key, metainfo.PrefixPersistent) {
+			return metainfo.CategoryPersistent, len(metainfo.PrefixPersistent), true
+		}
+	case 'T':
+		if strings.HasPrefix(key, metainfo.PrefixTransientUpstream) {
+			return metainfo.CategoryStale, len(metainfo.PrefixTransientUpstream), true
+		}
+		if strings.HasPrefix(key, metainfo.PrefixTransient) {
+			return metainfo.CategoryTransient, len(metainfo.PrefixTransient), true
+		}
+	}
+	return 0, 0, false
+}
+
+func appendMetaEntry(dst []metainfo.Entry, s *sharedFields, e []byte, key string, category uint8, prefix int, clone bool) []metainfo.Entry {
+	if !clone {
+		// Borrowed reads stay inside the block: no ownership check and no
+		// whole-wire-section copy. The node is request-scoped, exactly like the
+		// wire-owned substrings the cloning path already returned.
+		value := s.span(e[16:])
+		if len(value) == 0 || len(key) <= prefix {
+			return dst
+		}
+		return append(dst, metainfo.Entry{Key: key[prefix:], Value: value, Category: category})
+	}
+	ownedKey, keyOwned := s.strOwned(e[8:])
+	value, valueOwned := s.strOwned(e[16:])
+	if len(value) == 0 || len(ownedKey) <= prefix {
+		return dst
+	}
+	return append(dst, metainfo.Entry{
+		Key:      metaEntryString(ownedKey[prefix:], !keyOwned),
+		Value:    metaEntryString(value, !valueOwned),
+		Category: category,
+	})
+}
+
 func (a HeaderAccess) appendMetaEntries(dst []metainfo.Entry, clone bool) []metainfo.Entry {
 	ti, ok := a.info.(*transInfo)
 	if !ok || ti.shared == nil {
@@ -419,45 +506,51 @@ func (a HeaderAccess) appendMetaEntries(dst []metainfo.Entry, clone bool) []meta
 	}
 	s := ti.shared
 	s.sync()
+	b := &s.block
 	strKind, _ := s.kinds()
-	for i := 0; i < s.block.count; i++ {
+	if b.count <= 64 {
+		if !b.metaMaskValid {
+			b.metaMask = 0
+			for i := 0; i < b.count; i++ {
+				e := s.entry(i)
+				if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
+					continue
+				}
+				if _, _, ok := metaKeyCategory(s.span(e[8:])); ok {
+					b.metaMask |= 1 << uint(i)
+				}
+			}
+			b.metaMaskValid = true
+			b.metaMaskCount = b.count
+		}
+		for mask := b.metaMask; mask != 0; mask &= mask - 1 {
+			i := bits.TrailingZeros64(mask)
+			e := s.entry(i)
+			if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
+				continue
+			}
+			key := s.span(e[8:])
+			category, prefix, ok := metaKeyCategory(key)
+			if !ok {
+				continue
+			}
+			dst = appendMetaEntry(dst, s, e, key, category, prefix, clone)
+		}
+		return dst
+	}
+	for i := 0; i < b.count; i++ {
 		e := s.entry(i)
 		if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
 			continue
 		}
-		key, value := s.span(e[8:]), s.span(e[16:])
-		if len(value) == 0 {
+		// Check the borrowed key before touching the value: most entries are
+		// not metainfo and would otherwise materialize a wire-owned copy.
+		key := s.span(e[8:])
+		category, prefix, ok := metaKeyCategory(key)
+		if !ok {
 			continue
 		}
-		switch {
-		case strings.HasPrefix(key, metainfo.PrefixTransientUpstream):
-			if len(key) <= len(metainfo.PrefixTransientUpstream) {
-				continue
-			}
-			dst = append(dst, metainfo.Entry{
-				Key:      metaEntryString(key[len(metainfo.PrefixTransientUpstream):], clone),
-				Value:    metaEntryString(value, clone),
-				Category: metainfo.CategoryStale,
-			})
-		case strings.HasPrefix(key, metainfo.PrefixTransient):
-			if len(key) <= len(metainfo.PrefixTransient) {
-				continue
-			}
-			dst = append(dst, metainfo.Entry{
-				Key:      metaEntryString(key[len(metainfo.PrefixTransient):], clone),
-				Value:    metaEntryString(value, clone),
-				Category: metainfo.CategoryTransient,
-			})
-		case strings.HasPrefix(key, metainfo.PrefixPersistent):
-			if len(key) <= len(metainfo.PrefixPersistent) {
-				continue
-			}
-			dst = append(dst, metainfo.Entry{
-				Key:      metaEntryString(key[len(metainfo.PrefixPersistent):], clone),
-				Value:    metaEntryString(value, clone),
-				Category: metainfo.CategoryPersistent,
-			})
-		}
+		dst = appendMetaEntry(dst, s, e, key, category, prefix, clone)
 	}
 	return dst
 }
@@ -638,6 +731,101 @@ func (ti *transInfo) decodeShared(ctx context.Context, in bufiox.Reader) (tthead
 		p, err = ttheader.DecodeToBlock(ctx, in, ti)
 	} else {
 		p, err = ttheader.DecodeTo(ctx, in, ti)
+	}
+	ti.shared.strIndex = nil
+	if err != nil {
+		ti.shared.reset()
+	}
+	return p, err
+}
+
+// DecodeTTHeaderInfo is DecodeTTHeader for a transport that already consumed
+// and validated the fixed 14 B TTHeader prefix. Only the header-info section
+// is read here; the caller keeps the prefix fields in the decode param.
+func (a HeaderAccess) DecodeTTHeaderInfo(ctx context.Context, in bufiox.Reader, totalLen uint32, flags ttheader.HeaderFlags, seqID int32, headerInfoSize uint32) (ttheader.DecodeParam, error) {
+	var p ttheader.DecodeParam
+	if ti, ok := a.info.(*transInfo); ok {
+		if ti.shared != nil {
+			if ti.shared.empty() {
+				return ti.decodeSharedInfo(ctx, in, totalLen, flags, seqID, headerInfoSize)
+			}
+			// Commit the decoded values only after the full header validates.
+			pending := sharedTransInfoPool.Get().(*transInfo)
+			pending.shared = pending.sharedBuffer
+			pending.shared.response = ti.shared.response
+			defer pending.Recycle()
+			p, err := pending.decodeSharedInfo(ctx, in, totalLen, flags, seqID, headerInfoSize)
+			if err == nil {
+				tmp := AccessHeaders(pending)
+				tmp.RangeInt(func(k uint16, v string) bool { a.SetInt(k, v); return true })
+				tmp.RangeString(func(k, v string) bool { a.SetString(k, v); return true })
+			}
+			return p, err
+		}
+		intInfo, strInfo := ti.intInfo, ti.strInfo
+		reuse := len(intInfo) == 0 && len(strInfo) == 0
+		var err error
+		if reuse {
+			p, err = ttheader.DecodeInfoInto(ctx, in, totalLen, flags, seqID, headerInfoSize, intInfo, strInfo)
+		} else {
+			p, err = ttheader.DecodeInfo(ctx, in, totalLen, flags, seqID, headerInfoSize)
+		}
+		if err != nil {
+			if reuse {
+				for key := range intInfo {
+					delete(intInfo, key)
+				}
+				for key := range strInfo {
+					delete(strInfo, key)
+				}
+			}
+			return p, err
+		}
+		if !reuse || intInfo == nil {
+			ti.PutTransIntInfo(p.IntInfo)
+		}
+		if !reuse || strInfo == nil {
+			ti.PutTransStrInfo(p.StrInfo)
+		}
+		return p, nil
+	}
+	intInfo, strInfo := legacyInt(a.info), legacyStr(a.info)
+	reuse := len(intInfo) == 0 && len(strInfo) == 0
+	var err error
+	if reuse {
+		p, err = ttheader.DecodeInfoInto(ctx, in, totalLen, flags, seqID, headerInfoSize, intInfo, strInfo)
+	} else {
+		p, err = ttheader.DecodeInfo(ctx, in, totalLen, flags, seqID, headerInfoSize)
+	}
+	if err != nil {
+		if reuse {
+			for key := range intInfo {
+				delete(intInfo, key)
+			}
+			for key := range strInfo {
+				delete(strInfo, key)
+			}
+		}
+		return p, err
+	}
+	if a.info != nil {
+		if !reuse || intInfo == nil {
+			legacyPutInt(a.info, p.IntInfo)
+		}
+		if !reuse || strInfo == nil {
+			legacyPutStr(a.info, p.StrInfo)
+		}
+	}
+	return p, nil
+}
+
+func (ti *transInfo) decodeSharedInfo(ctx context.Context, in bufiox.Reader, totalLen uint32, flags ttheader.HeaderFlags, seqID int32, headerInfoSize uint32) (ttheader.DecodeParam, error) {
+	var p ttheader.DecodeParam
+	var err error
+	if !ti.shared.occupied() {
+		p, err = ttheader.DecodeInfoToBlock(ctx, in, totalLen, flags, seqID, headerInfoSize, ti)
+	} else {
+		p, err = ttheader.DecodeInfoTo(ctx, in, totalLen, flags, seqID, headerInfoSize, ti)
 	}
 	ti.shared.strIndex = nil
 	if err != nil {

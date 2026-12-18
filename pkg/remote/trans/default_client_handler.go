@@ -52,11 +52,12 @@ func (t *cliTransHandler) Write(ctx context.Context, conn net.Conn, sendMsg remo
 	var bufWriter remote.ByteBuffer
 	rpcinfo.Record(ctx, sendMsg.RPCInfo(), stats.WriteStart, nil)
 	defer func() {
+		finishNow := time.Now()
 		if call := remote.UnaryCallFromContext(ctx); call != nil && !call.WriteStart.IsZero() {
-			call.WriteEnd = time.Now()
+			call.WriteEnd = finishNow
 		}
 		t.ext.ReleaseBuffer(bufWriter, err)
-		rpcinfo.Record(ctx, sendMsg.RPCInfo(), stats.WriteFinish, err)
+		rpcinfo.RecordAt(ctx, sendMsg.RPCInfo(), stats.WriteFinish, err, finishNow)
 	}()
 
 	bufWriter = t.ext.NewWriteByteBuffer(ctx, conn, sendMsg)
@@ -76,12 +77,13 @@ func (t *cliTransHandler) Read(ctx context.Context, conn net.Conn, recvMsg remot
 	var bufReader remote.ByteBuffer
 	rpcinfo.Record(ctx, recvMsg.RPCInfo(), stats.ReadStart, nil)
 	defer func() {
+		finishNow := time.Now()
 		if call := remote.UnaryCallFromContext(ctx); call != nil {
 			if p := recover(); p != nil {
 				err = rpcinfo.ClientPanicToErr(ctx, p, recvMsg.RPCInfo(), false)
 				nctx = ctx
 			}
-			call.ReadEnd = time.Now()
+			call.ReadEnd = finishNow
 			// A deadline/cancel that fired during the blocking read is the
 			// attempt outcome; the self-close read error is only its symptom.
 			// Keep finish and caller on the same error.
@@ -101,7 +103,7 @@ func (t *cliTransHandler) Read(ctx context.Context, conn net.Conn, recvMsg remot
 			remote.RefreshUnaryRPCInfo(recvMsg, conn)
 		}
 		t.ext.ReleaseBuffer(bufReader, err)
-		rpcinfo.Record(ctx, recvMsg.RPCInfo(), stats.ReadFinish, err)
+		rpcinfo.RecordAt(ctx, recvMsg.RPCInfo(), stats.ReadFinish, err, finishNow)
 	}()
 
 	t.ext.SetReadTimeout(ctx, conn, recvMsg.RPCInfo().Config(), recvMsg.RPCRole())

@@ -234,6 +234,97 @@ func TestDefaultCodec_Encode_Decode(t *testing.T) {
 	}
 }
 
+type verifiedTestBuffer struct {
+	remote.ByteBuffer
+	infoSize int
+	flags    uint16
+	seqID    int32
+	totalLen int
+	consumed bool
+}
+
+func (b *verifiedTestBuffer) VerifiedTTHeader() (int, uint16, int32, int, bool) {
+	if b.consumed {
+		return 0, 0, 0, 0, false
+	}
+	return b.infoSize, b.flags, b.seqID, b.totalLen, true
+}
+
+func (b *verifiedTestBuffer) ConsumeVerifiedPrefix() error {
+	if b.consumed {
+		return errors.New("verified prefix already consumed")
+	}
+	b.consumed = true
+	_, err := b.ByteBuffer.Next(ttheader.TTHeaderMetaSize)
+	return err
+}
+
+func TestDefaultCodec_DecodeVerifiedTTHeader(t *testing.T) {
+	remote.PutPayloadCode(serviceinfo.Thrift, mpc)
+	dc := NewDefaultCodec()
+	ctx := context.Background()
+	intKVInfo := prepareIntKVInfo()
+	strKVInfo := prepareStrKVInfo()
+	sendMsg := initClientSendMsg(transport.TTHeader)
+	sendMsg.TransInfo().PutTransIntInfo(intKVInfo)
+	sendMsg.TransInfo().PutTransStrInfo(strKVInfo)
+
+	encoded := remote.NewReaderWriterBuffer(1024)
+	if err := dc.Encode(ctx, sendMsg, encoded); err != nil {
+		t.Fatal(err)
+	}
+	data, err := encoded.Bytes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) < ttheader.TTHeaderMetaSize {
+		t.Fatalf("encoded frame too short: %d", len(data))
+	}
+	totalLen := binary.BigEndian.Uint32(data[:4])
+	flags := binary.BigEndian.Uint16(data[6:8])
+	seqID := int32(binary.BigEndian.Uint32(data[8:12]))
+	infoSize := int(binary.BigEndian.Uint16(data[12:14])) * 4
+
+	inner := remote.NewReaderWriterBuffer(1024)
+	if _, err := inner.WriteBinary(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := inner.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	vb := &verifiedTestBuffer{
+		ByteBuffer: inner,
+		infoSize:   infoSize,
+		flags:      flags,
+		seqID:      seqID,
+		totalLen:   int(totalLen),
+	}
+	ctx, recvMsg := initServerRecvMsg(ctx)
+	if err := dc.Decode(ctx, recvMsg, vb); err != nil {
+		t.Fatal(err)
+	}
+	test.DeepEqual(t, recvMsg.TransInfo().TransIntInfo(), intKVInfo)
+	test.DeepEqual(t, recvMsg.TransInfo().TransStrInfo(), strKVInfo)
+	test.Assert(t, sendMsg.RPCInfo().Invocation().SeqID() == recvMsg.RPCInfo().Invocation().SeqID())
+	test.Assert(t, vb.consumed)
+	normal := remote.NewReaderWriterBuffer(1024)
+	if _, err := normal.WriteBinary(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := normal.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	ctx2, recvMsg2 := initServerRecvMsg(context.Background())
+	if err := dc.Decode(ctx2, recvMsg2, normal); err != nil {
+		t.Fatal(err)
+	}
+	// The inner framed length is consumed with Skip, which does not count
+	// toward ReadLen; the verified path must match the ordinary path exactly.
+	if inner.ReadLen() != normal.ReadLen() {
+		t.Fatalf("ReadLen=%d normal=%d len(data)=%d", inner.ReadLen(), normal.ReadLen(), len(data))
+	}
+}
+
 func TestDefaultSizedCodec_Encode_Decode(t *testing.T) {
 	remote.PutPayloadCode(serviceinfo.Thrift, mpc)
 

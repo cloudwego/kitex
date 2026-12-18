@@ -89,12 +89,17 @@ func (ch *clientTTHeaderHandler) ReadMeta(ctx context.Context, msg remote.Messag
 	ri := msg.RPCInfo()
 	headers := remote.Headers(msg)
 
-	bizErr, err := parseBizStatusErr(headers.String)
-	if err != nil {
-		return ctx, err
-	}
-	if setter, ok := ri.Invocation().(rpcinfo.InvocationSetter); ok && bizErr != nil {
-		setter.SetBizStatusErr(bizErr)
+	// The status header is absent or "0" on the normal path. Pre-check it with
+	// the borrowed accessor so the parse closure is only built on a real biz
+	// error.
+	if code, _ := headers.StringValueBorrowed(bizStatus); code != "" && code != "0" {
+		bizErr, err := parseBizStatusErr(headers.String)
+		if err != nil {
+			return ctx, err
+		}
+		if setter, ok := ri.Invocation().(rpcinfo.InvocationSetter); ok && bizErr != nil {
+			setter.SetBizStatusErr(bizErr)
+		}
 	}
 	if val, ok := headers.StringValue(transmeta.HeaderConnectionReadyToReset); ok {
 		if ei := rpcinfo.AsTaggable(ri.To()); ei != nil {
@@ -146,8 +151,10 @@ func (sh *serverTTHeaderHandler) ReadMeta(ctx context.Context, msg remote.Messag
 
 	if cfg := rpcinfo.AsMutableRPCConfig(ri.Config()); cfg != nil {
 		timeout := headers.Int(transmeta.RPCTimeout)
-		if timeoutMS, err := strconv.Atoi(timeout); err == nil {
-			cfg.SetRPCTimeout(time.Duration(timeoutMS) * time.Millisecond)
+		if timeout != "" {
+			if timeoutMS, err := strconv.Atoi(timeout); err == nil {
+				cfg.SetRPCTimeout(time.Duration(timeoutMS) * time.Millisecond)
+			}
 		}
 	}
 	return ctx, nil
@@ -160,7 +167,10 @@ func (sh *serverTTHeaderHandler) WriteMeta(ctx context.Context, msg remote.Messa
 	}
 	ri := msg.RPCInfo()
 	h := remote.Headers(msg)
-	h.SetInt(transmeta.MsgType, strconv.Itoa(int(msg.MessageType())))
+	msgType := messageTypeString(msg.MessageType())
+	if v, ok := h.IntValueBorrowed(transmeta.MsgType); !ok || v != msgType {
+		h.SetInt(transmeta.MsgType, msgType)
+	}
 	if bizErr := ri.Invocation().BizStatusErr(); bizErr != nil {
 		h.SetString(bizStatus, strconv.Itoa(int(bizErr.BizStatusCode())))
 		h.SetString(bizMessage, bizErr.BizMessage())
@@ -201,4 +211,13 @@ func writeClientIntHeaders(msg remote.Message, set func(uint16, string)) {
 	if cfg.IsConnectTimeoutLocked() {
 		set(transmeta.ConnectTimeout, strconv.Itoa(int(ri.Config().ConnectTimeout().Milliseconds())))
 	}
+}
+
+var msgTypeStrings = [...]string{"0", "1", "2", "3", "4", "5", "6"}
+
+func messageTypeString(mt remote.MessageType) string {
+	if int(mt) >= 0 && int(mt) < len(msgTypeStrings) {
+		return msgTypeStrings[mt]
+	}
+	return strconv.Itoa(int(mt))
 }

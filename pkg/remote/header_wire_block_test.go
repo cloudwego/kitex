@@ -309,13 +309,13 @@ func TestShortKeyFilterVisibility(t *testing.T) {
 	if _, ok := h.StringValue("rip"); ok {
 		t.Fatal("missed tombstone")
 	}
-	block, _ := h.NativeBlock()
-	e := ti.shared.find(false, 0, "abc")
-	at := binary.LittleEndian.Uint32(e[8:])
-	copy(block[at:], "isn") // external writer bypasses the Go directory methods
-	if ti.shared.block.shortKeysKnown || h.String("isn") != "value" {
-		t.Fatal("stale absence after writable native access")
+	if _, _ = h.NativeBlock(); !ti.shared.block.shortKeysKnown {
+		t.Fatal("writable native access dropped the short-key index")
 	}
+	// The native block is append-only: a new key arrives as a new entry and
+	// the next sync folds it into the bitmap. In-place key rewrites are not
+	// part of the native contract. TestNativeBlockSyncAddsShortKeysForNativeEntries
+	// covers the append visibility.
 	ti.shared.reset()
 	if ti.DecodeHeaderBlock(info[:len(info)-1], 2) || ti.shared.block.shortKeysKnown {
 		t.Fatal("published a partial index on replay")
@@ -374,4 +374,50 @@ func BenchmarkTTHeaderWireBlock(b *testing.B) {
 			})
 		}
 	}
+}
+
+// wireInfoWithPadding builds one string group whose last value is padded, so
+// the caller can hit the exact 8 KiB fast-path limit.
+func wireInfoWithPadding(pairs, pad int) []byte {
+	info := []byte{byte(ttheader.ProtocolIDThriftBinary), 0, byte(ttheader.InfoIDKeyValue)}
+	info = binary.BigEndian.AppendUint16(info, uint16(pairs))
+	for i := 0; i < pairs; i++ {
+		key := fmt.Sprintf("RPC_PERSIST_pad_%04d", i)
+		value := strings.Repeat("v", 70)
+		if i == pairs-1 {
+			value = strings.Repeat("v", 70+pad)
+		}
+		info = appendWireString(appendWireString(info, key), value)
+	}
+	return info
+}
+
+func TestTTHeaderWireBlockSizeBoundary(t *testing.T) {
+	const limit = wireBlockMaxInfo
+	base := wireInfoWithPadding(80, 0)
+	pad := limit - len(base)
+	if pad < 0 {
+		t.Fatalf("base info already exceeds the limit: %d", len(base))
+	}
+	exact := wireInfoWithPadding(80, pad)
+	if len(exact) != limit {
+		t.Fatalf("exact info = %d bytes, want %d", len(exact), limit)
+	}
+	// Exactly 8 KiB stays on the bounded block decoder; one byte more takes
+	// the generic decoder. Both must produce the same headers.
+	compare := func(frame []byte, response bool) {
+		t.Helper()
+		want := observeWireDecode(t, frame, false, response, nil)
+		if got := observeWireDecode(t, frame, true, response, nil); !reflect.DeepEqual(got, want) {
+			t.Fatalf("different observations for %d bytes: got %+v; want %+v", len(frame), got, want)
+		}
+	}
+	compare(testWireFrame(exact), false)
+	compare(testWireFrame(exact), true)
+	over := wireInfoWithPadding(80, pad+1)
+	if len(over) <= limit {
+		t.Fatalf("over info = %d bytes, want > %d", len(over), limit)
+	}
+	compare(testWireFrame(over), false)
+	compare(testWireFrame(over), true)
 }

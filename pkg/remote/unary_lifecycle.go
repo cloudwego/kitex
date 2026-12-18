@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -44,6 +45,21 @@ type UnaryLifecyclePrepareOnCaller interface {
 	PrepareOnCaller() bool
 }
 
+// UnaryErrorReplyDecorator is an optional extension for lifecycles that need
+// to add transport-visible headers to an exception reply built by the server
+// transport. It mirrors the sidecar's ingress exception metadata (sc, mct,
+// mtt, rip) without making the transport aware of mesh header names.
+type UnaryErrorReplyDecorator interface {
+	DecorateErrorReply(ctx context.Context, call *UnaryCall, msg Message, err error)
+}
+
+// UnaryReadErrorMapper is an optional extension that maps a read/decode error
+// to the transport exception the sidecar would send. Returning nil keeps the
+// default close-without-reply behavior.
+type UnaryReadErrorMapper interface {
+	MapReadError(ctx context.Context, call *UnaryCall, err error) *TransError
+}
+
 type UnaryFailureStage uint8
 
 const (
@@ -56,21 +72,40 @@ const (
 )
 
 type UnaryCall struct {
-	Request, Response               Message
-	RequestWire, ResponseWire       UnaryWire
-	State                           any
-	Conn                            net.Conn
-	ConnID                          uint64
-	Attempt                         *AttemptContext
-	Err                             error
+	Request, Response         Message
+	RequestWire, ResponseWire UnaryWire
+	State                     any
+	Conn                      net.Conn
+	ConnID                    uint64
+	Attempt                   *AttemptContext
+	Err                       error
+	// ChangedFields reports which early request-header fields the native
+	// ingress phase may have rewritten. It is only meaningful when
+	// ChangedFieldsKnown is true; an older SO does not report the mask.
+	ChangedFields      HeaderChangeMask
+	ChangedFieldsKnown bool
+	// FusedBegin is set when the transport already parsed TTHeader and ran
+	// ingress BEGIN natively. ServerBegin then skips the CGO begin call and
+	// applies this result instead. fusedBegin backs the pointer so the pooled
+	// call does not allocate per request.
+	FusedBegin                      *FusedBeginState
+	fusedBegin                      FusedBeginState
 	FailureStage                    UnaryFailureStage
 	Begin, ConnectStart, ConnectEnd time.Time
 	WriteStart, WriteEnd, ReadEnd   time.Time
 	HandlerStart, HandlerEnd        time.Time
 	Reused                          bool
 	MetaPrepared                    bool
-	Started                         bool
-	Finished                        bool
+	// RequestWirePrepared/ResponseWirePrepared report that PrepareUnaryWire
+	// already validated this side's wire for the current message. The default
+	// codec skips the duplicate call in Encode when the recomputed wire is
+	// identical.
+	RequestWirePrepared  bool
+	ResponseWirePrepared bool
+	RequestWireProtocol  transport.Protocol
+	ResponseWireProtocol transport.Protocol
+	Started              bool
+	Finished             bool
 	// WriteDeferred means the transport owns the write result and completes
 	// the lifecycle after the send resolves. The request epilogue must not
 	// complete, recycle or reset this call.
@@ -81,7 +116,73 @@ type UnaryCall struct {
 	DeclaredProtocol transport.Protocol
 	Lifecycle        UnaryLifecycle
 	dialer           Dialer
+	// ctxCarrier backs the context.Context returned by WithUnaryCall. It is a
+	// per-request node so an old context keeps its immutable parent chain
+	// after the pooled call is recycled and reused.
+	ctxCarrier *unaryCallContext
 }
+
+// unaryCallContext resolves the call in O(1) and delegates everything else to
+// the parent chain. The parent is fixed at construction; active is cleared on
+// Recycle so an async observer cannot resolve the next request's call through
+// a context retained from an earlier one.
+type unaryCallContext struct {
+	call   *UnaryCall
+	parent context.Context
+	active atomic.Bool
+}
+
+// Deadline implements context.Context.
+func (u *unaryCallContext) Deadline() (time.Time, bool) {
+	if u.parent == nil {
+		return time.Time{}, false
+	}
+	return u.parent.Deadline()
+}
+
+// Done implements context.Context.
+func (u *unaryCallContext) Done() <-chan struct{} {
+	if u.parent == nil {
+		return nil
+	}
+	return u.parent.Done()
+}
+
+// Err implements context.Context.
+func (u *unaryCallContext) Err() error {
+	if u.parent == nil {
+		return nil
+	}
+	return u.parent.Err()
+}
+
+// Value implements context.Context: the call first, then the parent chain.
+func (u *unaryCallContext) Value(key any) any {
+	if _, ok := key.(internal.UnaryCallKey); ok {
+		if u.active.Load() {
+			return u.call
+		}
+		return nil
+	}
+	if u.parent == nil {
+		return nil
+	}
+	return u.parent.Value(key)
+}
+
+// HeaderChangeMask is the conservative native request-header change mask.
+// A set bit only means the field may have changed; readers still use the
+// final shared block value.
+type HeaderChangeMask uint32
+
+const (
+	HeaderChangedFromService HeaderChangeMask = 1 << iota
+	HeaderChangedFromMethod
+	HeaderChangedRemoteAddr
+	HeaderChangedRequest
+)
+
+const earlyHeaderFields = HeaderChangedFromService | HeaderChangedFromMethod | HeaderChangedRemoteAddr
 
 type UnaryWire struct {
 	Framed      bool
@@ -99,6 +200,35 @@ func NextUnaryConnID() uint64 {
 	return atomic.AddUint64(&unaryConnID, 1)
 }
 
+// SetFusedBegin stores a fused BEGIN result in the call's embedded state and
+// points FusedBegin at it. The single 128-byte copy happens here; result must
+// alias storage that is valid at this point (the ring request slot).
+func (c *UnaryCall) SetFusedBegin(status int32, changed uint32, result *[128]byte, methodChanged bool) bool {
+	if result == nil {
+		return false
+	}
+	c.fusedBegin = FusedBeginState{
+		Status:        status,
+		ChangedFields: changed,
+		Result:        *result,
+		MethodChanged: methodChanged,
+	}
+	c.FusedBegin = &c.fusedBegin
+	return true
+}
+
+// UnaryConnReuse is implemented by transports whose connection runs requests
+// strictly serially (the ingress ring pool). The handler borrows the unary
+// call and the two message wrappers from the connection instead of the global
+// sync.Pools, so a steady-state request does not cross cores through a pool
+// and the shared header block keeps its pins.
+type UnaryConnReuse interface {
+	BorrowUnaryCall(UnaryLifecycle) *UnaryCall
+	ReturnUnaryCall(*UnaryCall)
+	BorrowMessage(data interface{}, ri rpcinfo.RPCInfo, msgType MessageType, rpcRole RPCRole, shared bool) Message
+	ReturnMessage(Message) bool
+}
+
 func NewUnaryCall(h UnaryLifecycle) *UnaryCall {
 	c := unaryCallPool.Get().(*UnaryCall)
 	c.Lifecycle = h
@@ -106,20 +236,50 @@ func NewUnaryCall(h UnaryLifecycle) *UnaryCall {
 	return c
 }
 
+// Reset clears the call without returning it to the global pool so a
+// connection-local slot can reuse it.
+func (c *UnaryCall) Reset() {
+	if c.ctxCarrier != nil {
+		c.ctxCarrier.active.Store(false)
+		c.ctxCarrier = nil
+	}
+	*c = UnaryCall{}
+}
+
+// WithUnaryCall installs the call in a per-request context node. The node is
+// not pooled: an observer that retains the context keeps the original parent
+// chain, and the call key stops resolving once the call is recycled.
 func WithUnaryCall(ctx context.Context, c *UnaryCall) context.Context {
-	return context.WithValue(ctx, internal.UnaryCallKey{}, c)
+	carrier := &unaryCallContext{call: c, parent: ctx}
+	carrier.active.Store(true)
+	c.ctxCarrier = carrier
+	return carrier
 }
 
 func UnaryCallFromContext(ctx context.Context) *UnaryCall {
 	if ctx == nil {
 		return nil
 	}
+	if fc, ok := ctx.(interface{ UnaryCallValue() *UnaryCall }); ok {
+		return fc.UnaryCallValue()
+	}
 	c, _ := ctx.Value(internal.UnaryCallKey{}).(*UnaryCall)
 	return c
 }
 
+// UnaryCallActiveFlag returns the per-request active flag shared with the
+// context carrier, or nil when the call is not attached to a context. The
+// aggregate request context snapshots it to resolve UnaryCallFromContext in
+// O(1) while preserving the recycled-call guard.
+func (c *UnaryCall) UnaryCallActiveFlag() *atomic.Bool {
+	if c == nil || c.ctxCarrier == nil {
+		return nil
+	}
+	return &c.ctxCarrier.active
+}
+
 func (c *UnaryCall) Recycle() {
-	*c = UnaryCall{}
+	c.Reset()
 	unaryCallPool.Put(c)
 }
 
@@ -227,7 +387,7 @@ func RefreshUnaryRPCInfo(msg Message, conn net.Conn) {
 	}
 	addr := conn.RemoteAddr()
 	changed := true
-	if v := headers.String(transmeta.HeaderTransRemoteAddr); v != "" {
+	if v, ok := headers.StringValueBorrowed(transmeta.HeaderTransRemoteAddr); ok && v != "" {
 		if endpoint != nil {
 			current := endpoint.Address()
 			changed = current == nil || current.Network() != "tcp" || current.String() != v
@@ -255,5 +415,69 @@ func RefreshUnaryRPCInfo(msg Message, conn net.Conn) {
 		if to := remoteinfo.AsRemoteInfo(ri.To()); to != nil {
 			to.SetRemoteAddr(addr)
 		}
+	}
+}
+
+// CorrectUnaryRPCInfo applies the final shared header values to the early
+// RPCInfo fields after the native ingress phase returned successfully. The
+// filter chain may rewrite FromService, FromMethod or rip in place without a
+// journal entry, so a journal-size check cannot detect it. Every field is read
+// from the final block and compared, which also covers an older SO that does
+// not report a change mask.
+//
+// Only a TTHeader request that owns the shared block takes this path. A bare
+// Framed request keeps the values its Thrift Base filled and uses
+// RefreshUnaryRPCInfo instead.
+func CorrectUnaryRPCInfo(msg Message, conn net.Conn, changed HeaderChangeMask, known bool) {
+	ri := msg.RPCInfo()
+	headers := Headers(msg)
+	from := rpcinfo.AsMutableEndpointInfo(ri.From())
+	if from == nil {
+		return
+	}
+	if !known {
+		// An older SO reports no mask; compare every early field.
+		changed = earlyHeaderFields
+	}
+	// A deleted entry and a present empty value both clear the value that the
+	// decoder prefilled from the wire header. The Byted handler later maps a
+	// missing service name to its "none" default.
+	if changed&HeaderChangedFromService != 0 {
+		if v, ok := headers.IntValue(transmeta.FromService); ok {
+			if ri.From().ServiceName() != v {
+				_ = from.SetServiceName(v)
+			}
+		} else if ri.From().ServiceName() != "" {
+			_ = from.SetServiceName("")
+		}
+	}
+	if changed&HeaderChangedFromMethod != 0 {
+		if v, ok := headers.IntValue(transmeta.FromMethod); ok {
+			if ri.From().Method() != v {
+				_ = from.SetMethod(v)
+			}
+		} else if ri.From().Method() != "" {
+			_ = from.SetMethod("")
+		}
+	}
+	if changed&HeaderChangedRemoteAddr == 0 {
+		return
+	}
+	// Values returned by IntValue/StringValue are owned, so they may stay in
+	// RPCInfo beyond the block's lifetime. A final value equal to the real
+	// peer reuses the connection's cached address object.
+	peer := conn.RemoteAddr()
+	current := ri.From().Address()
+	v, ok := headers.StringValueBorrowed(transmeta.HeaderTransRemoteAddr)
+	if !ok || v == "" || (peer != nil && peer.String() == v) {
+		if peer != nil && current != peer {
+			_ = from.SetAddress(peer)
+		}
+		return
+	}
+	// Only a value that must be stored gets an owned string; the comparison
+	// borrows the block.
+	if current == nil || current.Network() != "tcp" || current.String() != v {
+		_ = from.SetAddress(utils.NewNetAddr("tcp", strings.Clone(v)))
 	}
 }

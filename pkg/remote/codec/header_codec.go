@@ -19,6 +19,7 @@ package codec
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/cloudwego/gopkg/protocol/ttheader"
 
@@ -97,6 +98,22 @@ func (t ttHeader) decode(ctx context.Context, message remote.Message, in remote.
 	if err != nil {
 		return perrors.NewProtocolError(err)
 	}
+	t.apply(ctx, message, param)
+	return nil
+}
+
+// decodeVerified decodes the header-info section after the transport has
+// consumed and validated the fixed 14 B TTHeader prefix.
+func (t ttHeader) decodeVerified(ctx context.Context, message remote.Message, in remote.ByteBuffer, totalLen uint32, flags ttheader.HeaderFlags, seqID int32, headerInfoSize uint32) (err error) {
+	param, err := remote.Headers(message).DecodeTTHeaderInfo(ctx, in, totalLen, flags, seqID, headerInfoSize)
+	if err != nil {
+		return perrors.NewProtocolError(err)
+	}
+	t.apply(ctx, message, param)
+	return nil
+}
+
+func (t ttHeader) apply(ctx context.Context, message remote.Message, param ttheader.DecodeParam) {
 	if call := remote.UnaryCallFromContext(ctx); call != nil {
 		wire := remote.UnaryWire{SeqID: param.SeqID, ProtocolID: uint16(param.ProtocolID), Flags: uint16(param.Flags)}
 		if message.RPCRole() == remote.Server {
@@ -106,14 +123,13 @@ func (t ttHeader) decode(ctx context.Context, message remote.Message, in remote.
 		}
 	}
 	setFlags(param.Flags, message)
-	if err = SetOrCheckSeqID(param.SeqID, message); err != nil {
+	if err := SetOrCheckSeqID(param.SeqID, message); err != nil {
 		klog.Warnf("the seqID in TTHeader check failed, error=%s", err.Error())
 		// some framework doesn't write correct seqID in TTheader, to ignore err only check it in payload
 		// print log to push the downstream framework to refine it.
 	}
 	fillBasicInfoOfTTHeader(message)
 	message.SetPayloadLen(param.PayloadLen)
-	return nil
 }
 
 func readStrKVInfo(idx *int, buf []byte, info map[string]string) (has bool, err error) {
@@ -226,23 +242,36 @@ func fillBasicInfoOfTTHeader(msg remote.Message) {
 	if msg.RPCRole() == remote.Server {
 		fi := rpcinfo.AsMutableEndpointInfo(msg.RPCInfo().From())
 		if fi != nil {
-			if v := headers.String(transmeta.HeaderTransRemoteAddr); v != "" {
-				fi.SetAddress(utils.NewNetAddr("tcp", v))
+			if v, ok := headers.StringValueBorrowed(transmeta.HeaderTransRemoteAddr); ok && v != "" {
+				// Keep the transport's cached address (ingressio.cachedAddr)
+				// when the TTHeader rip matches it; replacing it with a plain
+				// NetAddr would lose the IPString() fast path in the tracer.
+				current := msg.RPCInfo().From().Address()
+				if current == nil || current.Network() != "tcp" || current.String() != v {
+					fi.SetAddress(utils.NewNetAddr("tcp", v))
+				}
 			}
-			if v := headers.Int(transmeta.FromService); v != "" {
-				fi.SetServiceName(v)
+			// Borrowed reads: RPCInfo retains these three short fields, so
+			// clone just the field itself. The owning accessors would
+			// materialize the whole 3.5 KiB wire header section
+			// (sharedFields.wireSpan) for ~60 B of values.
+			if v, ok := headers.IntValueBorrowed(transmeta.FromService); ok && v != "" {
+				fi.SetServiceName(strings.Clone(v))
+			}
+			if v, ok := headers.IntValueBorrowed(transmeta.FromMethod); ok && v != "" {
+				fi.SetMethod(strings.Clone(v))
 			}
 		}
 		if ink, ok := msg.RPCInfo().Invocation().(rpcinfo.InvocationSetter); ok {
-			if svcName, ok := headers.StringValue(transmeta.HeaderIDLServiceName); ok {
-				ink.SetServiceName(svcName)
+			if svcName, ok := headers.StringValueBorrowed(transmeta.HeaderIDLServiceName); ok {
+				ink.SetServiceName(strings.Clone(svcName))
 			}
 		}
 	} else {
 		ti := remoteinfo.AsRemoteInfo(msg.RPCInfo().To())
 		if ti != nil {
-			if v := headers.String(transmeta.HeaderTransRemoteAddr); v != "" {
-				ti.SetRemoteAddr(utils.NewNetAddr("tcp", v))
+			if v, ok := headers.StringValueBorrowed(transmeta.HeaderTransRemoteAddr); ok && v != "" {
+				ti.SetRemoteAddr(utils.NewNetAddr("tcp", strings.Clone(v)))
 			}
 		}
 	}
