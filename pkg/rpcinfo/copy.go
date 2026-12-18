@@ -126,5 +126,9 @@ func copyRPCConfig(cfg RPCConfig) RPCConfig {
 		ioBufferSize:      cfg.IOBufferSize(),
 		transportProtocol: cfg.TransportProtocol(),
 		interactionMode:   cfg.InteractionMode(),
+		payloadCodec:      cfg.PayloadCodec(),
+
+		streamRecvTimeout:       cfg.StreamRecvTimeout(),
+		streamRecvTimeoutConfig: cfg.StreamRecvTimeoutConfig(),
 	}
 }
