@@ -1,11 +1,8 @@
 package remote
 
-import (
-	"os"
-	"sync/atomic"
-)
+import "sync/atomic"
 
-var wireHeaderDiagEnabled = os.Getenv("KITEX_TTHEADER_WIRE_DIAG") == "1"
+var wireHeaderDiagEnabled = TTHeaderWireDiagEnabled()
 var wireHeaderStats struct {
 	shortKeyMisses                                             atomic.Uint64
 	callerReads, callerBytes, callerHits, callerHitBytes       atomic.Uint64

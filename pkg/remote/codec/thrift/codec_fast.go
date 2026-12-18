@@ -18,7 +18,6 @@ package thrift
 
 import (
 	"fmt"
-	"os"
 	"reflect"
 	"sync"
 	"sync/atomic"
@@ -40,13 +39,11 @@ func fastCodecAvailable(data interface{}) bool {
 	return ok
 }
 
-// fastMarshalEstimateEnabled controls the estimated-size fast path. It is on by
-// default and can be disabled with KITEX_FAST_MARSHAL_ESTIMATE=0 for A/B runs.
+// fastMarshalDirectEnabled controls the direct response encode path. It is on
+// by default; KITEX_FAST_MARSHAL_DIRECT=0 selects the exact BLength path.
 var (
-	fastMarshalEstimateOnce    sync.Once
-	fastMarshalEstimateEnabled bool
-	fastMarshalDirectOnce      sync.Once
-	fastMarshalDirectEnabled   bool
+	fastMarshalDirectOnce    sync.Once
+	fastMarshalDirectEnabled bool
 	// fastMarshalHints maps the concrete message type to the last observed
 	// payload length (without the message begin). It is only a hint: an
 	// underestimate triggers a retry with a larger buffer, never a short write.
@@ -69,7 +66,6 @@ const (
 	fastMarshalHintSlackDiv = 8
 	fastMarshalHintSlackMin = 512
 	fastMarshalMaxHint      = 64 << 20
-	fastMarshalMaxAttempts  = 3
 	// fastMarshalMaxEstimate bounds the payload size served by the estimate
 	// paths. A larger high-water is clamped to this value instead of
 	// disabling the path: the direct path commits the actual length with
@@ -87,29 +83,9 @@ const (
 	fastMarshalDirectSlackMin = 256
 )
 
-func fastMarshalEstimateOn() bool {
-	fastMarshalEstimateOnce.Do(func() {
-		// The scratch path copies the whole payload and serializes on one
-		// global pool. It is an explicit experiment only; the default keeps
-		// the exact BLength + zero-copy path.
-		switch os.Getenv("KITEX_FAST_MARSHAL_ESTIMATE") {
-		case "1", "true", "on":
-			fastMarshalEstimateEnabled = true
-		default:
-			fastMarshalEstimateEnabled = false
-		}
-	})
-	return fastMarshalEstimateEnabled
-}
-
 func fastMarshalDirectOn() bool {
 	fastMarshalDirectOnce.Do(func() {
-		switch os.Getenv("KITEX_FAST_MARSHAL_DIRECT") {
-		case "1", "true", "on":
-			fastMarshalDirectEnabled = true
-		default:
-			fastMarshalDirectEnabled = false
-		}
+		fastMarshalDirectEnabled = remote.FastMarshalDirectEnabled()
 	})
 	return fastMarshalDirectEnabled
 }
@@ -180,112 +156,6 @@ func storeFastMarshalHint(key reflect.Type, payloadLen int) {
 			return
 		}
 	}
-}
-
-const (
-	fastMarshalScratchRetain = 1 << 20
-	fastMarshalScratchKeep   = 64
-)
-
-// fastMarshalScratchPool keeps encode scratch buffers across GC cycles. A
-// sync.Pool would drop them on every GC, and this service allocates fast
-// enough that the resulting 75 KB re-allocations would erase the win.
-var fastMarshalScratchPool struct {
-	mu   sync.Mutex
-	bufs [][]byte
-}
-
-func getFastMarshalScratch(size int) []byte {
-	p := &fastMarshalScratchPool
-	p.mu.Lock()
-	if n := len(p.bufs); n > 0 {
-		buf := p.bufs[n-1]
-		p.bufs = p.bufs[:n-1]
-		p.mu.Unlock()
-		if cap(buf) >= size {
-			return buf[:size]
-		}
-		return make([]byte, size)
-	}
-	p.mu.Unlock()
-	return make([]byte, size)
-}
-
-func putFastMarshalScratch(scratch []byte) {
-	if cap(scratch) > fastMarshalScratchRetain {
-		return
-	}
-	p := &fastMarshalScratchPool
-	p.mu.Lock()
-	if len(p.bufs) < fastMarshalScratchKeep {
-		p.bufs = append(p.bufs, scratch[:0])
-	}
-	p.mu.Unlock()
-}
-
-// fastMarshalScratch encodes the payload into a reusable scratch buffer sized
-// from the last observed payload length, then copies it into the output buffer
-// in one exact-size Malloc. This removes the full BLength traversal that the
-// exact-size path needs for every response. A size underestimate only panics
-// inside the scratch slice bounds check, so the output buffer is never touched
-// by a failed attempt. It reports false when the caller must fall back to the
-// exact-size path.
-func fastMarshalScratch(out bufiox.Writer, nw remote.NocopyWrite, key reflect.Type,
-	methodName string, msgType remote.MessageType, seqID int32, msg thrift.FastCodec, beginLen int,
-) (error, bool) {
-	hint, ok := fastMarshalHint(key)
-	if !ok || hint <= 0 {
-		return nil, false
-	}
-	usable := hint
-	if usable > fastMarshalMaxEstimate {
-		usable = fastMarshalMaxEstimate
-	}
-	for attempt := 0; attempt < fastMarshalMaxAttempts; attempt++ {
-		size := usable + usable/fastMarshalHintSlackDiv + fastMarshalHintSlackMin
-		scratch := getFastMarshalScratch(size)
-		written, panicked := 0, false
-		func() {
-			defer func() {
-				if recover() != nil {
-					panicked = true
-				}
-			}()
-			written = msg.FastWriteNocopy(scratch, nil)
-		}()
-		if panicked {
-			atomic.AddInt64(&fastMarshalRetries, 1)
-			putFastMarshalScratch(scratch)
-			hint *= 2
-			continue
-		}
-		prior := out.WrittenLen()
-		buf, err := out.Malloc(beginLen + written)
-		if err != nil {
-			putFastMarshalScratch(scratch)
-			return perrors.NewProtocolErrorWithMsg(fmt.Sprintf("thrift marshal, Malloc failed: %s", err.Error())), true
-		}
-		offset := thrift.Binary.WriteMessageBegin(buf, methodName, thrift.TMessageType(msgType), seqID)
-		copy(buf[offset:], scratch[:written])
-		putFastMarshalScratch(scratch)
-		// The Malloc was exact, so there is nothing to discard. Keep the ack
-		// symmetric with the exact-size path for buffers that track it.
-		if err := nw.MallocAck(prior + offset + written); err != nil {
-			return err, true
-		}
-		if written > hint {
-			storeFastMarshalHint(key, written)
-		}
-		noteFastMarshalHit(key, usable, written)
-		if fastMarshalStats.Load() {
-			atomic.AddInt64(&fastMarshalHits, 1)
-		}
-		return nil, true
-	}
-	if fastMarshalStats.Load() {
-		atomic.AddInt64(&fastMarshalFallbacks, 1)
-	}
-	return nil, false
 }
 
 // fastMarshalDirect encodes into the output writer's unpublished reservation
@@ -380,19 +250,11 @@ func fastMarshal(out bufiox.Writer, methodName string, msgType remote.MessageTyp
 	// nocopy write is a special implementation of linked buffer, only bytebuffer implement NocopyWrite do FastWrite
 	msgBeginLen := thrift.Binary.MessageBeginLength(methodName)
 	// The exact-size path needs a full BLength walk over the message. The
-	// direct path links large string bodies into the output; the scratch
-	// path is an explicit experiment (KITEX_FAST_MARSHAL_ESTIMATE=1) and is
-	// never entered by default. DIRECT=0 therefore stays on the exact
-	// BLength + zero-copy baseline.
-	if nw != nil {
-		if fastMarshalDirectOn() {
-			if err, done := fastMarshalDirect(out, nw, reflect.TypeOf(msg), methodName, msgType, seqID, msg, msgBeginLen); done {
-				return err
-			}
-		} else if fastMarshalEstimateOn() {
-			if err, done := fastMarshalScratch(out, nw, reflect.TypeOf(msg), methodName, msgType, seqID, msg, msgBeginLen); done {
-				return err
-			}
+	// direct path links large string bodies into the output and is the
+	// default; KITEX_FAST_MARSHAL_DIRECT=0 selects the exact BLength path.
+	if nw != nil && fastMarshalDirectOn() {
+		if err, done := fastMarshalDirect(out, nw, reflect.TypeOf(msg), methodName, msgType, seqID, msg, msgBeginLen); done {
+			return err
 		}
 	}
 	payloadLen := msg.BLength()

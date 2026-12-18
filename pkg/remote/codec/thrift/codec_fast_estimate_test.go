@@ -133,73 +133,21 @@ func resetFastMarshalHints() {
 	atomic.StoreInt64(&fastMarshalRetries, 0)
 }
 
-// setFastMarshalMode resets the process-wide env caches so one test can
-// select the exact, scratch or direct path regardless of test order.
-func setFastMarshalMode(t *testing.T, direct, estimate bool) {
+// setFastMarshalMode resets the process-wide env cache so one test can select
+// the exact or direct path regardless of test order.
+func setFastMarshalMode(t *testing.T, direct bool) {
 	t.Helper()
 	fastMarshalDirectOnce = sync.Once{}
 	fastMarshalDirectEnabled = false
-	fastMarshalEstimateOnce = sync.Once{}
-	fastMarshalEstimateEnabled = false
 	if direct {
 		t.Setenv("KITEX_FAST_MARSHAL_DIRECT", "1")
 	} else {
 		t.Setenv("KITEX_FAST_MARSHAL_DIRECT", "0")
 	}
-	if estimate {
-		t.Setenv("KITEX_FAST_MARSHAL_ESTIMATE", "1")
-	} else {
-		t.Setenv("KITEX_FAST_MARSHAL_ESTIMATE", "0")
-	}
 	t.Cleanup(func() {
 		fastMarshalDirectOnce = sync.Once{}
 		fastMarshalDirectEnabled = false
-		fastMarshalEstimateOnce = sync.Once{}
-		fastMarshalEstimateEnabled = false
 	})
-}
-
-func TestFastMarshalEstimateMatchesExact(t *testing.T) {
-	setFastMarshalMode(t, false, true)
-	resetFastMarshalHints()
-	// first call per type takes the exact BLength path and seeds the hint
-	exact := marshalFastMsg(t, &sizeFastMsg{n: 100})
-	if got := marshalFastMsg(t, &sizeFastMsg{n: 100}); !bytes.Equal(exact, got) {
-		t.Fatalf("estimate path differs for stable size: exact %d bytes, estimate %d bytes", len(exact), len(got))
-	}
-	if atomic.LoadInt64(&fastMarshalHits) == 0 {
-		t.Fatalf("estimate path was not used")
-	}
-}
-
-func TestFastMarshalEstimateGrowsAndShrinks(t *testing.T) {
-	setFastMarshalMode(t, false, true)
-	resetFastMarshalHints()
-	sizes := []int{100, 100, 400, 2000, 2000, 64, 300000}
-	for _, n := range sizes {
-		want := marshalFastMsg(t, &sizeFastMsg{n: n})
-		got := marshalFastMsg(t, &sizeFastMsg{n: n})
-		if !bytes.Equal(want, got) {
-			t.Fatalf("size %d: estimate path differs (%d vs %d bytes)", n, len(want), len(got))
-		}
-	}
-	if atomic.LoadInt64(&fastMarshalRetries) == 0 {
-		t.Fatalf("expected at least one retry after growth")
-	}
-}
-
-func TestFastMarshalEstimateFallsBack(t *testing.T) {
-	setFastMarshalMode(t, false, true)
-	resetFastMarshalHints()
-	// seed a tiny hint, then ask for a payload far beyond three doublings
-	seed := marshalFastMsg(t, &sizeFastMsg{n: 16})
-	big := marshalFastMsg(t, &sizeFastMsg{n: 1 << 20})
-	if len(big) <= len(seed) {
-		t.Fatalf("fallback produced %d bytes, want > %d", len(big), len(seed))
-	}
-	if atomic.LoadInt64(&fastMarshalFallbacks) == 0 {
-		t.Fatalf("expected an exact-path fallback")
-	}
 }
 
 // nocopyStringMsg mimics a generated FastCodec that emits one large string
@@ -218,7 +166,7 @@ func (m *nocopyStringMsg) FastWriteNocopy(buf []byte, w thrift.NocopyWriter) int
 func (m *nocopyStringMsg) FastRead([]byte) (int, error) { return 0, nil }
 
 func TestFastMarshalDirectLinksLargeStrings(t *testing.T) {
-	setFastMarshalMode(t, true, false)
+	setFastMarshalMode(t, true)
 	resetFastMarshalHints()
 	msg := &nocopyStringMsg{s: string(bytes.Repeat([]byte("z"), 32<<10))}
 	// The first call seeds the hint through the exact path.
@@ -239,7 +187,7 @@ func TestFastMarshalDirectLinksLargeStrings(t *testing.T) {
 }
 
 func TestFastMarshalDirectFallsBackOnGrowth(t *testing.T) {
-	setFastMarshalMode(t, true, false)
+	setFastMarshalMode(t, true)
 	resetFastMarshalHints()
 	// Seed a tiny hint, then grow the inline payload far beyond the
 	// reservation; the direct encode panics and must fall back to one exact
@@ -269,7 +217,7 @@ func marshalFastMsgErr(msg thrift.FastCodec) ([]byte, error) {
 // same type, so the next small responses always paid the BLength walk.
 func TestFastMarshalDirectRecoversAfterLarge(t *testing.T) {
 	for _, large := range []int{(1 << 20) - 1, 1 << 20, (1 << 20) + 1} {
-		setFastMarshalMode(t, true, false)
+		setFastMarshalMode(t, true)
 		resetFastMarshalHints()
 		const small = 128
 		marshalFastMsg(t, &sizeFastMsg{n: small})
@@ -294,7 +242,7 @@ func TestFastMarshalDirectRecoversAfterLarge(t *testing.T) {
 }
 
 func TestFastMarshalDirectSustainedLarge(t *testing.T) {
-	setFastMarshalMode(t, true, false)
+	setFastMarshalMode(t, true)
 	resetFastMarshalHints()
 	const n = (1 << 20) + 1
 	begin := thrift.Binary.MessageBeginLength("size")
@@ -310,7 +258,7 @@ func TestFastMarshalDirectSustainedLarge(t *testing.T) {
 }
 
 func TestFastMarshalDirectAlternatingSizes(t *testing.T) {
-	setFastMarshalMode(t, true, false)
+	setFastMarshalMode(t, true)
 	resetFastMarshalHints()
 	const small = 128
 	const large = (1 << 20) + 1
@@ -322,5 +270,18 @@ func TestFastMarshalDirectAlternatingSizes(t *testing.T) {
 		if got := marshalFastMsg(t, &sizeFastMsg{n: large}); len(got) != begin+large {
 			t.Fatalf("iteration %d: large = %d bytes, want %d", i, len(got), begin+large)
 		}
+	}
+}
+
+func TestFastMarshalDirectDefaultOn(t *testing.T) {
+	fastMarshalDirectOnce = sync.Once{}
+	fastMarshalDirectEnabled = false
+	t.Setenv("KITEX_FAST_MARSHAL_DIRECT", "")
+	t.Cleanup(func() {
+		fastMarshalDirectOnce = sync.Once{}
+		fastMarshalDirectEnabled = false
+	})
+	if !fastMarshalDirectOn() {
+		t.Fatal("direct marshal must be enabled by default")
 	}
 }
