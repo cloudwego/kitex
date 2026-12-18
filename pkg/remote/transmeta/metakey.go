@@ -62,7 +62,10 @@ const (
 	HeaderTransPerfTRecvEnd   = "pre"
 	// the connection peer will shutdown later,so it send back the header to tell client to close the connection.
 	HeaderConnectionReadyToReset = "crrst"
-	HeaderProcessAtTime          = "K_ProcessAtTime"
+	// HeaderPersistConnectionReadyToReset is the persistent twin the sidecar
+	// writes alongside crrst so metainfo observers see the drain state.
+	HeaderPersistConnectionReadyToReset = "RPC_PERSIST_crrst"
+	HeaderProcessAtTime                 = "K_ProcessAtTime"
 	// HeaderCRC32C is used to store the crc32c checksum of payload
 	HeaderCRC32C = "crc32c"
 )

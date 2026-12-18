@@ -370,3 +370,38 @@ func TestSvrTransHandlerOnReadHeartbeat(t *testing.T) {
 	err = svrHandler.OnRead(ctx, &mocks.Conn{})
 	test.Assert(t, err == nil)
 }
+
+type deferredResetConn struct {
+	net.Conn
+	calls int
+}
+
+func (c *deferredResetConn) DeferRPCInfoReset(ri rpcinfo.RPCInfo, addr net.Addr, initFn func(rpcinfo.RPCInfo, net.Addr) rpcinfo.RPCInfo) {
+	c.calls++
+}
+
+// TestResetRequestRPCInfoZeroAlloc asserts that handing the reset to a serial
+// transport's connection does not allocate a capturing closure per request.
+func TestResetRequestRPCInfoZeroAlloc(t *testing.T) {
+	opt := &remote.ServerOption{
+		InitOrResetRPCInfoFunc: func(ri rpcinfo.RPCInfo, addr net.Addr) rpcinfo.RPCInfo {
+			return ri
+		},
+	}
+	handler, err := NewDefaultSvrTransHandler(opt, &MockExtension{})
+	test.Assert(t, err == nil)
+	sh := handler.(*svrTransHandler)
+	ri := rpcinfo.NewRPCInfo(rpcinfo.EmptyEndpointInfo(), rpcinfo.FromBasicInfo(&rpcinfo.EndpointBasicInfo{}),
+		rpcinfo.NewInvocation("", mocks.MockMethod), nil, rpcinfo.NewRPCStats())
+	conn := &deferredResetConn{}
+	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1}
+	allocs := testing.AllocsPerRun(1000, func() {
+		sh.resetRequestRPCInfo(conn, ri, addr)
+	})
+	if allocs != 0 {
+		t.Fatalf("resetRequestRPCInfo allocs = %v, want 0", allocs)
+	}
+	if conn.calls == 0 {
+		t.Fatal("deferred reset was never handed to the connection")
+	}
+}

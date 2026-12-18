@@ -13,28 +13,54 @@ const (
 	headerBlockIntSlots       = 32
 	headerBlockSlotCount      = 44
 	headerBlockInitialSize    = 1024
-	headerBlockRetainedSize   = 64 << 10
-	headerBlockMaxSize        = 1 << 30
-	headerBlockMaxEntries     = 65535
+	// A request header block usually carries ~45 entries plus metadata and
+	// the native fallback area; starting at 8 KiB avoids the 1->2->4->8 KiB
+	// grow/re-pin sequence on the first request.
+	headerBlockRequestInitialSize = 8 << 10
+	headerBlockRetainedSize       = 64 << 10
+	headerBlockMaxSize            = 1 << 30
+	headerBlockMaxEntries         = 65535
 )
 
 var headerBlockZero [headerBlockHeadSize]byte
 
 type headerBlock struct {
-	data           []byte
-	dataEnd        int
-	count          int
-	used           bool
-	grown          bool
-	external       bool
+	data     []byte
+	dataEnd  int
+	count    int
+	used     bool
+	grown    bool
+	external bool
+	// initial is the first allocation size for this block kind. Zero keeps
+	// headerBlockInitialSize.
+	initial        int
 	pins           *headerBlockPins
 	shortKeysKnown bool
 	shortKeys      uint64
+	// shortKeysBefore is the entry count when the block was last handed to
+	// the native writer; sync() adds the native-appended keys in
+	// [shortKeysBefore, count) to shortKeys instead of invalidating it.
+	shortKeysBefore  int
+	shortKeysPending bool
+	// metaMask marks the entries whose key carries a metainfo prefix. It is
+	// valid only while count <= 64; bit i corresponds to entry(i). The
+	// bitmap lets AppendMetaEntries skip non-metainfo entries without
+	// materializing their values.
+	metaMask      uint64
+	metaMaskValid bool
+	metaMaskCount int
+	// native marks data as a native governance block owned by the ingress
+	// connection slot. Such a block must never be zeroed, pinned or grown in
+	// place; ensure() copies it into Go storage before the first append.
+	native bool
 }
 
 func (b *headerBlock) recycle() {
 	if b.external {
 		b.data, b.dataEnd, b.count, b.used, b.grown, b.external, b.shortKeysKnown = nil, 0, 0, false, false, false, false
+		return
+	}
+	if b.native {
 		return
 	}
 	if !b.grown {
@@ -55,8 +81,22 @@ func (b *headerBlock) recycle() {
 
 func (b *headerBlock) reset() {
 	b.shortKeysKnown = false
+	b.shortKeysBefore = 0
+	b.shortKeysPending = false
+	b.metaMask = 0
+	b.metaMaskValid = false
+	b.metaMaskCount = 0
 	if b.external {
 		b.data, b.dataEnd, b.count, b.used, b.grown, b.external = nil, 0, 0, false, false, false
+		return
+	}
+	if b.native {
+		// The native slot owns this memory. Drop the reference instead of
+		// clearing bytes the connection will reuse for the next request.
+		b.native = false
+		b.data = nil
+		b.dataEnd, b.count, b.used = headerBlockHeadSize, 0, false
+		b.grown = false
 		return
 	}
 	if !b.used {
@@ -70,11 +110,34 @@ func (b *headerBlock) ensure(size int) bool {
 	if b.data != nil && size <= len(b.data)-b.count*headerBlockEntrySize-b.dataEnd {
 		return true
 	}
+	if b.native {
+		b.detachNative()
+	}
 	return b.grow(size)
 }
 
+// detachNative copies a native-bound block into Go-owned storage so a journal
+// application can append or grow it. The copy preserves every offset.
+func (b *headerBlock) detachNative() {
+	if !b.native {
+		return
+	}
+	data := make([]byte, len(b.data))
+	copy(data, b.data)
+	b.native = false
+	b.data = data
+	if b.pins == nil {
+		b.pins = newHeaderBlockPins()
+	}
+	b.pins.pin(data)
+	b.grown = true
+}
+
 func (b *headerBlock) grow(size int) bool {
-	next := headerBlockInitialSize
+	next := b.initial
+	if next < headerBlockInitialSize {
+		next = headerBlockInitialSize
+	}
 	if b.data == nil {
 		b.dataEnd, b.count = headerBlockHeadSize, 0
 		if b.pins == nil {
@@ -132,6 +195,10 @@ func headerBlockStringSlot(key string) int {
 		return headerBlockIntSlots + 8
 	case "K_ProcessAtTime":
 		return headerBlockIntSlots + 9
+	case "rip":
+		return headerBlockIntSlots + 10
+	case "RPC_TRANSIT_gdpr-token":
+		return headerBlockIntSlots + 11
 	}
 	return -1
 }
@@ -153,6 +220,17 @@ func (b *headerBlock) append(kind, id uint16, op uint32, key, value string, slot
 		b.dataEnd += copy(b.data[valueAt:], value)
 	}
 	b.count++
+	if b.metaMaskValid {
+		if b.count > 64 {
+			b.metaMaskValid = false
+		} else {
+			b.metaMask <<= 1
+			if _, _, ok := metaKeyCategory(key); ok {
+				b.metaMask |= 1
+			}
+			b.metaMaskCount = b.count
+		}
+	}
 	at := len(b.data) - b.count*headerBlockEntrySize
 	p := b.data[at : at+headerBlockEntrySize : at+headerBlockEntrySize]
 	binary.LittleEndian.PutUint16(p[0:], kind)
@@ -193,11 +271,41 @@ func (a HeaderAccess) NativeBlock() ([]byte, bool) {
 		return nil, false
 	}
 	s := ti.shared
-	// The native owner can add keys through this writable block.
-	s.block.shortKeysKnown = false
 	s.sync()
+	if s.block.native {
+		// The native slot already owns a writable block of the right size.
+		// Returning pinned=true keeps the caller from running a Pinner over C
+		// memory; the slot stays leased until RELEASE.
+		s.block.shortKeysBefore = s.block.count
+		s.block.shortKeysPending = s.block.shortKeysKnown
+		return s.block.data, true
+	}
+	// The native owner can append keys through this writable block. Remember
+	// the boundary so the next sync can extend the short-key bitmap instead
+	// of dropping it.
+	s.block.shortKeysBefore = s.block.count
+	s.block.shortKeysPending = s.block.shortKeysKnown
 	// Capacity reserved for actual Native output, reused with the message.
 	if !s.block.ensure(2048) {
+		return nil, false
+	}
+	return s.block.seal(), s.block.pins.owned()
+}
+
+// NativeBlockReadOnly exposes the block to a native phase that only reads it.
+// It skips the 2 KiB native-output headroom and keeps shortKeysKnown intact,
+// so a terminal read does not force a 1->4 KiB grow or a linear rescan.
+func (a HeaderAccess) NativeBlockReadOnly() ([]byte, bool) {
+	ti, ok := a.info.(*transInfo)
+	if !ok || ti.shared == nil {
+		return nil, false
+	}
+	s := ti.shared
+	s.sync()
+	if s.block.native {
+		return s.block.data, true
+	}
+	if !s.block.ensure(0) {
 		return nil, false
 	}
 	return s.block.seal(), s.block.pins.owned()

@@ -110,7 +110,13 @@ func (c thriftCodec) Marshal(ctx context.Context, message remote.Message, out re
 	// prepare info
 	methodName := message.RPCInfo().Invocation().MethodName()
 	if methodName == "" {
-		return errors.New("empty methodName in thrift Marshal")
+		// An early protocol failure can map to an exception before the method
+		// name is known; the sidecar writes it as an unframed binary exception
+		// with an empty method name. Normal RPC messages still require one.
+		_, earlyException := message.Tags()[remote.EarlyException]
+		if message.MessageType() != remote.Exception || !earlyException {
+			return errors.New("empty methodName in thrift Marshal")
+		}
 	}
 	msgType := message.MessageType()
 	seqID := message.RPCInfo().Invocation().SeqID()

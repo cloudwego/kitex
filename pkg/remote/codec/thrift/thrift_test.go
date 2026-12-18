@@ -18,7 +18,9 @@ package thrift
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/cloudwego/gopkg/bufiox"
@@ -270,6 +272,74 @@ func TestException(t *testing.T) {
 			test.Assert(t, err.Error() == errInfo)
 			test.Assert(t, transErr.TypeID() == remote.UnknownMethod)
 		})
+	}
+}
+
+func TestEarlyExceptionWithoutMethodName(t *testing.T) {
+	ctx := context.Background()
+	newMsg := func(msgType remote.MessageType, markEarly bool) remote.Message {
+		ri := rpcinfo.NewRPCInfo(nil, nil, rpcinfo.NewInvocation("", ""), rpcinfo.NewRPCConfig(), nil)
+		transErr := remote.NewTransErrorWithMsg(1303, "error_code=1303 bad ttheader")
+		msg := remote.NewMessage(transErr, ri, msgType, remote.Server)
+		if markEarly {
+			msg.Tags()[remote.EarlyException] = true
+		}
+		cfg := rpcinfo.AsMutableRPCConfig(msg.RPCInfo().Config())
+		cfg.SetTransportProtocol(transport.PurePayload)
+		cfg.SetPayloadCodec(svcInfo.PayloadCodec)
+		return msg
+	}
+
+	// Without the early marker, an empty method name is still rejected.
+	unmarked := newMsg(remote.Exception, false)
+	var raw []byte
+	bw := bufiox.NewBytesWriter(&raw)
+	bb := remote.NewByteBufferFromBufiox(bw, bufiox.NewBytesReader(nil))
+	if err := payloadCodec.Marshal(ctx, unmarked, bb); err == nil || err.Error() != "empty methodName in thrift Marshal" {
+		t.Fatalf("unmarked empty-method exception error = %v", err)
+	}
+
+	// Normal RPC messages still require a method name even with the marker.
+	callMsg := newMsg(remote.Call, true)
+	raw = nil
+	bw = bufiox.NewBytesWriter(&raw)
+	bb = remote.NewByteBufferFromBufiox(bw, bufiox.NewBytesReader(nil))
+	if err := payloadCodec.Marshal(ctx, callMsg, bb); err == nil || err.Error() != "empty methodName in thrift Marshal" {
+		t.Fatalf("marked empty-method call error = %v", err)
+	}
+
+	// The early exception encodes as an unframed binary exception with an
+	// empty method name and decodes as the mesh error on the client.
+	early := newMsg(remote.Exception, true)
+	raw = nil
+	bw = bufiox.NewBytesWriter(&raw)
+	bb = remote.NewByteBufferFromBufiox(bw, bufiox.NewBytesReader(nil))
+	if err := payloadCodec.Marshal(ctx, early, bb); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) < 12 || binary.BigEndian.Uint32(raw[:4]) != 0x80010003 {
+		prefix := raw
+		if len(prefix) > 4 {
+			prefix = prefix[:4]
+		}
+		t.Fatalf("early exception prefix = %x, want unframed binary exception", prefix)
+	}
+	name, typ, seq, pos, err := thrift.Binary.ReadMessageBegin(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if name != "" || typ != thrift.EXCEPTION || seq != early.RPCInfo().Invocation().SeqID() {
+		t.Fatalf("early exception begin = method %q type %d seq %d, want seq %d", name, typ, seq, early.RPCInfo().Invocation().SeqID())
+	}
+	ex := new(thrift.ApplicationException)
+	if _, err := ex.FastRead(raw[pos:]); err != nil {
+		t.Fatal(err)
+	}
+	if ex.TypeID() != 1303 || !strings.HasPrefix(ex.Msg(), "error_code=1303 ") {
+		t.Fatalf("early exception = type %d msg %q", ex.TypeID(), ex.Msg())
 	}
 }
 

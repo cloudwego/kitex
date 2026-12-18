@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"runtime/debug"
+	"time"
 
 	"github.com/cloudwego/kitex/pkg/klog"
 	"github.com/cloudwego/kitex/pkg/stats"
@@ -39,6 +40,29 @@ func Record(ctx context.Context, ri RPCInfo, event stats.Event, err error) {
 	} else {
 		st.Record(ctx, event, stats.StatusInfo, "")
 	}
+}
+
+// RecordAt records the event with a caller-supplied boundary time, so a
+// handler can share one time.Now() with the UnaryCall timestamp.
+func RecordAt(ctx context.Context, ri RPCInfo, event stats.Event, err error, now time.Time) {
+	if ctx == nil {
+		return
+	}
+	st := ri.Stats()
+	if st == nil {
+		return
+	}
+	status, info := stats.StatusInfo, ""
+	if err != nil {
+		status, info = stats.StatusError, err.Error()
+	}
+	if at, ok := st.(interface {
+		RecordAt(context.Context, stats.Event, stats.Status, string, time.Time)
+	}); ok {
+		at.RecordAt(ctx, event, status, info, now)
+		return
+	}
+	st.Record(ctx, event, status, info)
 }
 
 // CalcEventCostUs calculates the duration between start and end and returns in microsecond.

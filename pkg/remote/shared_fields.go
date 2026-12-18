@@ -3,9 +3,6 @@ package remote
 import (
 	"context"
 	"encoding/binary"
-	"fmt"
-	"math"
-	"strings"
 	"unsafe"
 
 	"github.com/cloudwego/gopkg/bufiox"
@@ -24,6 +21,12 @@ type sharedFields struct {
 	// strIndex is only set while a large header decode is running. It is
 	// cleared when the decode ends, materializes, or resets the block.
 	strIndex *headerStrIndex
+
+	// ownedArena backs strings returned by the owning accessors. Each requested
+	// entry is copied once into this request-scoped arena instead of copying the
+	// whole wire section; returned strings stay immutable after reset because
+	// their backing array lives as long as any substring references it.
+	ownedArena []byte
 }
 
 func (s *sharedFields) reset() {
@@ -31,6 +34,42 @@ func (s *sharedFields) reset() {
 	s.intBatch = false
 	s.intBatchFailed = false
 	s.strIndex = nil
+	s.ownedArena = nil
+}
+
+// bindNative adopts a fully governed native request block. The native side
+// maintains the head, directory and slots; Go only reads them. A later append
+// (journal application) detaches the block into Go storage first.
+func (s *sharedFields) bindNative(data []byte, infoSize int, shortKeys, metaMask uint64,
+	metaMaskValid bool) bool {
+	if len(data) < headerBlockHeadSize || binary.LittleEndian.Uint32(data) != headerBlockVersion {
+		return false
+	}
+	capacity := int(binary.LittleEndian.Uint32(data[4:]))
+	dataEnd := int(binary.LittleEndian.Uint32(data[8:]))
+	count := int(binary.LittleEndian.Uint32(data[12:]))
+	if capacity != len(data) || dataEnd < headerBlockHeadSize || dataEnd > capacity ||
+		count < 0 || count > headerBlockMaxEntries ||
+		dataEnd+count*headerBlockEntrySize > capacity {
+		return false
+	}
+	b := &s.block
+	b.data = data
+	b.native = true
+	b.used = true
+	b.grown = false
+	b.dataEnd = dataEnd
+	b.count = count
+	b.shortKeys = shortKeys
+	b.shortKeysKnown = true
+	b.shortKeysBefore = count
+	b.shortKeysPending = false
+	b.metaMask = metaMask
+	b.metaMaskValid = metaMaskValid && count <= 64
+	b.metaMaskCount = count
+	s.strIndex = nil
+	s.ownedArena = nil
+	return true
 }
 
 func (s *sharedFields) sync() {
@@ -39,6 +78,43 @@ func (s *sharedFields) sync() {
 		b.dataEnd = int(binary.LittleEndian.Uint32(b.data[8:]))
 		b.count = int(binary.LittleEndian.Uint32(b.data[12:]))
 	}
+	if b.metaMaskValid {
+		// The native writer appends entries; fold the new indices into the
+		// metainfo bitmap even when the short-key bitmap is unknown.
+		if b.count > 64 || b.count < b.metaMaskCount {
+			b.metaMaskValid = false
+		} else if b.count > b.metaMaskCount {
+			strKind, _ := s.kinds()
+			shift := b.count - b.metaMaskCount
+			b.metaMask <<= uint(shift)
+			for j := 0; j < shift; j++ {
+				e := s.entry(j)
+				if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
+					continue
+				}
+				if _, _, ok := metaKeyCategory(s.span(e[8:])); ok {
+					b.metaMask |= 1 << uint(j)
+				}
+			}
+			b.metaMaskCount = b.count
+		}
+	}
+	if !b.shortKeysPending {
+		return
+	}
+	if b.shortKeysKnown {
+		// The native block is append-only: only the entries added after the
+		// last handoff need their short keys folded in. Deletions may leave a
+		// stale bit, which only costs a linear scan, never a false negative.
+		for i := b.shortKeysBefore; i < b.count; i++ {
+			key := s.span(s.entry(i)[8:])
+			if len(key) > 0 && len(key) <= 8 {
+				b.shortKeys |= shortKeyBit(key)
+			}
+		}
+	}
+	b.shortKeysBefore = b.count
+	b.shortKeysPending = false
 }
 
 func (s *sharedFields) kinds() (uint16, uint16) {
@@ -73,6 +149,47 @@ func (s *sharedFields) span(p []byte) string {
 		return ""
 	}
 	return unsafe.String(&s.block.data[offset], int(size))
+}
+
+// owned copies the entry value into the per-request arena and returns an
+// immutable string. Only the bytes actually read are copied; the previous
+// whole-section copy paid for every large metainfo value even when only a few
+// scalar headers were read. The arena is cleared on reset while returned
+// strings keep their backing array alive, so the result stays valid after the
+// block is reused.
+func (s *sharedFields) owned(p []byte) string {
+	offset := int(binary.LittleEndian.Uint32(p))
+	size := int(binary.LittleEndian.Uint32(p[4:]))
+	if size == 0 {
+		return ""
+	}
+	data := s.block.data
+	if offset < 0 || size < 0 || offset+size > len(data) {
+		return ""
+	}
+	if cap(s.ownedArena)-len(s.ownedArena) < size {
+		extra := size
+		if len(s.ownedArena) == 0 {
+			extra = 64
+			if extra < size {
+				extra = size
+			}
+		} else if cap(s.ownedArena) > extra {
+			extra = cap(s.ownedArena)
+		}
+		arena := make([]byte, len(s.ownedArena), len(s.ownedArena)+extra)
+		copy(arena, s.ownedArena)
+		s.ownedArena = arena
+	}
+	start := len(s.ownedArena)
+	s.ownedArena = append(s.ownedArena, data[offset:offset+size]...)
+	wireHeaderStats.wireOwnedBytes.Add(uint64(size))
+	return unsafe.String(&s.ownedArena[start], size)
+}
+
+// strOwned returns an owned copy of the entry so callers may skip a clone.
+func (s *sharedFields) strOwned(p []byte) (string, bool) {
+	return s.owned(p), true
 }
 
 // A collision costs an ordinary lookup. Only a missing bit can skip it.
@@ -138,8 +255,9 @@ func (s *sharedFields) value(integer bool, id uint16, key string) (string, bool)
 	if e == nil || binary.LittleEndian.Uint32(e[4:]) != 0 {
 		return "", false
 	}
-	// A Go caller may retain this string beyond message/block reuse.
-	return strings.Clone(s.span(e[16:])), true
+	// A Go caller may retain this string beyond message/block reuse, so return
+	// an arena-owned copy instead of borrowing the block storage.
+	return s.owned(e[16:]), true
 }
 
 func (s *sharedFields) set(integer bool, id uint16, key, value string, deleted bool) bool {
@@ -442,36 +560,35 @@ func (a HeaderAccess) SharedFields() bool {
 	return ok && ti.shared != nil
 }
 
+// sharedHeaderSource lets the TTHeader encoder walk the shared block in
+// place. Entry strings alias block storage and are only read during encode.
+type sharedHeaderSource struct{ s *sharedFields }
+
+func (src sharedHeaderSource) Count() int { return src.s.block.count }
+
+func (src sharedHeaderSource) Entry(i int) (kind, id uint16, op uint32, key, value string) {
+	e := src.s.entry(i)
+	return binary.LittleEndian.Uint16(e), binary.LittleEndian.Uint16(e[2:]),
+		binary.LittleEndian.Uint32(e[4:]), src.s.span(e[8:]), src.s.span(e[16:])
+}
+
 func (s *sharedFields) encode(ctx context.Context, p ttheader.EncodeParam, out bufiox.Writer) ([]byte, error) {
 	s.sync()
 	strKind, intKind := s.kinds()
-	// Transient descriptors borrow block bytes only for this encoding call.
-	// The message retains no pointer-bearing entry array.
-	var small [64]ttheader.HeaderEntry
-	entries := small[:0]
-	if s.block.count > len(small) {
-		entries = make([]ttheader.HeaderEntry, 0, s.block.count)
-	}
-	h := ttheader.HeaderEntries{StringKind: strKind, IntKind: intKind}
+	// Encode straight from the block: no 2.5 KiB stack entry array and no
+	// second traversal to materialize it. The encoder validates the counts
+	// and the GDPR entry while it computes the wire size.
+	strCount, intCount := 0, 0
 	for i := 0; i < s.block.count; i++ {
 		e := s.entry(i)
 		if binary.LittleEndian.Uint32(e[4:]) != 0 {
 			continue
 		}
-		item := ttheader.HeaderEntry{Kind: binary.LittleEndian.Uint16(e), ID: binary.LittleEndian.Uint16(e[2:]), Key: s.span(e[8:]), Value: s.span(e[16:])}
-		if len(item.Value) > math.MaxUint16 {
-			return nil, fmt.Errorf("shared header value exceeds TTHeader limit")
-		}
-		entries = append(entries, item)
-		if item.Kind == intKind {
-			h.IntCount++
+		if binary.LittleEndian.Uint16(e) == intKind {
+			intCount++
 		} else {
-			h.StrCount++
-			if item.Key == ttheader.GDPRToken {
-				h.GDPRIndex = uint32(len(entries))
-			}
+			strCount++
 		}
 	}
-	h.Entries = entries
-	return ttheader.EncodeEntries(ctx, p, h, out)
+	return ttheader.EncodeBlockSource(ctx, p, sharedHeaderSource{s}, strKind, intKind, strCount, intCount, out)
 }

@@ -179,7 +179,7 @@ func TestNativeBlockPinnedOnceAndReleasedWithOwner(t *testing.T) {
 			t.Fatal("reuse replaced the pinned block")
 		}
 	}
-	h.SetString("large", strings.Repeat("v", 4*headerBlockInitialSize))
+	h.SetString("large", strings.Repeat("v", 4*headerBlockRequestInitialSize))
 	grown, _ := h.NativeBlock()
 	if &grown[0] == &first[0] || !ti.sharedBuffer.block.grown || ti.sharedBuffer.block.pins != pins {
 		t.Fatal("growth did not keep both blocks under the same pins")
@@ -250,7 +250,7 @@ func TestNativeBlockDecodeFillsEntriesAndMetadata(t *testing.T) {
 }
 
 func TestNativeBlockSlotsIndexKnownFields(t *testing.T) {
-	keys := []string{"RPC_PERSIST_SERVICE_LEVEL", "RPC_PERSIST_ori_psm", "RPC_PERSIST_SAMPLE_REQUEST", "RPC_TRANSIT_secondary-acl-token", "Rpc-Persist-Lane-P-Did", "RPC_TRANSIT_EGRESS_SENT_TS", "sc", "crrst", "RPC_PERSIST_crrst", "K_ProcessAtTime"}
+	keys := []string{"RPC_PERSIST_SERVICE_LEVEL", "RPC_PERSIST_ori_psm", "RPC_PERSIST_SAMPLE_REQUEST", "RPC_TRANSIT_secondary-acl-token", "Rpc-Persist-Lane-P-Did", "RPC_TRANSIT_EGRESS_SENT_TS", "sc", "crrst", "RPC_PERSIST_crrst", "K_ProcessAtTime", "rip", ttheader.GDPRToken}
 	if headerBlockSlots+2*headerBlockSlotCount != headerBlockHeadSize || headerBlockIntSlots+len(keys) > headerBlockSlotCount {
 		t.Fatal("slot table layout")
 	}
@@ -266,7 +266,6 @@ func TestNativeBlockSlotsIndexKnownFields(t *testing.T) {
 			h.SetString(key, "value")
 		}
 		h.SetString("tail", "value")
-		h.SetString(ttheader.GDPRToken, "token")
 		data, _ := h.NativeBlock()
 		entries := nativeBlockEntries(data)
 		stringKind, intKind := uint16(2), uint16(3)
@@ -290,7 +289,8 @@ func TestNativeBlockSlotsIndexKnownFields(t *testing.T) {
 				}
 			}
 		}
-		if headerBlockStringSlot("tail") != -1 || headerBlockStringSlot(ttheader.GDPRToken) != -1 || headerBlockStringSlot("") != -1 {
+		if headerBlockStringSlot("tail") != -1 || headerBlockStringSlot("") != -1 ||
+			headerBlockStringSlot(ttheader.GDPRToken) != headerBlockIntSlots+11 {
 			t.Fatal("long-tail keys were given slots")
 		}
 		h.SetString("sc", "changed")
@@ -315,5 +315,86 @@ func TestNativeBlockSlotsIndexKnownFields(t *testing.T) {
 				t.Fatalf("stale slot %d", slot)
 			}
 		}
+	}
+}
+
+func TestNativeBlockReadOnlyKeepsSizeAndShortKeys(t *testing.T) {
+	ti := newTransInfo().(*transInfo)
+	h := enableShared(ti, false)
+	h.SetString("abc", "def")
+	data, _ := h.NativeBlock()
+	if len(data) < 4096 {
+		t.Fatalf("writable block = %d bytes, want >= 4096 after native headroom", len(data))
+	}
+	ti.shared.block.shortKeysKnown = true
+	size := len(ti.shared.block.data)
+	readOnly, _ := h.NativeBlockReadOnly()
+	if len(readOnly) != size {
+		t.Fatalf("read-only block grew %d -> %d bytes", size, len(readOnly))
+	}
+	if !ti.shared.block.shortKeysKnown {
+		t.Fatal("read-only block invalidated shortKeys")
+	}
+	if _, _ = h.NativeBlock(); !ti.shared.block.shortKeysPending {
+		t.Fatal("writable block did not arm the short-key sync")
+	}
+}
+
+func TestNativeBlockSyncAddsShortKeysForNativeEntries(t *testing.T) {
+	ti := newTransInfo().(*transInfo)
+	h := enableShared(ti, false)
+	h.SetString("abc", "def")
+	// The wire decoder marks the bitmap known; a Go-only block starts
+	// unknown because nothing built it.
+	ti.shared.block.shortKeysKnown = true
+	if _, _ = h.NativeBlock(); !ti.shared.block.shortKeysKnown {
+		t.Fatal("writable handoff dropped shortKeys")
+	}
+	b := &ti.shared.block
+	// Simulate the native appending "isn" to the append-only block: write the
+	// key/value and entry at the tail, then publish the new header counts.
+	key, value := "probe", "native"
+	keyAt := b.dataEnd
+	kn := copy(b.data[keyAt:], key)
+	b.dataEnd += kn
+	valueAt := b.dataEnd
+	vn := copy(b.data[valueAt:], value)
+	b.dataEnd += vn
+	b.count++
+	at := len(b.data) - b.count*headerBlockEntrySize
+	p := b.data[at : at+headerBlockEntrySize]
+	binary.LittleEndian.PutUint16(p[0:], 2)
+	binary.LittleEndian.PutUint32(p[4:], 0)
+	binary.LittleEndian.PutUint32(p[8:], uint32(keyAt))
+	binary.LittleEndian.PutUint32(p[12:], uint32(len(key)))
+	binary.LittleEndian.PutUint32(p[16:], uint32(valueAt))
+	binary.LittleEndian.PutUint32(p[20:], uint32(len(value)))
+	binary.LittleEndian.PutUint32(b.data[8:], uint32(b.dataEnd))
+	binary.LittleEndian.PutUint32(b.data[12:], uint32(b.count))
+	if got := h.String("probe"); got != "native" {
+		t.Fatalf("probe = %q, want native", got)
+	}
+	if b.shortKeys&shortKeyBit("probe") == 0 {
+		t.Fatal("native short key was not folded into the bitmap")
+	}
+	if b.shortKeysPending {
+		t.Fatal("short-key sync was not consumed")
+	}
+}
+
+func TestHeaderBlockInitialSizes(t *testing.T) {
+	request := &headerBlock{initial: headerBlockRequestInitialSize}
+	if !request.ensure(0) {
+		t.Fatal("request block allocation failed")
+	}
+	if len(request.data) != headerBlockRequestInitialSize {
+		t.Fatalf("request initial = %d, want %d", len(request.data), headerBlockRequestInitialSize)
+	}
+	response := &headerBlock{}
+	if !response.ensure(0) {
+		t.Fatal("response block allocation failed")
+	}
+	if len(response.data) != headerBlockInitialSize {
+		t.Fatalf("response initial = %d, want %d", len(response.data), headerBlockInitialSize)
 	}
 }

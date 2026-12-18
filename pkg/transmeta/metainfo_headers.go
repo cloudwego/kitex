@@ -8,22 +8,16 @@ import (
 	"github.com/cloudwego/kitex/pkg/remote"
 )
 
-var forwardMetaPrefixes = []string{metainfo.PrefixTransient, metainfo.PrefixPersistent}
-
-// metainfoHeaderPairs collects forward metainfo pairs straight from the header
-// block, cloning only matching keys and values.
-func metainfoHeaderPairs(h remote.HeaderAccess) []string {
-	var small [70]string
-	return h.AppendStringPairsPrefixOwned(small[:0], forwardMetaPrefixes)
-}
-
 // readMetaInfoDirect builds metainfo from the block's active entries without an
 // intermediate pair slice or a second prefix classification. It reports false
-// when no entry matched so the caller can keep the general path. The entry
-// strings are owned copies, never views into the shared block.
+// when no entry matched: the block coalesces duplicate keys, and the pair/map
+// fallbacks apply the same prefix and empty-value rules, so they cannot add an
+// entry this scan did not see. The entry strings borrow the shared block (the
+// node is request-scoped, like the wire-owned substrings the cloning path
+// returned), so the scan allocates nothing and never copies the wire section.
 func readMetaInfoDirect(ctx context.Context, h remote.HeaderAccess) (context.Context, bool) {
 	var small [64]metainfo.Entry
-	entries := h.AppendMetaEntries(small[:0])
+	entries := h.AppendMetaEntriesBorrowed(small[:0])
 	if len(entries) == 0 {
 		return ctx, false
 	}
@@ -67,28 +61,4 @@ func mergeMetaStringSnapshot(msg remote.Message, snap *metainfo.BackwardValuesTo
 		h.SetString(k, v)
 		return true
 	})
-}
-
-func metaStringValues(h remote.HeaderAccess, forward bool) map[string]string {
-	var values map[string]string
-	if forward {
-		// Only forward metainfo keys reach the business context; other header
-		// values are inspected before any string is cloned.
-		h.RangeStringPrefix(forwardMetaPrefixes, func(k, v string) bool {
-			if values == nil {
-				values = make(map[string]string)
-			}
-			values[k] = v
-			return true
-		})
-		return values
-	}
-	h.RangeString(func(k, v string) bool {
-		if values == nil {
-			values = make(map[string]string)
-		}
-		values[k] = v
-		return true
-	})
-	return values
 }

@@ -153,6 +153,13 @@ func (p *TransPipeline) OnMessage(ctx context.Context, args, result Message) (co
 	if result.MessageType() == Exception {
 		return ctx, nil
 	}
+	// The meta phase (inbound handlers above) has now produced every framework
+	// value. Decorate the server request context here, above those wrappers,
+	// so middleware and the handler see the single-layer aggregate directly
+	// instead of walking the context chain.
+	if decorate := RequestContextDecorator; decorate != nil && args != nil && args.RPCRole() == Server {
+		ctx = decorate(ctx)
+	}
 	return p.netHdlr.OnMessage(ctx, args, result)
 }
 

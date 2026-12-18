@@ -10,6 +10,7 @@ var wireHeaderStats struct {
 	shortKeyMisses                                             atomic.Uint64
 	callerReads, callerBytes, callerHits, callerHitBytes       atomic.Uint64
 	infoBytes, blocks, maps, tooLarge, tooMany, replay, filled atomic.Uint64
+	wireOwnedBytes                                             atomic.Uint64
 	pairs, small, medium, large                                atomic.Uint64
 	lookupHits, lookupMisses, lookupEntries                    atomic.Uint64
 }
@@ -27,6 +28,7 @@ func WireHeaderDiagnostics() map[string]uint64 {
 		"caller_reads":          wireHeaderStats.callerReads.Load(), "caller_bytes": wireHeaderStats.callerBytes.Load(),
 		"caller_hits": wireHeaderStats.callerHits.Load(), "caller_hit_bytes": wireHeaderStats.callerHitBytes.Load(),
 		"info_bytes":         wireHeaderStats.infoBytes.Load(),
+		"wire_owned_bytes":   wireHeaderStats.wireOwnedBytes.Load(),
 		"filled_from_reader": wireHeaderStats.filled.Load(),
 		"block":              wireHeaderStats.blocks.Load(), "map": wireHeaderStats.maps.Load(),
 		"over_8k": wireHeaderStats.tooLarge.Load(), "over_64_pairs": wireHeaderStats.tooMany.Load(),

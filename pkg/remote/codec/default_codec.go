@@ -196,6 +196,111 @@ func (c *defaultCodec) Encode(ctx context.Context, message remote.Message, out r
 // DecodeMeta decode header
 func (c *defaultCodec) DecodeMeta(ctx context.Context, message remote.Message, in remote.ByteBuffer) (err error) {
 	var flagBuf []byte
+	// A fused RX+BEGIN transport already parsed the TTHeader key/value
+	// section into a governed native block. Bind that block and advance to
+	// the payload instead of decoding the wire header again.
+	if fused, ok := in.(remote.FusedTTHeader); ok {
+		if fb, ok := fused.FusedTTHeader(); ok {
+			v, _ := in.(remote.VerifiedTTHeader)
+			if v == nil {
+				return perrors.NewProtocolErrorWithMsg("fused ttheader without a verified prefix")
+			}
+			if err = v.ConsumeVerifiedPrefix(); err != nil {
+				return perrors.NewProtocolErrorWithErrMsg(err, fmt.Sprintf("default codec read failed: %s", err.Error()))
+			}
+			// Next() (not Skip) keeps the read accounting identical to the
+			// ordinary verified decode, which counts the header-info bytes.
+			if _, err = in.Next(fb.HeaderInfoSize); err != nil {
+				return perrors.NewProtocolErrorWithErrMsg(err, fmt.Sprintf("ttheader read header info failed: %s", err.Error()))
+			}
+			if !remote.BindFusedRequestBlock(message, fb.Block, fb.HeaderInfoSize, fb.ShortKeys,
+				fb.MetaMask, fb.MetaMaskValid) {
+				return perrors.NewProtocolErrorWithMsg("fused ttheader block is invalid")
+			}
+			headerLen := TTHeaderMetaSize + fb.HeaderInfoSize
+			param := ttheader.DecodeParam{
+				Flags:      ttheader.HeaderFlags(fb.HeaderFlags),
+				SeqID:      fb.SeqID,
+				ProtocolID: ttheader.ProtocolID(fb.ProtocolID),
+				HeaderLen:  headerLen,
+				PayloadLen: fb.TotalLen + Size32 - headerLen,
+			}
+			ttHeaderCodec.apply(ctx, message, param)
+			if call := remote.UnaryCallFromContext(ctx); call != nil {
+				if !call.SetFusedBegin(fb.Status, fb.ChangedFields, fb.Result, fb.MethodChanged) {
+					return perrors.NewProtocolErrorWithMsg("fused ttheader result is missing")
+				}
+			}
+			if flagBuf, err = in.Peek(2 * Size32); err != nil {
+				return perrors.NewProtocolErrorWithErrMsg(err, fmt.Sprintf("ttheader read payload first 8 byte failed: %s", err.Error()))
+			}
+			if c.PayloadValidator != nil {
+				if pErr := payloadChecksumValidate(ctx, c.PayloadValidator, in, message); pErr != nil {
+					return pErr
+				}
+			}
+			// A Thrift frame nested inside TTHeader has two independent lengths.
+			if message.RPCRole() == remote.Client && isThriftFramedBinary(flagBuf) && !isThriftBinary(flagBuf) {
+				n := binary.BigEndian.Uint32(flagBuf)
+				if n == 0 || int(n) != message.PayloadLen()-Size32 {
+					return remote.NewTransErrorWithMsg(remote.ProtocolError, "inconsistent TTHeader and Thrift frame lengths")
+				}
+			}
+			call := remote.UnaryCallFromContext(ctx)
+			replaceProtocol := call != nil && message.RPCRole() == remote.Client && call.DeclaredProtocol != 0
+			if err = checkPayload(flagBuf, message, in, true, c.MaxSize, replaceProtocol); err != nil {
+				return err
+			}
+			if call := remote.UnaryCallFromContext(ctx); call != nil {
+				framed := isThriftFramedBinary(flagBuf) || isProtobufKitex(flagBuf)
+				if message.RPCRole() == remote.Server {
+					call.RequestWire.Framed = framed
+				} else {
+					call.ResponseWire.Framed = framed
+				}
+			}
+			return nil
+		}
+	}
+	if v, ok := in.(remote.VerifiedTTHeader); ok {
+		if infoSize, flags, seqID, totalLen, verified := v.VerifiedTTHeader(); verified {
+			if err = v.ConsumeVerifiedPrefix(); err != nil {
+				return perrors.NewProtocolErrorWithErrMsg(err, fmt.Sprintf("default codec read failed: %s", err.Error()))
+			}
+			if err = ttHeaderCodec.decodeVerified(ctx, message, in, uint32(totalLen), ttheader.HeaderFlags(flags), seqID, uint32(infoSize)); err != nil {
+				return err
+			}
+			if flagBuf, err = in.Peek(2 * Size32); err != nil {
+				return perrors.NewProtocolErrorWithErrMsg(err, fmt.Sprintf("ttheader read payload first 8 byte failed: %s", err.Error()))
+			}
+			if c.PayloadValidator != nil {
+				if pErr := payloadChecksumValidate(ctx, c.PayloadValidator, in, message); pErr != nil {
+					return pErr
+				}
+			}
+			// A Thrift frame nested inside TTHeader has two independent lengths.
+			if message.RPCRole() == remote.Client && isThriftFramedBinary(flagBuf) && !isThriftBinary(flagBuf) {
+				n := binary.BigEndian.Uint32(flagBuf)
+				if n == 0 || int(n) != message.PayloadLen()-Size32 {
+					return remote.NewTransErrorWithMsg(remote.ProtocolError, "inconsistent TTHeader and Thrift frame lengths")
+				}
+			}
+			call := remote.UnaryCallFromContext(ctx)
+			replaceProtocol := call != nil && message.RPCRole() == remote.Client && call.DeclaredProtocol != 0
+			if err = checkPayload(flagBuf, message, in, true, c.MaxSize, replaceProtocol); err != nil {
+				return err
+			}
+			if call := remote.UnaryCallFromContext(ctx); call != nil {
+				framed := isThriftFramedBinary(flagBuf) || isProtobufKitex(flagBuf)
+				if message.RPCRole() == remote.Server {
+					call.RequestWire.Framed = framed
+				} else {
+					call.ResponseWire.Framed = framed
+				}
+			}
+			return nil
+		}
+	}
 	if flagBuf, err = in.Peek(2 * Size32); err != nil {
 		return perrors.NewProtocolErrorWithErrMsg(err, fmt.Sprintf("default codec read failed: %s", err.Error()))
 	}

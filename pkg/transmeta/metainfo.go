@@ -118,11 +118,10 @@ func (mi *metainfoServerHandler) ReadMeta(ctx context.Context, recvMsg remote.Me
 	if nctx, ok := readMetaInfoDirect(ctx, headers); ok {
 		return nctx, nil
 	}
-	if pairs := metainfoHeaderPairs(headers); len(pairs) > 0 {
-		ctx = metainfo.SetMetaInfoFromPairs(ctx, pairs)
-	} else if kvs := metaStringValues(headers, true); len(kvs) > 0 {
-		ctx = metainfo.SetMetaInfoFromMap(ctx, kvs)
-	}
+	// readMetaInfoDirect already classified every active entry with the same
+	// prefixes and empty-value rules as the pair/map fallbacks, so a miss means
+	// there is no forward metainfo to publish. Skip the two redundant full
+	// header scans (and their scratch buffers).
 	ctx = metainfo.WithBackwardValuesToSend(ctx)
 	return ctx, nil
 }
