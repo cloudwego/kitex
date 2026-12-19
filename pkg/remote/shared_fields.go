@@ -174,18 +174,18 @@ func (s *sharedFields) owned(p []byte) string {
 		return ""
 	}
 	if cap(s.ownedArena)-len(s.ownedArena) < size {
-		extra := size
-		if len(s.ownedArena) == 0 {
-			extra = 64
-			if extra < size {
-				extra = size
-			}
-		} else if cap(s.ownedArena) > extra {
-			extra = cap(s.ownedArena)
+		// Returned strings point into the previous chunk's backing array and
+		// keep it alive on their own. Growing in place with copy() would
+		// duplicate bytes that are never read again; switch to a fresh
+		// independent chunk instead.
+		nextCap := cap(s.ownedArena) * 2
+		if nextCap < 256 {
+			nextCap = 256
 		}
-		arena := make([]byte, len(s.ownedArena), len(s.ownedArena)+extra)
-		copy(arena, s.ownedArena)
-		s.ownedArena = arena
+		if nextCap < size {
+			nextCap = size
+		}
+		s.ownedArena = make([]byte, 0, nextCap)
 	}
 	start := len(s.ownedArena)
 	s.ownedArena = append(s.ownedArena, data[offset:offset+size]...)

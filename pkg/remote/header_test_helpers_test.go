@@ -9,7 +9,7 @@ import (
 	"github.com/cloudwego/gopkg/protocol/ttheader"
 )
 
-func primaryTestWire(t *testing.T, ints map[uint16]string, strs map[string]string) []byte {
+func primaryTestWire(t testing.TB, ints map[uint16]string, strs map[string]string) []byte {
 	t.Helper()
 	var wire []byte
 	out := bufiox.NewBytesWriter(&wire)

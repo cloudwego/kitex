@@ -1,0 +1,136 @@
+package remote
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/bytedance/gopkg/cloud/metainfo"
+	"github.com/cloudwego/gopkg/bufiox"
+)
+
+func build80HeaderWire(t testing.TB) ([]byte, int) {
+	t.Helper()
+	strs := map[string]string{
+		"RPC_PERSIST_SERVICE_LEVEL": "level",
+		"RPC_PERSIST_":              "prefix-only",
+		"RPC_PERSIST_empty":         "",
+		"RPC_TRANSIT_":              "prefix-only",
+		"RPC_TRANSIT_t":             "transient",
+		"RPC_TRANSIT_UPSTREAM_":     "prefix-only",
+		"RPC_TRANSIT_UPSTREAM_u":    "stale",
+		"sc":                        "fixed",
+	}
+	for i := 0; i < 60; i++ {
+		key := fmt.Sprintf("RPC_PERSIST_pad_%03d", i)
+		strs[key] = fmt.Sprintf("value-%03d-%s", i, strings.Repeat("x", 64))
+	}
+	for i := 0; i < 8; i++ {
+		strs[fmt.Sprintf("plain-%02d", i)] = "plain-value"
+	}
+	ints := map[uint16]string{3: "caller", 6: "other", 9: "GetImpr", 16: "1"}
+	wire := primaryTestWire(t, ints, strs)
+	return wire, 63
+}
+
+func TestAppendMetaEntries80HeadersOwnedLifetime(t *testing.T) {
+	wire, wantEntries := build80HeaderWire(t)
+	ti := newTransInfo().(*transInfo)
+	h := enableShared(ti, false)
+	r := testBlockReader{bufiox.NewBytesReader(wire)}
+	if _, err := h.DecodeTTHeader(context.Background(), r); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	r.Release(nil)
+	if ti.shared.block.count != 80 {
+		t.Fatalf("entry count = %d, want 80", ti.shared.block.count)
+	}
+
+	// Bind the decoded block as a native request block, then read through the
+	// owning path and the borrowed path.
+	native := append([]byte(nil), ti.shared.block.data...)
+	ti2 := newTransInfo().(*transInfo)
+	h2 := enableShared(ti2, false)
+	if !ti2.shared.bindNative(native, len(wire), ti.shared.block.shortKeys,
+		ti.shared.block.metaMask, ti.shared.block.metaMaskValid) {
+		t.Fatal("bindNative failed")
+	}
+	owned := h2.AppendMetaEntries(nil)
+	if len(owned) != wantEntries {
+		t.Fatalf("owned entries = %d, want %d", len(owned), wantEntries)
+	}
+	var small [128]metainfo.Entry
+	borrowed := h2.AppendMetaEntriesBorrowed(small[:0])
+	if len(borrowed) != len(owned) {
+		t.Fatalf("borrowed entries = %d, want %d", len(borrowed), len(owned))
+	}
+	for i := range owned {
+		if owned[i] != borrowed[i] {
+			t.Fatalf("entry %d owned=%+v borrowed=%+v", i, owned[i], borrowed[i])
+		}
+	}
+	seen := map[string]metainfo.Entry{}
+	for _, e := range owned {
+		seen[e.Key] = e
+		if strings.HasPrefix(e.Key, "RPC_PERSIST_") || strings.HasPrefix(e.Key, "RPC_TRANSIT_") {
+			t.Fatalf("entry %q kept its category prefix", e.Key)
+		}
+		if e.Value == "" {
+			t.Fatalf("empty value entry %q was emitted", e.Key)
+		}
+	}
+	if _, ok := seen["SERVICE_LEVEL"]; !ok {
+		t.Fatal("missing SERVICE_LEVEL")
+	}
+	if e, ok := seen["pad_000"]; !ok || e.Category != metainfo.CategoryPersistent ||
+		e.Value != fmt.Sprintf("value-%03d-%s", 0, strings.Repeat("x", 64)) {
+		t.Fatalf("pad_000 = %+v, %v", e, ok)
+	}
+	if e, ok := seen["t"]; !ok || e.Category != metainfo.CategoryTransient || e.Value != "transient" {
+		t.Fatalf("t = %+v, %v", e, ok)
+	}
+	if e, ok := seen["u"]; !ok || e.Category != metainfo.CategoryStale || e.Value != "stale" {
+		t.Fatalf("u = %+v, %v", e, ok)
+	}
+	if _, ok := seen[""]; ok {
+		t.Fatal("prefix-only key was emitted")
+	}
+	if _, ok := seen["empty"]; ok {
+		t.Fatal("empty value was emitted")
+	}
+
+	// The returned entries must not borrow the native block. Reset the shared
+	// fields and overwrite the original block bytes.
+	before := append([]metainfo.Entry(nil), owned...)
+	ti2.shared.reset()
+	for i := range native {
+		native[i] = 0xff
+	}
+	for i := range owned {
+		if owned[i] != before[i] {
+			t.Fatalf("entry %d changed after reset/overwrite: %+v -> %+v", i, before[i], owned[i])
+		}
+		if strings.ContainsRune(owned[i].Key, '\xff') || strings.ContainsRune(owned[i].Value, '\xff') {
+			t.Fatalf("entry %d references overwritten block: %+v", i, owned[i])
+		}
+	}
+}
+
+func BenchmarkAppendMetaEntries_80Headers(b *testing.B) {
+	wire, _ := build80HeaderWire(b)
+	ti := newTransInfo().(*transInfo)
+	h := enableShared(ti, false)
+	r := testBlockReader{bufiox.NewBytesReader(wire)}
+	if _, err := h.DecodeTTHeader(context.Background(), r); err != nil {
+		b.Fatalf("decode: %v", err)
+	}
+	r.Release(nil)
+	var dst [128]metainfo.Entry
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ti.shared.ownedArena = nil
+		_ = h.AppendMetaEntries(dst[:0])
+	}
+}

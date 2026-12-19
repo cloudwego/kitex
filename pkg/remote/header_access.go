@@ -561,6 +561,12 @@ func appendMetaEntry(dst []metainfo.Entry, s *sharedFields, e []byte, key string
 	})
 }
 
+type metaHit struct {
+	idx      uint16
+	category uint8
+	prefix   uint8
+}
+
 func (a HeaderAccess) appendMetaEntries(dst []metainfo.Entry, clone bool) []metainfo.Entry {
 	ti, ok := a.info.(*transInfo)
 	if !ok || ti.shared == nil {
@@ -570,6 +576,59 @@ func (a HeaderAccess) appendMetaEntries(dst []metainfo.Entry, clone bool) []meta
 	s.sync()
 	b := &s.block
 	strKind, _ := s.kinds()
+	if !clone {
+		if b.count <= 64 {
+			if !b.metaMaskValid {
+				b.metaMask = 0
+				for i := 0; i < b.count; i++ {
+					e := s.entry(i)
+					if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
+						continue
+					}
+					if _, _, ok := metaKeyCategory(s.span(e[8:])); ok {
+						b.metaMask |= 1 << uint(i)
+					}
+				}
+				b.metaMaskValid = true
+				b.metaMaskCount = b.count
+			}
+			for mask := b.metaMask; mask != 0; mask &= mask - 1 {
+				i := bits.TrailingZeros64(mask)
+				e := s.entry(i)
+				if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
+					continue
+				}
+				key := s.span(e[8:])
+				category, prefix, ok := metaKeyCategory(key)
+				if !ok {
+					continue
+				}
+				dst = appendMetaEntry(dst, s, e, key, category, prefix, false)
+			}
+			return dst
+		}
+		for i := 0; i < b.count; i++ {
+			e := s.entry(i)
+			if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
+				continue
+			}
+			key := s.span(e[8:])
+			category, prefix, ok := metaKeyCategory(key)
+			if !ok {
+				continue
+			}
+			dst = appendMetaEntry(dst, s, e, key, category, prefix, false)
+		}
+		return dst
+	}
+
+	// Clone path: first collect the matching entries and their exact payload
+	// size on the stack, then copy only the stripped key and value into one
+	// arena chunk. The category prefix is never copied.
+	var stack [128]metaHit
+	hits := stack[:0]
+	var overflow []metaHit
+	totalBytes := 0
 	if b.count <= 64 {
 		if !b.metaMaskValid {
 			b.metaMask = 0
@@ -596,23 +655,84 @@ func (a HeaderAccess) appendMetaEntries(dst []metainfo.Entry, clone bool) []meta
 			if !ok {
 				continue
 			}
-			dst = appendMetaEntry(dst, s, e, key, category, prefix, clone)
+			value := s.span(e[16:])
+			if len(value) == 0 || len(key) <= prefix {
+				continue
+			}
+			totalBytes += len(key) - prefix + len(value)
+			h := metaHit{idx: uint16(i), category: category, prefix: uint8(prefix)}
+			if overflow != nil {
+				overflow = append(overflow, h)
+			} else if len(hits) < len(stack) {
+				hits = append(hits, h)
+			} else {
+				overflow = make([]metaHit, 0, len(hits)+1)
+				overflow = append(overflow, hits...)
+				overflow = append(overflow, h)
+			}
 		}
+	} else {
+		for i := 0; i < b.count; i++ {
+			e := s.entry(i)
+			if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
+				continue
+			}
+			key := s.span(e[8:])
+			category, prefix, ok := metaKeyCategory(key)
+			if !ok {
+				continue
+			}
+			value := s.span(e[16:])
+			if len(value) == 0 || len(key) <= prefix {
+				continue
+			}
+			totalBytes += len(key) - prefix + len(value)
+			h := metaHit{idx: uint16(i), category: category, prefix: uint8(prefix)}
+			if overflow != nil {
+				overflow = append(overflow, h)
+			} else if len(hits) < len(stack) {
+				hits = append(hits, h)
+			} else {
+				overflow = make([]metaHit, 0, len(hits)+1)
+				overflow = append(overflow, hits...)
+				overflow = append(overflow, h)
+			}
+		}
+	}
+	if overflow != nil {
+		hits = overflow
+	}
+	if len(hits) == 0 {
 		return dst
 	}
-	for i := 0; i < b.count; i++ {
-		e := s.entry(i)
-		if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
-			continue
+	if cap(s.ownedArena)-len(s.ownedArena) < totalBytes {
+		nextCap := cap(s.ownedArena) * 2
+		if nextCap < 256 {
+			nextCap = 256
 		}
-		// Check the borrowed key before touching the value: most entries are
-		// not metainfo and would otherwise materialize a wire-owned copy.
+		if nextCap < totalBytes {
+			nextCap = totalBytes
+		}
+		// Fresh independent chunk: previously returned strings keep their
+		// own backing array alive and are never overwritten or copied.
+		s.ownedArena = make([]byte, 0, nextCap)
+	}
+	wireHeaderStats.wireOwnedBytes.Add(uint64(totalBytes))
+	for _, h := range hits {
+		e := s.entry(int(h.idx))
 		key := s.span(e[8:])
-		category, prefix, ok := metaKeyCategory(key)
-		if !ok {
-			continue
-		}
-		dst = appendMetaEntry(dst, s, e, key, category, prefix, clone)
+		value := s.span(e[16:])
+		prefix := int(h.prefix)
+		keyLen := len(key) - prefix
+		valLen := len(value)
+		start := len(s.ownedArena)
+		s.ownedArena = append(s.ownedArena, key[prefix:]...)
+		s.ownedArena = append(s.ownedArena, value...)
+		dst = append(dst, metainfo.Entry{
+			Key:      view(s.ownedArena[start : start+keyLen]),
+			Value:    view(s.ownedArena[start+keyLen : start+keyLen+valLen]),
+			Category: h.category,
+		})
 	}
 	return dst
 }

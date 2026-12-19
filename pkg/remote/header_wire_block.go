@@ -11,9 +11,13 @@ import (
 var wireHeaderSeed = maphash.MakeSeed()
 
 const (
-	wireBlockMaxPairs = 64
-	wireBlockMaxInfo  = 8 << 10
-	wireBlockSlots    = 2 * wireBlockMaxPairs
+	wireBlockMaxPairs = 256
+	wireBlockMaxInfo  = 16 << 10
+	// String keys get a 512-slot table (at most 256 pairs, 50% load).
+	// Dynamic integer IDs (id >= headerBlockIntSlots) are bounded to 64
+	// slots so the stack frame does not double the integer table.
+	wireBlockStrSlots = 512
+	wireBlockIntSlots = 64
 )
 
 // Each position is relative to info. Offsets written into the final directory
@@ -27,8 +31,8 @@ type wireHeaderDecoder struct {
 	pos    int
 	pairs  int
 
-	strings   [wireBlockSlots]uint16
-	ints      [wireBlockSlots]uint16
+	strings   [wireBlockStrSlots]uint16
+	ints      [wireBlockIntSlots]uint16
 	shortKeys uint64
 }
 
@@ -183,9 +187,14 @@ func (d *wireHeaderDecoder) addInt() bool {
 	var dynamic *uint16
 	if id >= headerBlockIntSlots {
 		fixed = -1
-		index := int(id) & (wireBlockSlots - 1)
+		index := int(id) & (wireBlockIntSlots - 1)
+		probes := 0
 		for d.ints[index] != 0 && binary.LittleEndian.Uint16(d.fields.entry(int(d.ints[index]) - 1)[2:]) != id {
-			index = (index + 1) & (wireBlockSlots - 1)
+			probes++
+			if probes >= wireBlockIntSlots {
+				return false
+			}
+			index = (index + 1) & (wireBlockIntSlots - 1)
 		}
 		dynamic = &d.ints[index]
 	}
@@ -220,9 +229,9 @@ func (d *wireHeaderDecoder) addString(implicitACL bool) bool {
 	var dynamic *uint16
 	if fixed < 0 {
 		hash := uint32(maphash.String(wireHeaderSeed, key))
-		index := int(hash & (wireBlockSlots - 1))
+		index := int(hash & (wireBlockStrSlots - 1))
 		for d.strings[index] != 0 && d.fields.span(d.fields.entry(int(d.strings[index]) - 1)[8:]) != key {
-			index = (index + 1) & (wireBlockSlots - 1)
+			index = (index + 1) & (wireBlockStrSlots - 1)
 		}
 		dynamic = &d.strings[index]
 	}
