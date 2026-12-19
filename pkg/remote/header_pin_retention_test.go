@@ -34,7 +34,7 @@ func TestSharedHeaderPinRetentionBounded(t *testing.T) {
 			t.Fatal("put")
 		}
 		m = slot.Take(nil, ri, remote.Call, remote.Server)
-		if !remote.BindFusedRequestBlock(m, native, 0, 0, 0, false) {
+		if !remote.BindFusedRequestBlock(m, native, 0, 0, 0, [3]uint64{}, false, false, -1, false) {
 			t.Fatal("bind")
 		}
 		if !slot.Put(m) {

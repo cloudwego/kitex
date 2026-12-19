@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"reflect"
+	"strconv"
 	"testing"
 
 	"github.com/cloudwego/gopkg/bufiox"
@@ -181,5 +182,48 @@ func TestSharedFieldsIntBatchWireBytes(t *testing.T) {
 	binary.BigEndian.PutUint32(size, uint32(len(out)-4))
 	if !bytes.Equal(wire, out) {
 		t.Fatalf("wire mismatch\nwant %x\n got %x", wire, out)
+	}
+}
+
+func TestSharedFieldsStrBatchPerEntryDecode(t *testing.T) {
+	entries := make([]ttheader.HeaderEntry, 0, 44)
+	for i := 0; i < 40; i++ {
+		entries = append(entries, stringEntry("k"+strconv.Itoa(i), "v"+strconv.Itoa(i)))
+	}
+	entries = append(entries,
+		stringEntry("dup", "first"),
+		stringEntry("dup", "last"),
+		stringEntry("empty", ""),
+		stringEntry("RPC_PERSIST_probe", "p"),
+	)
+	wire := encodeEntriesWire(t, entries, 0, len(entries))
+
+	ti := newTransInfo().(*transInfo)
+	h := enableShared(ti, false)
+	// A pre-existing entry forces the per-entry DecodeTo sink path instead of
+	// the whole-section DecodeHeaderBlock fast path.
+	h.SetString("pre", "x")
+	if _, err := h.DecodeTTHeader(context.Background(), bufiox.NewBytesReader(wire)); err != nil {
+		t.Fatal(err)
+	}
+	if ti.shared.strIndex != nil {
+		t.Fatal("strIndex survived decode")
+	}
+	for i := 0; i < 40; i++ {
+		if got := h.String("k" + strconv.Itoa(i)); got != "v"+strconv.Itoa(i) {
+			t.Fatalf("k%d = %q", i, got)
+		}
+	}
+	if got := h.String("dup"); got != "last" {
+		t.Fatalf("dup = %q, want last", got)
+	}
+	if got, ok := h.StringValue("empty"); !ok || got != "" {
+		t.Fatalf("empty = %q, %v", got, ok)
+	}
+	if got := h.String("pre"); got != "x" {
+		t.Fatalf("pre = %q", got)
+	}
+	if got := h.String("RPC_PERSIST_probe"); got != "p" {
+		t.Fatalf("probe = %q", got)
 	}
 }

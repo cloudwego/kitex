@@ -189,8 +189,7 @@ func (sh *serverTTHeaderHandler) ReadMeta(ctx context.Context, msg remote.Messag
 	}
 
 	if cfg := rpcinfo.AsMutableRPCConfig(ri.Config()); cfg != nil {
-		timeout := headers.Int(transmeta.RPCTimeout)
-		if timeout != "" {
+		if timeout, ok := headers.IntValueBorrowed(transmeta.RPCTimeout); ok && timeout != "" {
 			if timeoutMS, err := strconv.Atoi(timeout); err == nil {
 				cfg.SetRPCTimeout(time.Duration(timeoutMS) * time.Millisecond)
 			}

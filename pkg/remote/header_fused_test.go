@@ -31,7 +31,8 @@ func TestBindFusedRequestBlockReadsNativeLayout(t *testing.T) {
 
 	msg := fusedTestMessage()
 	if !BindFusedRequestBlock(msg, native, len(info), ti.shared.block.shortKeys,
-		ti.shared.block.metaMask, ti.shared.block.metaMaskValid) {
+		ti.shared.block.metaMask, ti.shared.block.metaMaskExt,
+		ti.shared.block.metaMaskValid, ti.shared.block.metaMaskExtValid, -1, false) {
 		t.Fatal("bind")
 	}
 	h := Headers(msg)
@@ -71,7 +72,8 @@ func TestFusedBlockGovernanceVisibility(t *testing.T) {
 	msg := fusedTestMessage()
 	defer RecycleMessage(msg)
 	if !BindFusedRequestBlock(msg, native, len(info), ti.shared.block.shortKeys,
-		ti.shared.block.metaMask, ti.shared.block.metaMaskValid) {
+		ti.shared.block.metaMask, ti.shared.block.metaMaskExt,
+		ti.shared.block.metaMaskValid, ti.shared.block.metaMaskExtValid, -1, false) {
 		t.Fatal("bind")
 	}
 	h := Headers(msg)
@@ -125,7 +127,8 @@ func TestFusedBlockDetachesBeforeAppend(t *testing.T) {
 	msg := fusedTestMessage()
 	defer RecycleMessage(msg)
 	if !BindFusedRequestBlock(msg, native, len(info), ti.shared.block.shortKeys,
-		ti.shared.block.metaMask, ti.shared.block.metaMaskValid) {
+		ti.shared.block.metaMask, ti.shared.block.metaMaskExt,
+		ti.shared.block.metaMaskValid, ti.shared.block.metaMaskExtValid, -1, false) {
 		t.Fatal("bind")
 	}
 	h := Headers(msg)

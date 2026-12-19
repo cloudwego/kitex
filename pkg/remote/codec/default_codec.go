@@ -214,7 +214,8 @@ func (c *defaultCodec) DecodeMeta(ctx context.Context, message remote.Message, i
 				return perrors.NewProtocolErrorWithErrMsg(err, fmt.Sprintf("ttheader read header info failed: %s", err.Error()))
 			}
 			if !remote.BindFusedRequestBlock(message, fb.Block, fb.HeaderInfoSize, fb.ShortKeys,
-				fb.MetaMask, fb.MetaMaskValid) {
+				fb.MetaMask, fb.MetaMaskExt, fb.MetaMaskValid, fb.MetaMaskExtValid,
+				int(fb.IDLServiceEntry), fb.IDLServiceEntrySet) {
 				return perrors.NewProtocolErrorWithMsg("fused ttheader block is invalid")
 			}
 			headerLen := TTHeaderMetaSize + fb.HeaderInfoSize

@@ -17,6 +17,8 @@ type sharedFields struct {
 
 	intBatch       bool
 	intBatchFailed bool
+	strBatch       bool
+	strBatchFailed bool
 
 	// strIndex is only set while a large header decode is running. It is
 	// cleared when the decode ends, materializes, or resets the block.
@@ -33,6 +35,8 @@ func (s *sharedFields) reset() {
 	s.block.reset()
 	s.intBatch = false
 	s.intBatchFailed = false
+	s.strBatch = false
+	s.strBatchFailed = false
 	s.strIndex = nil
 	s.ownedArena = nil
 }
@@ -41,7 +45,8 @@ func (s *sharedFields) reset() {
 // maintains the head, directory and slots; Go only reads them. A later append
 // (journal application) detaches the block into Go storage first.
 func (s *sharedFields) bindNative(data []byte, infoSize int, shortKeys, metaMask uint64,
-	metaMaskValid bool) bool {
+	metaMaskExt [3]uint64, metaMaskValid, metaMaskExtValid bool,
+	idlServiceEntry int, idlServiceEntryValid bool) bool {
 	if len(data) < headerBlockHeadSize || binary.LittleEndian.Uint32(data) != headerBlockVersion {
 		return false
 	}
@@ -71,8 +76,14 @@ func (s *sharedFields) bindNative(data []byte, infoSize int, shortKeys, metaMask
 	b.shortKeysBefore = count
 	b.shortKeysPending = false
 	b.metaMask = metaMask
+	b.metaMaskExt = metaMaskExt
 	b.metaMaskValid = metaMaskValid && count <= 64
+	b.metaMaskExtValid = metaMaskExtValid && count <= 256
 	b.metaMaskCount = count
+	b.idlServiceEntry = 0
+	if idlServiceEntryValid && idlServiceEntry >= 0 && idlServiceEntry < count && count < 65536 {
+		b.idlServiceEntry = uint16(idlServiceEntry + 1)
+	}
 	s.strIndex = nil
 	s.ownedArena = nil
 	return true
@@ -80,15 +91,20 @@ func (s *sharedFields) bindNative(data []byte, infoSize int, shortKeys, metaMask
 
 func (s *sharedFields) sync() {
 	b := &s.block
+	oldCount := b.count
 	if len(b.data) >= headerBlockHeadSize && binary.LittleEndian.Uint32(b.data) == headerBlockVersion {
 		b.dataEnd = int(binary.LittleEndian.Uint32(b.data[8:]))
 		b.count = int(binary.LittleEndian.Uint32(b.data[12:]))
 	}
-	if b.metaMaskValid {
+	if b.count != oldCount {
+		b.idlServiceEntry = 0
+	}
+	if b.metaMaskValid || b.metaMaskExtValid {
 		// The native writer appends entries; fold the new indices into the
 		// metainfo bitmap even when the short-key bitmap is unknown.
-		if b.count > 64 || b.count < b.metaMaskCount {
+		if b.count > 256 || b.count < b.metaMaskCount {
 			b.metaMaskValid = false
+			b.metaMaskExtValid = false
 		} else if b.count > b.metaMaskCount {
 			strKind, _ := s.kinds()
 			// Entry indices are append order: existing bits keep their
@@ -99,8 +115,11 @@ func (s *sharedFields) sync() {
 					continue
 				}
 				if _, _, ok := metaKeyCategory(s.span(e[8:])); ok {
-					b.metaMask |= 1 << uint(j)
+					b.setMetaMaskBit(j)
 				}
+			}
+			if b.count > 64 {
+				b.metaMaskValid = false
 			}
 			b.metaMaskCount = b.count
 		}
@@ -233,6 +252,15 @@ func (s *sharedFields) find(integer bool, id uint16, key string) []byte {
 			}
 		}
 	}
+	if !integer && key == idlServiceHeaderKey && len(s.block.data) != 0 && s.block.idlServiceEntry != 0 {
+		idx := int(s.block.idlServiceEntry) - 1
+		if idx < s.block.count {
+			e := s.entry(idx)
+			if binary.LittleEndian.Uint16(e) == kind && s.span(e[8:]) == key {
+				return e
+			}
+		}
+	}
 	if !integer && s.strIndex != nil && s.strIndex.total == s.block.count {
 		return s.strIndex.find(s, key)
 	}
@@ -249,6 +277,9 @@ func (s *sharedFields) find(integer bool, id uint16, key string) []byte {
 		e := s.entry(i)
 		if binary.LittleEndian.Uint16(e) == kind &&
 			((integer && binary.LittleEndian.Uint16(e[2:]) == id) || (!integer && s.span(e[8:]) == key)) {
+			if !integer && key == idlServiceHeaderKey && i < 65535 {
+				s.block.idlServiceEntry = uint16(i + 1)
+			}
 			return e
 		}
 	}
@@ -407,6 +438,106 @@ func (s *sharedFields) endIntBatch() bool {
 	return ok
 }
 
+// beginStrBatch starts a group of string headers decoded from one TTHeader
+// block. The block is synced once, a decode index sized for the whole group is
+// prepared, and endStrBatch seals the block once.
+func (s *sharedFields) beginStrBatch(kvSize int) {
+	s.sync()
+	s.strBatch = true
+	s.strBatchFailed = false
+	if kvSize <= 0 {
+		return
+	}
+	expected := s.block.count + kvSize
+	if expected < headerStrIndexThreshold {
+		return
+	}
+	if s.strIndex == nil || len(s.strIndex.slots) < 2*(expected+1) {
+		s.strIndex = newHeaderStrIndex(s, expected)
+	}
+}
+
+// addStrRaw appends or updates one string header without sealing per entry.
+func (s *sharedFields) addStrRaw(key, value string) bool {
+	if s.strBatchFailed {
+		return false
+	}
+	if len(key) > 16<<20 || len(value) > 16<<20 {
+		s.strBatchFailed = true
+		return false
+	}
+	b := &s.block
+	strKind, _ := s.kinds()
+	var e []byte
+	if s.strIndex != nil {
+		if b.count != s.strIndex.total {
+			s.strIndex.rebuild(s)
+		}
+		e = s.strIndex.find(s, key)
+	} else {
+		e = s.find(false, 0, key)
+	}
+	if e != nil && binary.LittleEndian.Uint32(e[4:]) == 0 && s.span(e[16:]) == value {
+		return true
+	}
+	if e == nil {
+		if _, ok := b.append(strKind, 0, 0, key, value, headerBlockStringSlot(key)); !ok {
+			s.strBatchFailed = true
+			return false
+		}
+		e = s.entry(b.count - 1)
+		if s.strIndex != nil {
+			s.strIndex.add(s, key, b.count-1)
+			s.strIndex.total = b.count
+		}
+	} else {
+		before := len(b.data)
+		if !b.ensure(len(value)) {
+			s.strBatchFailed = true
+			return false
+		}
+		if len(b.data) != before {
+			if s.strIndex != nil {
+				s.strIndex.rebuild(s)
+				e = s.strIndex.find(s, key)
+			} else {
+				e = s.find(false, 0, key)
+			}
+		}
+		offset := b.put(value)
+		binary.LittleEndian.PutUint32(e[4:], 0)
+		binary.LittleEndian.PutUint32(e[16:], offset)
+		binary.LittleEndian.PutUint32(e[20:], uint32(len(value)))
+	}
+	if !s.response {
+		metadata := uint8(0)
+		if key == ttheader.GDPRToken {
+			metadata = 16
+		}
+		if key == "RPC_TRANSIT_secondary-acl-token" {
+			metadata = 17
+		}
+		if metadata > 0 && metadata <= headerBlockMetadataFields {
+			b.setMetadata(int(metadata-1), binary.LittleEndian.Uint32(e[16:]), len(value))
+		}
+	}
+	return true
+}
+
+// endStrBatch seals the block once and reports whether every entry landed.
+func (s *sharedFields) endStrBatch() bool {
+	if !s.strBatch {
+		return !s.strBatchFailed
+	}
+	ok := !s.strBatchFailed
+	if ok && s.block.seal() == nil {
+		ok = false
+	}
+	s.strBatch = false
+	s.strBatchFailed = false
+	return ok
+}
+
 // appendNew appends a header without searching for an existing entry. The
 // caller must have called sync and must guarantee the key is not already in
 // the block; the batch WriteMeta path uses this to avoid the O(H^2) scan.
@@ -542,6 +673,34 @@ func (ti *transInfo) AddIntRaw(id uint16, value []byte) {
 func (ti *transInfo) EndIntBatch() {
 	if ti.shared != nil && !ti.shared.endIntBatch() {
 		panic(sharedHeaderFull)
+	}
+}
+
+// BeginStrBatch implements ttheader.BatchRawStrHeaderSink.
+func (ti *transInfo) BeginStrBatch(kvSize int) {
+	if ti.shared != nil {
+		ti.shared.beginStrBatch(kvSize)
+	}
+}
+
+// AddStrRaw implements ttheader.BatchRawStrHeaderSink.
+func (ti *transInfo) AddStrRaw(key, value []byte) {
+	if ti.shared != nil && ti.shared.strBatch {
+		if ti.shared.addStrRaw(view(key), view(value)) {
+			return
+		}
+		ti.shared.endStrBatch()
+		panic(sharedHeaderFull)
+	}
+	ti.SetStringRaw(key, value)
+}
+
+// EndStrBatch implements ttheader.BatchRawStrHeaderSink.
+func (ti *transInfo) EndStrBatch() {
+	if ti.shared != nil && ti.shared.strBatch {
+		if !ti.shared.endStrBatch() {
+			panic(sharedHeaderFull)
+		}
 	}
 }
 

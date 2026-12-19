@@ -53,7 +53,8 @@ func TestAppendMetaEntries80HeadersOwnedLifetime(t *testing.T) {
 	ti2 := newTransInfo().(*transInfo)
 	h2 := enableShared(ti2, false)
 	if !ti2.shared.bindNative(native, len(wire), ti.shared.block.shortKeys,
-		ti.shared.block.metaMask, ti.shared.block.metaMaskValid) {
+		ti.shared.block.metaMask, ti.shared.block.metaMaskExt,
+		ti.shared.block.metaMaskValid, ti.shared.block.metaMaskExtValid, -1, false) {
 		t.Fatal("bindNative failed")
 	}
 	owned := h2.AppendMetaEntries(nil)
@@ -134,7 +135,8 @@ func TestAppendMetaEntriesDoesNotFillOwnedArena(t *testing.T) {
 	ti2 := newTransInfo().(*transInfo)
 	h2 := enableShared(ti2, false)
 	if !ti2.shared.bindNative(native, len(wire), ti.shared.block.shortKeys,
-		ti.shared.block.metaMask, ti.shared.block.metaMaskValid) {
+		ti.shared.block.metaMask, ti.shared.block.metaMaskExt,
+		ti.shared.block.metaMaskValid, ti.shared.block.metaMaskExtValid, -1, false) {
 		t.Fatal("bindNative failed")
 	}
 	owned := h2.AppendMetaEntries(nil)

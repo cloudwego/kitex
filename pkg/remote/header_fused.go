@@ -15,12 +15,16 @@ type FusedBeginInfo struct {
 	ChangedFields  uint32
 	// Result aliases the request slot's 128-byte result; the decoder copies it
 	// once into the pooled UnaryCall state.
-	Result        *[128]byte
-	ShortKeys     uint64
-	MetaMask      uint64
-	MetaMaskValid bool
-	MethodChanged bool
-	PayloadOffset int
+	Result             *[128]byte
+	ShortKeys          uint64
+	MetaMask           uint64
+	MetaMaskExt        [3]uint64
+	MetaMaskValid      bool
+	MetaMaskExtValid   bool
+	IDLServiceEntry    uint32
+	IDLServiceEntrySet bool
+	MethodChanged      bool
+	PayloadOffset      int
 }
 
 // FusedTTHeader is implemented by read buffers whose transport ran the fused
@@ -33,7 +37,8 @@ type FusedTTHeader interface {
 // BindFusedRequestBlock adopts a governed native request block on a message
 // that uses shared headers. The block layout and head are native-owned.
 func BindFusedRequestBlock(msg Message, block []byte, infoSize int, shortKeys, metaMask uint64,
-	metaMaskValid bool) bool {
+	metaMaskExt [3]uint64, metaMaskValid, metaMaskExtValid bool,
+	idlServiceEntry int, idlServiceEntryValid bool) bool {
 	if msg == nil {
 		return false
 	}
@@ -41,7 +46,8 @@ func BindFusedRequestBlock(msg Message, block []byte, infoSize int, shortKeys, m
 	if !ok || ti.shared == nil {
 		return false
 	}
-	return ti.shared.bindNative(block, infoSize, shortKeys, metaMask, metaMaskValid)
+	return ti.shared.bindNative(block, infoSize, shortKeys, metaMask, metaMaskExt,
+		metaMaskValid, metaMaskExtValid, idlServiceEntry, idlServiceEntryValid)
 }
 
 // FusedBeginState carries the native BEGIN result from the decoder to the

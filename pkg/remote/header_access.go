@@ -577,33 +577,41 @@ func (a HeaderAccess) appendMetaEntries(dst []metainfo.Entry, clone bool) []meta
 	b := &s.block
 	strKind, _ := s.kinds()
 	if !clone {
-		if b.count <= 64 {
-			if !b.metaMaskValid {
-				b.metaMask = 0
-				for i := 0; i < b.count; i++ {
-					e := s.entry(i)
-					if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
-						continue
-					}
-					if _, _, ok := metaKeyCategory(s.span(e[8:])); ok {
-						b.metaMask |= 1 << uint(i)
-					}
-				}
-				b.metaMaskValid = true
-				b.metaMaskCount = b.count
-			}
-			for mask := b.metaMask; mask != 0; mask &= mask - 1 {
-				i := bits.TrailingZeros64(mask)
+		if b.count <= 64 && !b.metaMaskValid && !b.metaMaskExtValid {
+			b.metaMask = 0
+			for i := 0; i < b.count; i++ {
 				e := s.entry(i)
 				if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
 					continue
 				}
-				key := s.span(e[8:])
-				category, prefix, ok := metaKeyCategory(key)
-				if !ok {
-					continue
+				if _, _, ok := metaKeyCategory(s.span(e[8:])); ok {
+					b.metaMask |= 1 << uint(i)
 				}
-				dst = appendMetaEntry(dst, s, e, key, category, prefix, false)
+			}
+			b.metaMaskValid = true
+			b.metaMaskCount = b.count
+		}
+		if b.count <= 256 && (b.metaMaskValid || b.metaMaskExtValid) {
+			for word := 0; word < 4; word++ {
+				mask := b.metaMaskWord(word)
+				for mask != 0 {
+					bit := bits.TrailingZeros64(mask)
+					mask &= mask - 1
+					i := word*64 + bit
+					if i >= b.count {
+						continue
+					}
+					e := s.entry(i)
+					if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
+						continue
+					}
+					key := s.span(e[8:])
+					category, prefix, ok := metaKeyCategory(key)
+					if !ok {
+						continue
+					}
+					dst = appendMetaEntry(dst, s, e, key, category, prefix, false)
+				}
 			}
 			return dst
 		}
@@ -629,46 +637,54 @@ func (a HeaderAccess) appendMetaEntries(dst []metainfo.Entry, clone bool) []meta
 	hits := stack[:0]
 	var overflow []metaHit
 	totalBytes := 0
-	if b.count <= 64 {
-		if !b.metaMaskValid {
-			b.metaMask = 0
-			for i := 0; i < b.count; i++ {
-				e := s.entry(i)
-				if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
-					continue
-				}
-				if _, _, ok := metaKeyCategory(s.span(e[8:])); ok {
-					b.metaMask |= 1 << uint(i)
-				}
-			}
-			b.metaMaskValid = true
-			b.metaMaskCount = b.count
-		}
-		for mask := b.metaMask; mask != 0; mask &= mask - 1 {
-			i := bits.TrailingZeros64(mask)
+	if b.count <= 64 && !b.metaMaskValid && !b.metaMaskExtValid {
+		b.metaMask = 0
+		for i := 0; i < b.count; i++ {
 			e := s.entry(i)
 			if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
 				continue
 			}
-			key := s.span(e[8:])
-			category, prefix, ok := metaKeyCategory(key)
-			if !ok {
-				continue
+			if _, _, ok := metaKeyCategory(s.span(e[8:])); ok {
+				b.metaMask |= 1 << uint(i)
 			}
-			value := s.span(e[16:])
-			if len(value) == 0 || len(key) <= prefix {
-				continue
-			}
-			totalBytes += len(key) - prefix + len(value)
-			h := metaHit{key: key[prefix:], value: value, category: category}
-			if overflow != nil {
-				overflow = append(overflow, h)
-			} else if len(hits) < len(stack) {
-				hits = append(hits, h)
-			} else {
-				overflow = make([]metaHit, 0, len(hits)+1)
-				overflow = append(overflow, hits...)
-				overflow = append(overflow, h)
+		}
+		b.metaMaskValid = true
+		b.metaMaskCount = b.count
+	}
+	if b.count <= 256 && (b.metaMaskValid || b.metaMaskExtValid) {
+		for word := 0; word < 4; word++ {
+			mask := b.metaMaskWord(word)
+			for mask != 0 {
+				bit := bits.TrailingZeros64(mask)
+				mask &= mask - 1
+				i := word*64 + bit
+				if i >= b.count {
+					continue
+				}
+				e := s.entry(i)
+				if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
+					continue
+				}
+				key := s.span(e[8:])
+				category, prefix, ok := metaKeyCategory(key)
+				if !ok {
+					continue
+				}
+				value := s.span(e[16:])
+				if len(value) == 0 || len(key) <= prefix {
+					continue
+				}
+				totalBytes += len(key) - prefix + len(value)
+				h := metaHit{key: key[prefix:], value: value, category: category}
+				if overflow != nil {
+					overflow = append(overflow, h)
+				} else if len(hits) < len(stack) {
+					hits = append(hits, h)
+				} else {
+					overflow = make([]metaHit, 0, len(hits)+1)
+					overflow = append(overflow, hits...)
+					overflow = append(overflow, h)
+				}
 			}
 		}
 	} else {

@@ -2,6 +2,8 @@ package remote
 
 import "encoding/binary"
 
+const idlServiceHeaderKey = "isn"
+
 const (
 	headerBlockVersion        = 0x34424d54
 	headerBlockHeadSize       = 256
@@ -42,13 +44,19 @@ type headerBlock struct {
 	// [shortKeysBefore, count) to shortKeys instead of invalidating it.
 	shortKeysBefore  int
 	shortKeysPending bool
-	// metaMask marks the entries whose key carries a metainfo prefix. It is
-	// valid only while count <= 64; bit i corresponds to entry(i). The
-	// bitmap lets AppendMetaEntries skip non-metainfo entries without
+	// metaMask marks the entries whose key carries a metainfo prefix. The
+	// base word is valid while count <= 64; metaMaskExt covers entries
+	// 64..255 and is valid while count <= 256 when metaMaskExtValid is set.
+	// The bitmap lets AppendMetaEntries skip non-metainfo entries without
 	// materializing their values.
-	metaMask      uint64
-	metaMaskValid bool
-	metaMaskCount int
+	metaMask         uint64
+	metaMaskExt      [3]uint64
+	metaMaskValid    bool
+	metaMaskExtValid bool
+	metaMaskCount    int
+	// idlServiceEntry caches the entry index + 1 for the "isn" header.
+	// Zero means unknown; the native fused path publishes it directly.
+	idlServiceEntry uint16
 	// native marks data as a native governance block owned by the ingress
 	// connection slot. Such a block must never be zeroed, pinned or grown in
 	// place; ensure() copies it into Go storage before the first append.
@@ -58,6 +66,8 @@ type headerBlock struct {
 func (b *headerBlock) recycle() {
 	if b.external {
 		b.data, b.dataEnd, b.count, b.used, b.grown, b.external, b.shortKeysKnown = nil, 0, 0, false, false, false, false
+		b.metaMask, b.metaMaskExt, b.metaMaskValid, b.metaMaskExtValid, b.metaMaskCount = 0, [3]uint64{}, false, false, 0
+		b.idlServiceEntry = 0
 		return
 	}
 	if b.native {
@@ -87,8 +97,11 @@ func (b *headerBlock) reset() {
 	b.shortKeysBefore = 0
 	b.shortKeysPending = false
 	b.metaMask = 0
+	b.metaMaskExt = [3]uint64{}
 	b.metaMaskValid = false
+	b.metaMaskExtValid = false
 	b.metaMaskCount = 0
+	b.idlServiceEntry = 0
 	if b.external {
 		b.data, b.dataEnd, b.count, b.used, b.grown, b.external = nil, 0, 0, false, false, false
 		return
@@ -230,17 +243,19 @@ func (b *headerBlock) append(kind, id uint16, op uint32, key, value string, slot
 		b.dataEnd += copy(b.data[valueAt:], value)
 	}
 	b.count++
-	if b.metaMaskValid {
+	if b.count > 256 {
+		b.metaMaskValid = false
+		b.metaMaskExtValid = false
+	} else if b.metaMaskValid || b.metaMaskExtValid {
+		// Entry indices are append order (entry(0) is the first entry), so
+		// existing bits stay in place and the new entry is bit count-1.
+		if _, _, ok := metaKeyCategory(key); ok {
+			b.setMetaMaskBit(b.count - 1)
+		}
 		if b.count > 64 {
 			b.metaMaskValid = false
-		} else {
-			// Entry indices are append order (entry(0) is the first entry), so
-			// existing bits stay in place and the new entry is bit count-1.
-			if _, _, ok := metaKeyCategory(key); ok {
-				b.metaMask |= 1 << uint(b.count-1)
-			}
-			b.metaMaskCount = b.count
 		}
+		b.metaMaskCount = b.count
 	}
 	at := len(b.data) - b.count*headerBlockEntrySize
 	p := b.data[at : at+headerBlockEntrySize : at+headerBlockEntrySize]
@@ -255,6 +270,23 @@ func (b *headerBlock) append(kind, id uint16, op uint32, key, value string, slot
 		binary.LittleEndian.PutUint16(b.data[headerBlockSlots+2*slot:], uint16(b.count))
 	}
 	return uint32(valueAt), true
+}
+
+func (b *headerBlock) setMetaMaskBit(i int) {
+	word := i >> 6
+	bit := uint64(1) << uint(i&63)
+	if word == 0 {
+		b.metaMask |= bit
+	} else if word < 4 {
+		b.metaMaskExt[word-1] |= bit
+	}
+}
+
+func (b *headerBlock) metaMaskWord(word int) uint64 {
+	if word == 0 {
+		return b.metaMask
+	}
+	return b.metaMaskExt[word-1]
 }
 
 func (b *headerBlock) setMetadata(field int, offset uint32, size int) {

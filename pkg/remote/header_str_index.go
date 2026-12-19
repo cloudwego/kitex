@@ -103,6 +103,28 @@ func (x *headerStrIndex) rebuild(s *sharedFields) {
 	}
 }
 
+// newHeaderStrIndex builds an index sized for an expected number of entries
+// and seeds it with the block's current string entries.
+func newHeaderStrIndex(s *sharedFields, expected int) *headerStrIndex {
+	size := 8
+	for size < 2*(expected+1) {
+		size <<= 1
+	}
+	idx := &headerStrIndex{
+		slots: make([]int32, size),
+		mask:  uint32(size - 1),
+		total: s.block.count,
+	}
+	strKind, _ := s.kinds()
+	for i := 0; i < s.block.count; i++ {
+		e := s.entry(i)
+		if binary.LittleEndian.Uint16(e) == strKind {
+			idx.insert(s.span(e[8:]), i)
+		}
+	}
+	return idx
+}
+
 // maybeStartStrIndex enables the temporary index once a decode has appended
 // enough entries for the linear scan to dominate.
 func (ti *transInfo) maybeStartStrIndex() {
