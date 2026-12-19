@@ -117,6 +117,71 @@ func TestAppendMetaEntries80HeadersOwnedLifetime(t *testing.T) {
 	}
 }
 
+func TestAppendMetaEntriesDoesNotFillOwnedArena(t *testing.T) {
+	wire, wantEntries := build80HeaderWire(t)
+	ti := newTransInfo().(*transInfo)
+	h := enableShared(ti, false)
+	r := testBlockReader{bufiox.NewBytesReader(wire)}
+	if _, err := h.DecodeTTHeader(context.Background(), r); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	r.Release(nil)
+	if ti.shared.block.count != 80 {
+		t.Fatalf("entry count = %d, want 80", ti.shared.block.count)
+	}
+
+	native := append([]byte(nil), ti.shared.block.data...)
+	ti2 := newTransInfo().(*transInfo)
+	h2 := enableShared(ti2, false)
+	if !ti2.shared.bindNative(native, len(wire), ti.shared.block.shortKeys,
+		ti.shared.block.metaMask, ti.shared.block.metaMaskValid) {
+		t.Fatal("bindNative failed")
+	}
+	owned := h2.AppendMetaEntries(nil)
+	if len(owned) != wantEntries {
+		t.Fatalf("owned entries = %d, want %d", len(owned), wantEntries)
+	}
+	if got := cap(ti2.shared.ownedArena); got > 512 {
+		t.Fatalf("appendMetaEntries grew ownedArena to cap %d", got)
+	}
+	ints := []struct {
+		id   uint16
+		want string
+	}{
+		{3, "caller"},
+		{6, "other"},
+		{9, "GetImpr"},
+		{16, "1"},
+	}
+	values := make([]string, len(ints))
+	for i, tt := range ints {
+		v, ok := h2.IntValue(tt.id)
+		if !ok || v != tt.want {
+			t.Fatalf("int %d = %q, %v; want %q", tt.id, v, ok, tt.want)
+		}
+		values[i] = v
+	}
+	if got := cap(ti2.shared.ownedArena); got > 512 {
+		t.Fatalf("ownedArena cap = %d after Int reads, want <= 512", got)
+	}
+
+	before := append([]metainfo.Entry(nil), owned...)
+	ti2.shared.reset()
+	for i := range native {
+		native[i] = 0xff
+	}
+	for i := range owned {
+		if owned[i] != before[i] {
+			t.Fatalf("entry %d changed after reset/overwrite: %+v -> %+v", i, before[i], owned[i])
+		}
+	}
+	for i, tt := range ints {
+		if values[i] != tt.want {
+			t.Fatalf("int %d changed after reset/overwrite: %q -> %q", tt.id, tt.want, values[i])
+		}
+	}
+}
+
 func BenchmarkAppendMetaEntries_80Headers(b *testing.B) {
 	wire, _ := build80HeaderWire(b)
 	ti := newTransInfo().(*transInfo)

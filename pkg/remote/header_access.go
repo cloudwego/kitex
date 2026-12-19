@@ -562,9 +562,9 @@ func appendMetaEntry(dst []metainfo.Entry, s *sharedFields, e []byte, key string
 }
 
 type metaHit struct {
-	idx      uint16
+	key      string
+	value    string
 	category uint8
-	prefix   uint8
 }
 
 func (a HeaderAccess) appendMetaEntries(dst []metainfo.Entry, clone bool) []metainfo.Entry {
@@ -660,7 +660,7 @@ func (a HeaderAccess) appendMetaEntries(dst []metainfo.Entry, clone bool) []meta
 				continue
 			}
 			totalBytes += len(key) - prefix + len(value)
-			h := metaHit{idx: uint16(i), category: category, prefix: uint8(prefix)}
+			h := metaHit{key: key[prefix:], value: value, category: category}
 			if overflow != nil {
 				overflow = append(overflow, h)
 			} else if len(hits) < len(stack) {
@@ -687,7 +687,7 @@ func (a HeaderAccess) appendMetaEntries(dst []metainfo.Entry, clone bool) []meta
 				continue
 			}
 			totalBytes += len(key) - prefix + len(value)
-			h := metaHit{idx: uint16(i), category: category, prefix: uint8(prefix)}
+			h := metaHit{key: key[prefix:], value: value, category: category}
 			if overflow != nil {
 				overflow = append(overflow, h)
 			} else if len(hits) < len(stack) {
@@ -705,34 +705,30 @@ func (a HeaderAccess) appendMetaEntries(dst []metainfo.Entry, clone bool) []meta
 	if len(hits) == 0 {
 		return dst
 	}
-	if cap(s.ownedArena)-len(s.ownedArena) < totalBytes {
-		nextCap := cap(s.ownedArena) * 2
-		if nextCap < 256 {
-			nextCap = 256
-		}
-		if nextCap < totalBytes {
-			nextCap = totalBytes
-		}
-		// Fresh independent chunk: previously returned strings keep their
-		// own backing array alive and are never overwritten or copied.
-		s.ownedArena = make([]byte, 0, nextCap)
+	reuseArena := cap(s.ownedArena)-len(s.ownedArena) >= totalBytes
+	var buf []byte
+	if reuseArena {
+		buf = s.ownedArena
+	} else {
+		// Never fill the shared arena: a full chunk makes the next owned()
+		// read double it into a mostly unused buffer.
+		buf = make([]byte, 0, totalBytes)
 	}
 	wireHeaderStats.wireOwnedBytes.Add(uint64(totalBytes))
 	for _, h := range hits {
-		e := s.entry(int(h.idx))
-		key := s.span(e[8:])
-		value := s.span(e[16:])
-		prefix := int(h.prefix)
-		keyLen := len(key) - prefix
-		valLen := len(value)
-		start := len(s.ownedArena)
-		s.ownedArena = append(s.ownedArena, key[prefix:]...)
-		s.ownedArena = append(s.ownedArena, value...)
+		keyLen := len(h.key)
+		valLen := len(h.value)
+		start := len(buf)
+		buf = append(buf, h.key...)
+		buf = append(buf, h.value...)
 		dst = append(dst, metainfo.Entry{
-			Key:      view(s.ownedArena[start : start+keyLen]),
-			Value:    view(s.ownedArena[start+keyLen : start+keyLen+valLen]),
+			Key:      view(buf[start : start+keyLen]),
+			Value:    view(buf[start+keyLen : start+keyLen+valLen]),
 			Category: h.category,
 		})
+	}
+	if reuseArena {
+		s.ownedArena = buf
 	}
 	return dst
 }
