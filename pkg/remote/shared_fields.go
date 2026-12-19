@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"unsafe"
 
+	"github.com/bytedance/gopkg/cloud/metainfo"
 	"github.com/cloudwego/gopkg/bufiox"
 	"github.com/cloudwego/gopkg/protocol/ttheader"
 )
@@ -29,6 +30,13 @@ type sharedFields struct {
 	// whole wire section; returned strings stay immutable after reset because
 	// their backing array lives as long as any substring references it.
 	ownedArena []byte
+
+	// metaHits is the pointer-free scratch slice for appendMetaEntries. It is
+	// retained across requests to avoid a per-request multi-KiB stack clear.
+	metaHits []metaHit
+	// metaEntries is the retained metainfo.Entry scratch used by
+	// readMetaInfoDirect instead of a 3.8 KiB stack array.
+	metaEntries []metainfo.Entry
 }
 
 func (s *sharedFields) reset() {
@@ -39,6 +47,7 @@ func (s *sharedFields) reset() {
 	s.strBatchFailed = false
 	s.strIndex = nil
 	s.ownedArena = nil
+	s.metaHits = s.metaHits[:0]
 }
 
 // bindNative adopts a fully governed native request block. The native side

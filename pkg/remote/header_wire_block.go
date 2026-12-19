@@ -107,6 +107,9 @@ func (ti *transInfo) DecodeHeaderBlock(info []byte, fieldsAt int) bool {
 	}
 	b.seal()
 	b.shortKeys, b.shortKeysKnown = d.shortKeys, true
+	b.metaMaskValid = b.count <= 64
+	b.metaMaskExtValid = b.count <= 256
+	b.metaMaskCount = b.count
 	if wireHeaderDiagEnabled {
 		recordWireHeader(d.pairs, false)
 	}
@@ -203,7 +206,7 @@ func (d *wireHeaderDecoder) addInt() bool {
 		metadata = headerMetadataSlot[id]
 	}
 	_, intKind := d.fields.kinds()
-	d.store(intKind, id, fixed, dynamic, wireSpan{}, value, metadata, false)
+	d.store(intKind, id, fixed, dynamic, wireSpan{}, value, metadata, false, false)
 	return true
 }
 
@@ -245,14 +248,15 @@ func (d *wireHeaderDecoder) addString(implicitACL bool) bool {
 		}
 	}
 	strKind, _ := d.fields.kinds()
-	d.store(strKind, 0, fixed, dynamic, keySpan, value, metadata, implicitACL)
+	_, _, isMeta := metaKeyCategory(key)
+	d.store(strKind, 0, fixed, dynamic, keySpan, value, metadata, implicitACL, isMeta)
 	return true
 }
 
 // fixed identifies a v3 ABI slot. Other keys use a decode-local slot pointing
 // to the first occurrence. The caller reserved directory and implicit-key space
 // for the entire group, so storing a record cannot relocate the block.
-func (d *wireHeaderDecoder) store(kind, id uint16, fixed int, dynamic *uint16, key, value wireSpan, metadata uint8, implicitACL bool) {
+func (d *wireHeaderDecoder) store(kind, id uint16, fixed int, dynamic *uint16, key, value wireSpan, metadata uint8, implicitACL, isMeta bool) {
 	b := &d.fields.block
 	var slot []byte
 	var ordinal uint16
@@ -280,6 +284,9 @@ func (d *wireHeaderDecoder) store(kind, id uint16, fixed int, dynamic *uint16, k
 			binary.LittleEndian.PutUint16(slot, ordinal)
 		} else {
 			*dynamic = ordinal
+		}
+		if isMeta && b.count <= 256 {
+			b.setMetaMaskBit(b.count - 1)
 		}
 	}
 	entry := d.fields.entry(int(ordinal) - 1)

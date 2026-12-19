@@ -31,6 +31,7 @@ type FusedBeginInfo struct {
 // RX+BEGIN path. The decoder binds the final block instead of parsing the
 // wire header again.
 type FusedTTHeader interface {
+	VerifiedTTHeader
 	FusedTTHeader() (FusedBeginInfo, bool)
 }
 

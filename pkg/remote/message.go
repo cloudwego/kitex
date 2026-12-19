@@ -281,8 +281,10 @@ func (m *message) zero() {
 		}
 		m.transInfo = nil
 	}
-	for k := range m.tags {
-		delete(m.tags, k)
+	if len(m.tags) > 0 {
+		for k := range m.tags {
+			delete(m.tags, k)
+		}
 	}
 }
 
@@ -400,11 +402,15 @@ func (ti *transInfo) zero() {
 		ti.sharedBuffer.block.recycle()
 	}
 	ti.shared = nil
-	for k := range ti.intInfo {
-		delete(ti.intInfo, k)
+	if len(ti.intInfo) > 0 {
+		for k := range ti.intInfo {
+			delete(ti.intInfo, k)
+		}
 	}
-	for k := range ti.strInfo {
-		delete(ti.strInfo, k)
+	if len(ti.strInfo) > 0 {
+		for k := range ti.strInfo {
+			delete(ti.strInfo, k)
+		}
 	}
 }
 

@@ -201,11 +201,7 @@ func (c *defaultCodec) DecodeMeta(ctx context.Context, message remote.Message, i
 	// the payload instead of decoding the wire header again.
 	if fused, ok := in.(remote.FusedTTHeader); ok {
 		if fb, ok := fused.FusedTTHeader(); ok {
-			v, _ := in.(remote.VerifiedTTHeader)
-			if v == nil {
-				return perrors.NewProtocolErrorWithMsg("fused ttheader without a verified prefix")
-			}
-			if err = v.ConsumeVerifiedPrefix(); err != nil {
+			if err = fused.ConsumeVerifiedPrefix(); err != nil {
 				return perrors.NewProtocolErrorWithErrMsg(err, fmt.Sprintf("default codec read failed: %s", err.Error()))
 			}
 			// Next() (not Skip) keeps the read accounting identical to the

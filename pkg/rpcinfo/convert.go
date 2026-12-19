@@ -31,6 +31,9 @@ func AsTaggable(i interface{}) Taggable {
 
 // AsMutableEndpointInfo converts an EndpointInfo into a MutableEndpointInfo. Returns nil if impossible.
 func AsMutableEndpointInfo(ei EndpointInfo) MutableEndpointInfo {
+	if v, ok := ei.(*endpointInfo); ok {
+		return v
+	}
 	if v, ok := ei.(MutableEndpointInfo); ok {
 		return v
 	}
@@ -47,6 +50,9 @@ func AsMutableRPCStats(r RPCStats) MutableRPCStats {
 
 // AsMutableRPCConfig .
 func AsMutableRPCConfig(r RPCConfig) MutableRPCConfig {
+	if v, ok := r.(*rpcConfig); ok {
+		return v
+	}
 	if v, ok := r.(MutableRPCConfig); ok {
 		return v
 	}

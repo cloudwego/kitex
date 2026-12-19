@@ -2,7 +2,14 @@ package remote
 
 import (
 	"testing"
+	"unsafe"
 )
+
+func TestMetaHitLayout(t *testing.T) {
+	if got := unsafe.Sizeof(metaHit{}); got > 16 {
+		t.Fatalf("metaHit size = %d, want <= 16 pointer-free bytes", got)
+	}
+}
 
 func buildExtMetaBlock(t *testing.T, entries int, metaAt map[int]bool) ([]byte, *transInfo, HeaderAccess) {
 	t.Helper()

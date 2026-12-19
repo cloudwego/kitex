@@ -51,6 +51,10 @@ func NewDefaultSvrTransHandler(opt *remote.ServerOption, ext Extension) (remote.
 		svcSearcher:   opt.SvcSearcher,
 		ext:           ext,
 	}
+	svrHdlr.metaDecoder, _ = opt.Codec.(remote.MetaDecoder)
+	svrHdlr.wirePreparer, _ = opt.Codec.(interface {
+		PrepareUnaryWire(context.Context, remote.Message, *remote.UnaryCall) error
+	})
 	if svrHdlr.opt.TracerCtl == nil {
 		// init TraceCtl when it is nil, or it will lead some unit tests panic
 		svrHdlr.opt.TracerCtl = &rpcinfo.TraceController{}
@@ -64,6 +68,10 @@ type svrTransHandler struct {
 	svcSearcher        remote.ServiceSearcher
 	inkHdlFunc         endpoint.Endpoint
 	codec              remote.Codec
+	metaDecoder        remote.MetaDecoder
+	wirePreparer       interface {
+		PrepareUnaryWire(context.Context, remote.Message, *remote.UnaryCall) error
+	}
 	transPipe          *remote.TransPipeline
 	ext                Extension
 	inGracefulShutdown uint32
@@ -118,13 +126,10 @@ func (t *svrTransHandler) Write(ctx context.Context, conn net.Conn, sendMsg remo
 	bufWriter = t.ext.NewWriteByteBuffer(ctx, conn, sendMsg)
 	if call != nil {
 		call.Response = sendMsg
-		preparer, ok := t.codec.(interface {
-			PrepareUnaryWire(context.Context, remote.Message, *remote.UnaryCall) error
-		})
-		if !ok {
+		if t.wirePreparer == nil {
 			return ctx, remote.ErrUnaryLifecycleProtocol
 		}
-		if err = preparer.PrepareUnaryWire(ctx, sendMsg, call); err != nil {
+		if err = t.wirePreparer.PrepareUnaryWire(ctx, sendMsg, call); err != nil {
 			return ctx, err
 		}
 		if call.Started {
@@ -266,7 +271,7 @@ func (t *svrTransHandler) Read(ctx context.Context, conn net.Conn, recvMsg remot
 	rpcinfo.Record(ctx, ri, stats.ReadStart, nil)
 
 	bufReader = t.ext.NewReadByteBuffer(ctx, conn, recvMsg)
-	if codec, ok := t.codec.(remote.MetaDecoder); ok {
+	if codec := t.metaDecoder; codec != nil {
 		if err = codec.DecodeMeta(ctx, recvMsg, bufReader); err == nil {
 			if t.opt.Profiler != nil && t.opt.ProfilerTransInfoTagging != nil && remote.Headers(recvMsg).Available() {
 				var tags []string
