@@ -68,7 +68,11 @@ type netpollByteBuffer struct {
 	readSize int
 }
 
-var _ remote.ByteBuffer = &netpollByteBuffer{}
+var (
+	_ remote.ByteBuffer              = &netpollByteBuffer{}
+	_ remote.NocopyWrite             = &netpollByteBuffer{}
+	_ remote.FastMarshalDirectWriter = &netpollByteBuffer{}
+)
 
 // NetpollReader returns the underlying netpoll reader, nil if not available
 //
@@ -198,6 +202,10 @@ func (b *netpollByteBuffer) MallocAck(n int) (err error) {
 	}
 	return b.writer.MallocAck(n)
 }
+
+// FastMarshalDirectSafe marks the netpoll link buffer as supporting rollback
+// of WriteDirect segments through MallocAck.
+func (b *netpollByteBuffer) FastMarshalDirectSafe() {}
 
 // WrittenLen returns the total length of the buffer written.
 func (b *netpollByteBuffer) WrittenLen() (length int) {

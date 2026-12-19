@@ -114,7 +114,28 @@ func (w *ackWriter) WriteDirect(buf []byte, remainCap int) error {
 
 func (w *ackWriter) Bytes() []byte { return w.buf[:w.wl] }
 
-var _ remote.NocopyWrite = (*ackWriter)(nil)
+func (w *ackWriter) FastMarshalDirectSafe() {}
+
+var (
+	_ remote.NocopyWrite             = (*ackWriter)(nil)
+	_ remote.FastMarshalDirectWriter = (*ackWriter)(nil)
+)
+
+// unmarkedWriter implements NocopyWrite without opting into the direct path.
+type unmarkedWriter struct{ w *ackWriter }
+
+func (w *unmarkedWriter) Malloc(n int) ([]byte, error) { return w.w.Malloc(n) }
+func (w *unmarkedWriter) WriteBinary(bs []byte) (int, error) {
+	return w.w.WriteBinary(bs)
+}
+func (w *unmarkedWriter) WrittenLen() int           { return w.w.WrittenLen() }
+func (w *unmarkedWriter) Flush() error              { return nil }
+func (w *unmarkedWriter) MallocAck(n int) error     { return w.w.MallocAck(n) }
+func (w *unmarkedWriter) WriteDirect(b []byte, r int) error {
+	return w.w.WriteDirect(b, r)
+}
+
+var _ remote.NocopyWrite = (*unmarkedWriter)(nil)
 
 func marshalFastMsg(t *testing.T, msg thrift.FastCodec) []byte {
 	t.Helper()
@@ -283,5 +304,29 @@ func TestFastMarshalDirectDefaultOn(t *testing.T) {
 	})
 	if !fastMarshalDirectOn() {
 		t.Fatal("direct marshal must be enabled by default")
+	}
+}
+
+func TestFastMarshalDirectRequiresVerifiedWriter(t *testing.T) {
+	setFastMarshalMode(t, true)
+	resetFastMarshalHints()
+	msg := &nocopyStringMsg{s: string(bytes.Repeat([]byte("y"), 32<<10))}
+	encode := func() []byte {
+		w := &unmarkedWriter{w: newAckWriter()}
+		if err := fastMarshal(w, "size", remote.Reply, 7, msg); err != nil {
+			t.Fatalf("fastMarshal: %v", err)
+		}
+		return append([]byte(nil), w.w.Bytes()...)
+	}
+	first := encode()
+	second := encode()
+	if !bytes.Equal(first, second) {
+		t.Fatalf("unmarked writer encode differs: %d vs %d bytes", len(first), len(second))
+	}
+	if hits := atomic.LoadInt64(&fastMarshalHits); hits != 0 {
+		t.Fatalf("unmarked NocopyWrite used direct path %d times", hits)
+	}
+	if h, ok := fastMarshalHint(reflect.TypeOf(msg)); ok {
+		t.Fatalf("unmarked NocopyWrite stored direct hint %d", h)
 	}
 }

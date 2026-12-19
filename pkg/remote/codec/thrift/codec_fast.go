@@ -247,24 +247,20 @@ func fastMarshalDirect(out bufiox.Writer, nw remote.NocopyWrite, key reflect.Typ
 // encodeFastThrift encode with the FastCodec way
 func fastMarshal(out bufiox.Writer, methodName string, msgType remote.MessageType, seqID int32, msg thrift.FastCodec) error {
 	nw, _ := out.(remote.NocopyWrite)
+	_, directSafe := out.(remote.FastMarshalDirectWriter)
+	direct := nw != nil && directSafe && fastMarshalDirectOn()
 	// nocopy write is a special implementation of linked buffer, only bytebuffer implement NocopyWrite do FastWrite
 	msgBeginLen := thrift.Binary.MessageBeginLength(methodName)
 	// The exact-size path needs a full BLength walk over the message. The
 	// direct path links large string bodies into the output and is the
-	// default; KITEX_FAST_MARSHAL_DIRECT=0 selects the exact BLength path.
-	if nw != nil && fastMarshalDirectOn() {
+	// default for verified writers; KITEX_FAST_MARSHAL_DIRECT=0 selects the
+	// exact BLength path.
+	if direct {
 		if err, done := fastMarshalDirect(out, nw, reflect.TypeOf(msg), methodName, msgType, seqID, msg, msgBeginLen); done {
 			return err
 		}
 	}
 	payloadLen := msg.BLength()
-	if nw != nil && !fastMarshalDirectOn() {
-		// Seed the next estimate with the exact size we just paid to compute.
-		key := reflect.TypeOf(msg)
-		if h, ok := fastMarshalHint(key); !ok || payloadLen > h {
-			storeFastMarshalHint(key, payloadLen)
-		}
-	}
 	buf, err := out.Malloc(msgBeginLen + payloadLen)
 	if err != nil {
 		return perrors.NewProtocolErrorWithMsg(fmt.Sprintf("thrift marshal, Malloc failed: %s", err.Error()))
@@ -274,7 +270,7 @@ func fastMarshal(out bufiox.Writer, methodName string, msgType remote.MessageTyp
 	mallocLen := out.WrittenLen()
 	offset := thrift.Binary.WriteMessageBegin(buf, methodName, thrift.TMessageType(msgType), seqID)
 	inline := msg.FastWriteNocopy(buf[offset:], nw)
-	if nw != nil && fastMarshalDirectOn() {
+	if direct {
 		if inline <= 0 || inline+(out.WrittenLen()-mallocLen) != payloadLen {
 			inline = payloadLen
 		}

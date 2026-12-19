@@ -36,6 +36,14 @@ type NocopyWrite interface {
 	MallocAck(n int) error
 }
 
+// FastMarshalDirectWriter is a NocopyWrite that can roll back segments
+// appended by WriteDirect when MallocAck truncates the writer after a failed
+// direct encode. The fast marshal direct path only uses writers that implement
+// this marker; other NocopyWrite implementations stay on the exact-size path.
+type FastMarshalDirectWriter interface {
+	FastMarshalDirectSafe()
+}
+
 // FrameWrite is to write header and data buffer separately to avoid memory copy
 type FrameWrite interface {
 	// WriteHeader set header buffer without copy
