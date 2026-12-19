@@ -201,3 +201,63 @@ func BenchmarkAppendMetaEntries_80Headers(b *testing.B) {
 		_ = h.AppendMetaEntries(dst[:0])
 	}
 }
+
+func TestSharedFieldsResetClearsMetaEntriesScratch(t *testing.T) {
+	wire, wantEntries := build80HeaderWire(t)
+	ti := newTransInfo().(*transInfo)
+	h := enableShared(ti, false)
+	r := testBlockReader{bufiox.NewBytesReader(wire)}
+	if _, err := h.DecodeTTHeader(context.Background(), r); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	r.Release(nil)
+
+	native := append([]byte(nil), ti.shared.block.data...)
+	ti2 := newTransInfo().(*transInfo)
+	h2 := enableShared(ti2, false)
+	if !ti2.shared.bindNative(native, len(wire), ti.shared.block.shortKeys,
+		ti.shared.block.metaMask, ti.shared.block.metaMaskExt,
+		ti.shared.block.metaMaskValid, ti.shared.block.metaMaskExtValid, -1, false) {
+		t.Fatal("bindNative failed")
+	}
+
+	entries := h2.AppendMetaEntriesScratch()
+	if len(entries) != wantEntries {
+		t.Fatalf("scratch entries = %d, want %d", len(entries), wantEntries)
+	}
+	if len(ti2.shared.metaEntries) != wantEntries {
+		t.Fatalf("shared.metaEntries len = %d, want %d", len(ti2.shared.metaEntries), wantEntries)
+	}
+	saved := append([]metainfo.Entry(nil), entries...)
+	want := make([]metainfo.Entry, len(entries))
+	for i, e := range entries {
+		want[i] = metainfo.Entry{
+			Key:      strings.Clone(e.Key),
+			Value:    strings.Clone(e.Value),
+			Category: e.Category,
+		}
+	}
+
+	ti2.shared.reset()
+	if len(ti2.shared.metaEntries) != 0 {
+		t.Fatalf("shared.metaEntries len after reset = %d, want 0", len(ti2.shared.metaEntries))
+	}
+	if cap(ti2.shared.metaEntries) < wantEntries {
+		t.Fatalf("shared.metaEntries cap after reset = %d, want >= %d", cap(ti2.shared.metaEntries), wantEntries)
+	}
+	backed := ti2.shared.metaEntries[:cap(ti2.shared.metaEntries)]
+	for i, e := range backed {
+		if e != (metainfo.Entry{}) {
+			t.Fatalf("shared.metaEntries backing slot %d not zeroed after reset: %+v", i, e)
+		}
+	}
+
+	for i := range native {
+		native[i] = 0xff
+	}
+	for i := range saved {
+		if saved[i] != want[i] {
+			t.Fatalf("saved entry %d changed after reset/overwrite: got %+v, want %+v", i, saved[i], want[i])
+		}
+	}
+}

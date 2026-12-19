@@ -519,7 +519,7 @@ func (a HeaderAccess) AppendMetaEntriesBorrowed(dst []metainfo.Entry) []metainfo
 // AppendMetaEntriesScratch appends cloned metainfo entries into a request-
 // scoped retained scratch slice, avoiding the large pointer-containing stack
 // array previously used by readMetaInfoDirect. The result is valid until the
-// next call on the same sharedFields.
+// next call or reset on the same sharedFields.
 func (a HeaderAccess) AppendMetaEntriesScratch() []metainfo.Entry {
 	ti, ok := a.info.(*transInfo)
 	if !ok || ti.shared == nil {

@@ -48,6 +48,10 @@ func (s *sharedFields) reset() {
 	s.strIndex = nil
 	s.ownedArena = nil
 	s.metaHits = s.metaHits[:0]
+	for i := range s.metaEntries {
+		s.metaEntries[i] = metainfo.Entry{}
+	}
+	s.metaEntries = s.metaEntries[:0]
 }
 
 // bindNative adopts a fully governed native request block. The native side
