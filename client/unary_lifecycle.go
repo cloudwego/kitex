@@ -13,6 +13,7 @@ import (
 	"github.com/cloudwego/kitex/pkg/remote/remotecli"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
 	"github.com/cloudwego/kitex/pkg/rpcinfo/remoteinfo"
+	"github.com/cloudwego/kitex/pkg/rpctimeout"
 	"github.com/cloudwego/kitex/pkg/transmeta"
 )
 
@@ -269,10 +270,48 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 				return kerrors.ErrRPCTimeout.WithCause(context.DeadlineExceeded)
 			}
 		}
-		if call.ShortConnection {
-			cli, err = remotecli.NewClient(ctx, ri, pipe, &shortOpt)
-		} else {
-			cli, err = remotecli.NewClient(ctx, ri, pipe, &fallbackOpt)
+		retrier, _ := call.Lifecycle.(remote.UnaryConnectRetrier)
+		for {
+			if call.ShortConnection {
+				cli, err = remotecli.NewClient(ctx, ri, pipe, &shortOpt)
+			} else {
+				cli, err = remotecli.NewClient(ctx, ri, pipe, &fallbackOpt)
+			}
+			if err == nil || retrier == nil {
+				break
+			}
+			retry, delay, finalErr := retrier.RetryConnect(ctx, call, err)
+			if !retry {
+				if finalErr != nil {
+					err = finalErr
+				}
+				break
+			}
+			// The dial error was consumed by a successful retry decision; the
+			// next loop iteration must dial again instead of treating it as a
+			// terminal failure.
+			err = nil
+			if ctx.Err() != nil {
+				err = ctx.Err()
+				break
+			}
+			if delay > 0 {
+				timer := time.NewTimer(delay)
+				select {
+				case <-timer.C:
+				case <-ctx.Done():
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					err = ctx.Err()
+				}
+				if err != nil {
+					break
+				}
+			}
 		}
 		if err != nil {
 			return err
@@ -437,7 +476,23 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 		if attemptCanceled {
 			// The attempt really expired or the parent canceled it. Reuse the
 			// rpcTimeoutMW mapping on the original parent so the caller sees
-			// 123/124/103 instead of a flat 103 for every outcome.
+			// 123/124/103 instead of a flat 103 for every outcome. A lifecycle
+			// that mapped the attempt outcome to its own Sidecar timeout code
+			// keeps it while the caller's parent is still live and not a
+			// business deadline.
+			if err != nil && origCtx.Err() == nil {
+				if pref, ok := kc.opt.RemoteOpt.UnaryLifecycle.(remote.UnaryAttemptErrorPreference); ok &&
+					pref.PreferAttemptError(origCtx, err) {
+					business := false
+					if ddl, ok := origCtx.Deadline(); ok {
+						business = isBusinessTimeout(callBegin, ri.Config().RPCTimeout(), ddl,
+							rpctimeout.LoadBusinessTimeoutThreshold())
+					}
+					if !business {
+						return err
+					}
+				}
+			}
 			return makeTimeoutErr(origCtx, callBegin, ri.Config().RPCTimeout())
 		}
 		return err

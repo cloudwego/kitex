@@ -653,6 +653,9 @@ func (t *svrTransHandler) finishProfiler(ctx context.Context) {
 
 func (t *svrTransHandler) GracefulShutdown(ctx context.Context) error {
 	atomic.StoreUint32(&t.inGracefulShutdown, 1)
+	if n, ok := t.opt.UnaryLifecycle.(interface{ GracefulShutdown(context.Context) error }); ok {
+		return n.GracefulShutdown(ctx)
+	}
 	return nil
 }
 

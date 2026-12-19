@@ -317,6 +317,9 @@ func runWithoutWorker(ctx context.Context, actx *remote.AttemptContext,
 		return err
 	}()
 	if canceled := tc.Err(); canceled != nil {
+		if err != nil {
+			return true, err
+		}
 		return true, canceled
 	}
 	return false, err

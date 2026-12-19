@@ -88,6 +88,30 @@ type UnaryReadErrorMapper interface {
 	MapReadError(ctx context.Context, call *UnaryCall, err error) *TransError
 }
 
+// UnaryFinishErrorMapper lets a lifecycle replace the original attempt error
+// after ClientFinish observed the terminal outcome (for example with the bm3
+// Sidecar TransError produced by EgressFinish). Returning nil keeps the
+// original error (or the ClientFinish error when the original was nil).
+type UnaryFinishErrorMapper interface {
+	MapFinishError(ctx context.Context, call *UnaryCall, original, finishErr error) error
+}
+
+// UnaryConnectRetrier lets a lifecycle execute a transparent reconnect against
+// another endpoint after a dial failure. It returns retry=true with the
+// backoff delay when another attempt should be made; otherwise err is the
+// terminal outcome (nil keeps the original dial error).
+type UnaryConnectRetrier interface {
+	RetryConnect(ctx context.Context, call *UnaryCall, err error) (retry bool, delay time.Duration, finalErr error)
+}
+
+// UnaryAttemptErrorPreference lets a lifecycle preserve a mapped Sidecar
+// timeout/transport error when the attempt timer also fired while the caller's
+// parent context is still live (for example an RPC-budget timeout mapped to
+// 1204 instead of Kitex's generic 103).
+type UnaryAttemptErrorPreference interface {
+	PreferAttemptError(ctx context.Context, err error) bool
+}
+
 type UnaryFailureStage uint8
 
 const (
@@ -341,7 +365,13 @@ func (c *UnaryCall) FinishClient(ctx context.Context, err error) error {
 		return err
 	}
 	c.Finished, c.Err = true, err
-	if e := c.Lifecycle.ClientFinish(ctx, c); err == nil {
+	e := c.Lifecycle.ClientFinish(ctx, c)
+	if m, ok := c.Lifecycle.(UnaryFinishErrorMapper); ok {
+		if mapped := m.MapFinishError(ctx, c, err, e); mapped != nil {
+			return mapped
+		}
+	}
+	if err == nil {
 		err = e
 	}
 	return err

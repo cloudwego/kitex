@@ -1418,3 +1418,103 @@ func TestUnaryLifecycleWriteMetaDerivedLifetime(t *testing.T) {
 		})
 	}
 }
+
+type connectRetryHooks struct {
+	unaryHooks
+	badAddr, goodAddr string
+	retries           atomic.Int32
+}
+
+func (h *connectRetryHooks) RetryConnect(_ context.Context, c *remote.UnaryCall, dialErr error) (bool, time.Duration, error) {
+	if dialErr == nil || h.retries.Load() != 0 {
+		return false, 0, nil
+	}
+	h.retries.Add(1)
+	if to := remoteinfo.AsRemoteInfo(c.Request.RPCInfo().To()); to != nil {
+		to.SetInstance(discovery.NewInstance("tcp", h.goodAddr, 1, nil))
+	}
+	return true, 0, nil
+}
+
+// TestUnaryLifecycleConnectRetry verifies the lifecycle dial retry loop clears
+// the consumed dial error and redials the endpoint supplied by the lifecycle.
+func TestUnaryLifecycleConnectRetry(t *testing.T) {
+	addr, handler := startUnaryServer(t, &unaryHooks{})
+	badLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	badAddr := badLn.Addr().String()
+	_ = badLn.Close()
+	h := &connectRetryHooks{badAddr: badAddr, goodAddr: addr}
+	h.prepare = func(_ context.Context, c *remote.UnaryCall) error {
+		remoteinfo.AsRemoteInfo(c.Request.RPCInfo().To()).SetInstance(discovery.NewInstance("tcp", badAddr, 1, nil))
+		return nil
+	}
+	cli, err := testservice.NewClient("meshlib.test",
+		client.WithUnaryLifecycle(h),
+		client.WithTransportProtocol(transport.TTHeaderFramed),
+		client.WithRPCTimeout(2*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := cli.EchoPingPong(context.Background(), &kt.Request{Message: "retry"})
+	if err != nil || res == nil || res.Message != "echo:retry" {
+		t.Fatalf("retry call response=%v err=%v", res, err)
+	}
+	if got := h.retries.Load(); got != 1 {
+		t.Fatalf("RetryConnect calls = %d, want 1", got)
+	}
+	if got := handler.calls.Load(); got != 1 {
+		t.Fatalf("server deliveries = %d, want 1", got)
+	}
+}
+
+type mappedFinishHooks struct {
+	unaryHooks
+	code int32
+}
+
+func (h *mappedFinishHooks) ClientFinish(_ context.Context, c *remote.UnaryCall) error {
+	if c.Err == nil {
+		return nil
+	}
+	return remote.NewTransErrorWithMsg(h.code, "error_code=1204 mapped sidecar timeout")
+}
+
+func (h *mappedFinishHooks) MapFinishError(_ context.Context, _ *remote.UnaryCall, original, finishErr error) error {
+	if original == nil || finishErr == nil {
+		return nil
+	}
+	return finishErr
+}
+
+func (h *mappedFinishHooks) PreferAttemptError(_ context.Context, err error) bool {
+	te, ok := err.(*remote.TransError)
+	return ok && te.TypeID() == 1204
+}
+
+// TestUnaryLifecycleMappedFinishError verifies MapFinishError replaces a
+// transport timeout and PreferAttemptError keeps the mapped Sidecar code when
+// the attempt timer fires while the caller parent is still live.
+func TestUnaryLifecycleMappedFinishError(t *testing.T) {
+	addr := governedSilentServer(t)
+	h := &mappedFinishHooks{code: 1204}
+	h.prepareOnCaller = true
+	h.prepare = func(_ context.Context, c *remote.UnaryCall) error {
+		remoteinfo.AsRemoteInfo(c.Request.RPCInfo().To()).SetInstance(discovery.NewInstance("tcp", addr, 1, nil))
+		return nil
+	}
+	cli, err := testservice.NewClient("meshlib.test",
+		client.WithUnaryLifecycle(h),
+		client.WithTransportProtocol(transport.TTHeaderFramed),
+		client.WithRPCTimeout(40*time.Millisecond))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = cli.EchoPingPong(context.Background(), &kt.Request{Message: "mapped"})
+	var te *remote.TransError
+	if !errors.As(err, &te) || te.TypeID() != 1204 || !strings.HasPrefix(te.Error(), "error_code=1204 ") {
+		t.Fatalf("mapped timeout error = %v, want TransError 1204", err)
+	}
+}
