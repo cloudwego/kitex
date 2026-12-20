@@ -30,6 +30,9 @@ type sharedFields struct {
 	// whole wire section; returned strings stay immutable after reset because
 	// their backing array lives as long as any substring references it.
 	ownedArena []byte
+	// metaSlab is a bounded reusable noscan byte slab used by ReadServerMetaInfo
+	// to amortize per-request string arena allocations across pooled messages.
+	metaSlab []byte
 
 	// metaHits is the pointer-free scratch slice for appendMetaEntries. It is
 	// retained across requests to avoid a per-request multi-KiB stack clear.
@@ -221,7 +224,9 @@ func (s *sharedFields) owned(p []byte) string {
 	}
 	start := len(s.ownedArena)
 	s.ownedArena = append(s.ownedArena, data[offset:offset+size]...)
-	wireHeaderStats.wireOwnedBytes.Add(uint64(size))
+	if wireHeaderDiagEnabled {
+		wireHeaderStats.wireOwnedBytes.Add(uint64(size))
+	}
 	return unsafe.String(&s.ownedArena[start], size)
 }
 

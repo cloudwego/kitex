@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"math/bits"
 	"strings"
+	"unsafe"
 
 	"github.com/bytedance/gopkg/cloud/metainfo"
 	"github.com/cloudwego/gopkg/bufiox"
@@ -552,22 +553,38 @@ func (a HeaderAccess) AppendMetaEntriesScratch() []metainfo.Entry {
 
 // metaKeyCategory classifies a key by its metainfo prefix. It returns the
 // category, the prefix length and whether the key is a metainfo entry.
+// All constant comparisons stay within 8 bytes so the compiler emits inline
+// compares instead of runtime.memequal calls.
 func metaKeyCategory(key string) (uint8, int, bool) {
-	if len(key) < 5 || key[0] != 'R' || key[1] != 'P' || key[2] != 'C' || key[3] != '_' {
+	if len(key) < 12 || key[:4] != "RPC_" {
 		return 0, 0, false
 	}
-	switch key[4] {
-	case 'P':
-		if strings.HasPrefix(key, metainfo.PrefixPersistent) {
-			return metainfo.CategoryPersistent, len(metainfo.PrefixPersistent), true
+	if key[4:12] == "PERSIST_" {
+		return metainfo.CategoryPersistent, 12, true
+	}
+	if key[4:12] == "TRANSIT_" {
+		if len(key) >= 21 && key[12:20] == "UPSTREAM" && key[20] == '_' {
+			return metainfo.CategoryStale, 21, true
 		}
-	case 'T':
-		if strings.HasPrefix(key, metainfo.PrefixTransientUpstream) {
-			return metainfo.CategoryStale, len(metainfo.PrefixTransientUpstream), true
+		return metainfo.CategoryTransient, 12, true
+	}
+	return 0, 0, false
+}
+
+// metaKeyCategoryBytes is metaKeyCategory for a wire key slice. It avoids
+// building a string header and keeps every comparison <= 8 bytes.
+func metaKeyCategoryBytes(k []byte) (uint8, int, bool) {
+	if len(k) < 12 || string(k[:4]) != "RPC_" {
+		return 0, 0, false
+	}
+	if string(k[4:12]) == "PERSIST_" {
+		return metainfo.CategoryPersistent, 12, true
+	}
+	if string(k[4:12]) == "TRANSIT_" {
+		if len(k) >= 21 && string(k[12:20]) == "UPSTREAM" && k[20] == '_' {
+			return metainfo.CategoryStale, 21, true
 		}
-		if strings.HasPrefix(key, metainfo.PrefixTransient) {
-			return metainfo.CategoryTransient, len(metainfo.PrefixTransient), true
-		}
+		return metainfo.CategoryTransient, 12, true
 	}
 	return 0, 0, false
 }
@@ -603,6 +620,326 @@ type metaHit struct {
 	keyLen   uint16
 	valLen   uint16
 	category uint8
+	gap      uint8
+}
+
+// collectMetaHits scans the shared block for active metainfo string entries.
+// It writes hits directly into the retained scratch slice and returns the hit
+// count and per-category counts. totalBytes includes the 0-2 byte gap between
+// a contiguous key and its value so Pass 2 can copy each entry in one memmove.
+func (s *sharedFields) collectMetaHits() (hits []metaHit, n, np, nt, ns, totalBytes int, tooLarge bool) {
+	b := &s.block
+	strKind, _ := s.kinds()
+	data := b.data
+	dataLen := len(data)
+	count := b.count
+	if count <= 0 || count*headerBlockEntrySize > dataLen {
+		return nil, 0, 0, 0, 0, 0, false
+	}
+	if cap(s.metaHits) < 128 {
+		s.metaHits = make([]metaHit, 0, 128)
+	}
+	hits = s.metaHits[:cap(s.metaHits)]
+	if count <= 64 && !b.metaMaskValid && !b.metaMaskExtValid {
+		b.metaMask = 0
+		for i := 0; i < count; i++ {
+			off := dataLen - (i+1)*headerBlockEntrySize
+			e := (*[24]byte)(data[off : off+headerBlockEntrySize])
+			if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e[0:]) != strKind {
+				continue
+			}
+			keyOff := binary.LittleEndian.Uint32(e[8:])
+			keySize := binary.LittleEndian.Uint32(e[12:])
+			if keySize <= 12 || uint64(keyOff)+uint64(keySize) > uint64(dataLen) {
+				continue
+			}
+			if _, _, ok := metaKeyCategoryBytes(data[keyOff : keyOff+keySize]); ok {
+				b.metaMask |= 1 << uint(i)
+			}
+		}
+		b.metaMaskValid = true
+		b.metaMaskCount = count
+	}
+	if count <= 256 && (b.metaMaskValid || b.metaMaskExtValid) {
+		for word := 0; word < 4 && !tooLarge; word++ {
+			mask := b.metaMaskWord(word)
+			for mask != 0 {
+				bit := bits.TrailingZeros64(mask)
+				mask &= mask - 1
+				i := word*64 + bit
+				if i >= count {
+					continue
+				}
+				off := dataLen - (i+1)*headerBlockEntrySize
+				e := (*[24]byte)(data[off : off+headerBlockEntrySize])
+				if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e[0:]) != strKind {
+					continue
+				}
+				keyOff := binary.LittleEndian.Uint32(e[8:])
+				keySize := binary.LittleEndian.Uint32(e[12:])
+				valOff := binary.LittleEndian.Uint32(e[16:])
+				valSize := binary.LittleEndian.Uint32(e[20:])
+				if valSize == 0 || keySize <= 12 {
+					continue
+				}
+				keyEnd := uint64(keyOff) + uint64(keySize)
+				valEnd := uint64(valOff) + uint64(valSize)
+				if keyEnd > uint64(dataLen) || valEnd > uint64(dataLen) {
+					continue
+				}
+				category, prefix, ok := metaKeyCategoryBytes(data[keyOff:keyEnd])
+				if !ok {
+					continue
+				}
+				if keySize <= uint32(prefix) {
+					continue
+				}
+				keyLen := keySize - uint32(prefix)
+				if keyLen > 0xffff || valSize > 0xffff {
+					tooLarge = true
+					break
+				}
+				hitKeyOff := keyOff + uint32(prefix)
+				gap := uint8(0xff)
+				if valOff == hitKeyOff+keyLen {
+					gap = 0
+				} else if valOff == hitKeyOff+keyLen+2 {
+					gap = 2
+				}
+				if n == len(hits) {
+					grown := make([]metaHit, len(hits)*2)
+					copy(grown, hits[:n])
+					hits = grown
+				}
+				h := &hits[n]
+				h.keyOff = hitKeyOff
+				h.valOff = valOff
+				h.keyLen = uint16(keyLen)
+				h.valLen = uint16(valSize)
+				h.category = category
+				h.gap = gap
+				n++
+				totalBytes += int(keyLen) + int(valSize)
+				if gap <= 2 {
+					totalBytes += int(gap)
+				}
+				switch category {
+				case metainfo.CategoryPersistent:
+					np++
+				case metainfo.CategoryTransient:
+					nt++
+				case metainfo.CategoryStale:
+					ns++
+				}
+			}
+		}
+	} else {
+		for i := 0; i < count && !tooLarge; i++ {
+			off := dataLen - (i+1)*headerBlockEntrySize
+			e := (*[24]byte)(data[off : off+headerBlockEntrySize])
+			if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e[0:]) != strKind {
+				continue
+			}
+			keyOff := binary.LittleEndian.Uint32(e[8:])
+			keySize := binary.LittleEndian.Uint32(e[12:])
+			valOff := binary.LittleEndian.Uint32(e[16:])
+			valSize := binary.LittleEndian.Uint32(e[20:])
+			if valSize == 0 || keySize <= 12 {
+				continue
+			}
+			keyEnd := uint64(keyOff) + uint64(keySize)
+			valEnd := uint64(valOff) + uint64(valSize)
+			if keyEnd > uint64(dataLen) || valEnd > uint64(dataLen) {
+				continue
+			}
+			category, prefix, ok := metaKeyCategoryBytes(data[keyOff:keyEnd])
+			if !ok {
+				continue
+			}
+			if keySize <= uint32(prefix) {
+				continue
+			}
+			keyLen := keySize - uint32(prefix)
+			if keyLen > 0xffff || valSize > 0xffff {
+				tooLarge = true
+				break
+			}
+			hitKeyOff := keyOff + uint32(prefix)
+			gap := uint8(0xff)
+			if valOff == hitKeyOff+keyLen {
+				gap = 0
+			} else if valOff == hitKeyOff+keyLen+2 {
+				gap = 2
+			}
+			if n == len(hits) {
+				grown := make([]metaHit, len(hits)*2)
+				copy(grown, hits[:n])
+				hits = grown
+			}
+			h := &hits[n]
+			h.keyOff = hitKeyOff
+			h.valOff = valOff
+			h.keyLen = uint16(keyLen)
+			h.valLen = uint16(valSize)
+			h.category = category
+			h.gap = gap
+			n++
+			totalBytes += int(keyLen) + int(valSize)
+			if gap <= 2 {
+				totalBytes += int(gap)
+			}
+			switch category {
+			case metainfo.CategoryPersistent:
+				np++
+			case metainfo.CategoryTransient:
+				nt++
+			case metainfo.CategoryStale:
+				ns++
+			}
+		}
+	}
+	s.metaHits = hits[:0]
+	if tooLarge {
+		return nil, 0, 0, 0, 0, 0, true
+	}
+	return hits[:n], n, np, nt, ns, totalBytes, false
+}
+
+// ReadServerMetaInfo builds the server metainfo context straight from the
+// shared block without an intermediate Entry slice. The returned context owns
+// its strings. It reports false when no metainfo entry matched.
+func (a HeaderAccess) ReadServerMetaInfo(ctx context.Context) (context.Context, bool) {
+	ti, ok := a.info.(*transInfo)
+	if !ok || ti.shared == nil {
+		return ctx, false
+	}
+	s := ti.shared
+	s.sync()
+	hits, n, np, nt, ns, totalBytes, tooLarge := s.collectMetaHits()
+	if tooLarge {
+		entries := a.AppendMetaEntriesScratch()
+		if len(entries) == 0 {
+			return ctx, false
+		}
+		return metainfo.SetServerMetaInfoFromEntries(ctx, entries), true
+	}
+	if n == 0 {
+		return ctx, false
+	}
+	outCtx, sink, ok := metainfo.PrepareServerMeta(ctx, np, nt, ns)
+	const (
+		metaSlabSize    = 32 << 10
+		metaSlabMaxItem = 8 << 10
+	)
+	need := totalBytes
+	reserveTail := s.ownedArena == nil
+	if reserveTail {
+		need += 256
+	}
+	var buf []byte
+	if need <= metaSlabMaxItem {
+		if len(s.metaSlab) < need {
+			s.metaSlab = make([]byte, metaSlabSize)
+		}
+		buf = s.metaSlab[:totalBytes:need]
+		s.metaSlab = s.metaSlab[need:]
+	} else {
+		buf = make([]byte, totalBytes, need)
+	}
+	if wireHeaderDiagEnabled {
+		wireHeaderStats.wireOwnedBytes.Add(uint64(totalBytes))
+	}
+	data := s.block.data
+	pos := 0
+	for i := 0; i < n; i++ {
+		h := &hits[i]
+		keyLen := int(h.keyLen)
+		valLen := int(h.valLen)
+		if h.gap <= 2 {
+			gap := int(h.gap)
+			span := keyLen + gap + valLen
+			copy(buf[pos:pos+span], data[h.keyOff:h.keyOff+uint32(span)])
+			pos += span
+		} else {
+			copy(buf[pos:pos+keyLen], data[h.keyOff:h.keyOff+uint32(keyLen)])
+			pos += keyLen
+			copy(buf[pos:pos+valLen], data[h.valOff:h.valOff+uint32(valLen)])
+			pos += valLen
+		}
+	}
+	arena := unsafe.String(&buf[0], len(buf))
+	if ok {
+		if reserveTail {
+			s.ownedArena = buf[totalBytes : totalBytes : totalBytes+256]
+		}
+		pi, tiIdx, si := 0, 0, 0
+		pos = 0
+		for i := 0; i < n; i++ {
+			h := &hits[i]
+			keyLen := int(h.keyLen)
+			valLen := int(h.valLen)
+			keyAt := pos
+			var valAt int
+			if h.gap <= 2 {
+				valAt = pos + keyLen + int(h.gap)
+				pos = valAt + valLen
+			} else {
+				pos += keyLen
+				valAt = pos
+				pos += valLen
+			}
+			key := arena[keyAt : keyAt+keyLen]
+			val := arena[valAt : valAt+valLen]
+			switch h.category {
+			case metainfo.CategoryPersistent:
+				sink.SetPersistent(pi, key, val)
+				pi++
+			case metainfo.CategoryTransient:
+				sink.SetTransient(tiIdx, key, val)
+				tiIdx++
+			case metainfo.CategoryStale:
+				sink.SetStale(si, key, val)
+				si++
+			}
+		}
+		return outCtx, true
+	}
+	// Slow path: an existing non-empty node or backward store needs the
+	// generic merge. Reuse the copied arena to fill s.metaEntries without
+	// scanning the block again.
+	if cap(s.metaEntries) < n {
+		s.metaEntries = make([]metainfo.Entry, n)
+	} else {
+		if len(s.metaEntries) > n {
+			for i := n; i < len(s.metaEntries); i++ {
+				s.metaEntries[i] = metainfo.Entry{}
+			}
+		}
+		s.metaEntries = s.metaEntries[:n]
+	}
+	entries := s.metaEntries
+	pos = 0
+	for i := 0; i < n; i++ {
+		h := &hits[i]
+		keyLen := int(h.keyLen)
+		valLen := int(h.valLen)
+		keyAt := pos
+		var valAt int
+		if h.gap <= 2 {
+			valAt = pos + keyLen + int(h.gap)
+			pos = valAt + valLen
+		} else {
+			pos += keyLen
+			valAt = pos
+			pos += valLen
+		}
+		entries[i] = metainfo.Entry{
+			Key:      arena[keyAt : keyAt+keyLen],
+			Value:    arena[valAt : valAt+valLen],
+			Category: h.category,
+		}
+	}
+	return metainfo.SetServerMetaInfoFromEntries(ctx, entries), true
 }
 
 func (a HeaderAccess) appendMetaEntries(dst []metainfo.Entry, clone bool) []metainfo.Entry {
@@ -668,119 +1005,10 @@ func (a HeaderAccess) appendMetaEntries(dst []metainfo.Entry, clone bool) []meta
 		return dst
 	}
 
-	// Clone path: first collect the matching entries and their exact payload
-	// size into the retained pointer-free scratch slice, then copy only the
-	// stripped key and value into one arena chunk. The category prefix is never
-	// copied.
-	if cap(s.metaHits) < 128 {
-		s.metaHits = make([]metaHit, 0, 128)
-	}
-	hits := s.metaHits[:0]
-	var overflow []metaHit
-	totalBytes := 0
-	tooLarge := false
-	if b.count <= 64 && !b.metaMaskValid && !b.metaMaskExtValid {
-		b.metaMask = 0
-		for i := 0; i < b.count; i++ {
-			e := s.entry(i)
-			if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
-				continue
-			}
-			if _, _, ok := metaKeyCategory(s.span(e[8:])); ok {
-				b.metaMask |= 1 << uint(i)
-			}
-		}
-		b.metaMaskValid = true
-		b.metaMaskCount = b.count
-	}
-	if b.count <= 256 && (b.metaMaskValid || b.metaMaskExtValid) {
-		for word := 0; word < 4 && !tooLarge; word++ {
-			mask := b.metaMaskWord(word)
-			for mask != 0 {
-				bit := bits.TrailingZeros64(mask)
-				mask &= mask - 1
-				i := word*64 + bit
-				if i >= b.count {
-					continue
-				}
-				e := s.entry(i)
-				if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
-					continue
-				}
-				key := s.span(e[8:])
-				category, prefix, ok := metaKeyCategory(key)
-				if !ok {
-					continue
-				}
-				keySize := binary.LittleEndian.Uint32(e[12:])
-				valSize := binary.LittleEndian.Uint32(e[20:])
-				if valSize == 0 || keySize <= uint32(prefix) {
-					continue
-				}
-				keyLen := keySize - uint32(prefix)
-				if keyLen > 0xffff || valSize > 0xffff {
-					tooLarge = true
-					break
-				}
-				totalBytes += int(keyLen) + int(valSize)
-				h := metaHit{
-					keyOff:   binary.LittleEndian.Uint32(e[8:]) + uint32(prefix),
-					valOff:   binary.LittleEndian.Uint32(e[16:]),
-					keyLen:   uint16(keyLen),
-					valLen:   uint16(valSize),
-					category: category,
-				}
-				if overflow != nil {
-					overflow = append(overflow, h)
-				} else if len(hits) < cap(hits) {
-					hits = append(hits, h)
-				} else {
-					overflow = make([]metaHit, 0, len(hits)+1)
-					overflow = append(overflow, hits...)
-					overflow = append(overflow, h)
-				}
-			}
-		}
-	} else {
-		for i := 0; i < b.count && !tooLarge; i++ {
-			e := s.entry(i)
-			if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
-				continue
-			}
-			key := s.span(e[8:])
-			category, prefix, ok := metaKeyCategory(key)
-			if !ok {
-				continue
-			}
-			keySize := binary.LittleEndian.Uint32(e[12:])
-			valSize := binary.LittleEndian.Uint32(e[20:])
-			if valSize == 0 || keySize <= uint32(prefix) {
-				continue
-			}
-			keyLen := keySize - uint32(prefix)
-			if keyLen > 0xffff || valSize > 0xffff {
-				tooLarge = true
-				break
-			}
-			totalBytes += int(keyLen) + int(valSize)
-			h := metaHit{
-				keyOff:   binary.LittleEndian.Uint32(e[8:]) + uint32(prefix),
-				valOff:   binary.LittleEndian.Uint32(e[16:]),
-				keyLen:   uint16(keyLen),
-				valLen:   uint16(valSize),
-				category: category,
-			}
-			if overflow != nil {
-				overflow = append(overflow, h)
-			} else if len(hits) < cap(hits) {
-				hits = append(hits, h)
-			} else {
-				overflow = make([]metaHit, 0, len(hits)+1)
-				overflow = append(overflow, hits...)
-				overflow = append(overflow, h)
-			}
-		}
-	}
+	// Clone path: collect matching entries and their exact payload size into
+	// the retained pointer-free scratch table, then copy only the stripped key
+	// and value into one arena chunk. The category prefix is never copied.
+	hits, n, _, _, _, totalBytes, tooLarge := s.collectMetaHits()
 	if tooLarge {
 		// Rare >64 KiB key/value outside the TTHeader block limits: use the
 		// per-entry owning path instead of truncating offsets.
@@ -801,37 +1029,72 @@ func (a HeaderAccess) appendMetaEntries(dst []metainfo.Entry, clone bool) []meta
 		}
 		return dst
 	}
-	if overflow != nil {
-		hits = overflow
-	}
-	if len(hits) == 0 {
+	if n == 0 {
 		return dst
 	}
 	reuseArena := cap(s.ownedArena)-len(s.ownedArena) >= totalBytes
 	var buf []byte
+	arenaBase := 0
 	if reuseArena {
-		buf = s.ownedArena
+		arenaBase = len(s.ownedArena)
+		buf = s.ownedArena[:arenaBase+totalBytes]
+		s.ownedArena = buf
 	} else {
 		// Never fill the shared arena: a full chunk makes the next owned()
 		// read double it into a mostly unused buffer.
-		buf = make([]byte, 0, totalBytes)
+		buf = make([]byte, totalBytes)
 	}
-	wireHeaderStats.wireOwnedBytes.Add(uint64(totalBytes))
+	if wireHeaderDiagEnabled {
+		wireHeaderStats.wireOwnedBytes.Add(uint64(totalBytes))
+	}
 	data := s.block.data
-	for _, h := range hits {
+	pos := 0
+	for i := 0; i < n; i++ {
+		h := &hits[i]
 		keyLen := int(h.keyLen)
 		valLen := int(h.valLen)
-		start := len(buf)
-		buf = append(buf, data[h.keyOff:h.keyOff+uint32(keyLen)]...)
-		buf = append(buf, data[h.valOff:h.valOff+uint32(valLen)]...)
-		dst = append(dst, metainfo.Entry{
-			Key:      view(buf[start : start+keyLen]),
-			Value:    view(buf[start+keyLen : start+keyLen+valLen]),
-			Category: h.category,
-		})
+		if h.gap <= 2 {
+			gap := int(h.gap)
+			span := keyLen + gap + valLen
+			copy(buf[arenaBase+pos:arenaBase+pos+span], data[h.keyOff:h.keyOff+uint32(span)])
+			pos += span
+		} else {
+			copy(buf[arenaBase+pos:arenaBase+pos+keyLen], data[h.keyOff:h.keyOff+uint32(keyLen)])
+			pos += keyLen
+			copy(buf[arenaBase+pos:arenaBase+pos+valLen], data[h.valOff:h.valOff+uint32(valLen)])
+			pos += valLen
+		}
 	}
-	if reuseArena {
-		s.ownedArena = buf
+	baseIdx := len(dst)
+	if cap(dst)-baseIdx < n {
+		grown := make([]metainfo.Entry, baseIdx+n)
+		copy(grown, dst)
+		dst = grown
+	} else {
+		dst = dst[:baseIdx+n]
+	}
+	out := dst[baseIdx : baseIdx+n]
+	arena := unsafe.String(&buf[arenaBase], totalBytes)
+	pos = 0
+	for i := 0; i < n; i++ {
+		h := &hits[i]
+		keyLen := int(h.keyLen)
+		valLen := int(h.valLen)
+		keyAt := pos
+		var valAt int
+		if h.gap <= 2 {
+			valAt = pos + keyLen + int(h.gap)
+			pos = valAt + valLen
+		} else {
+			pos += keyLen
+			valAt = pos
+			pos += valLen
+		}
+		out[i] = metainfo.Entry{
+			Key:      arena[keyAt : keyAt+keyLen],
+			Value:    arena[valAt : valAt+valLen],
+			Category: h.category,
+		}
 	}
 	return dst
 }
