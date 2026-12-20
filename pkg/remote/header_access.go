@@ -827,11 +827,24 @@ func (a HeaderAccess) ReadServerMetaInfo(ctx context.Context) (context.Context, 
 		return ctx, false
 	}
 	outCtx, sink, ok := metainfo.PrepareServerMeta(ctx, np, nt, ns)
+	const (
+		metaSlabSize    = 32 << 10
+		metaSlabMaxItem = 8 << 10
+	)
+	need := totalBytes
+	reserveTail := s.ownedArena == nil
+	if reserveTail {
+		need += 256
+	}
 	var buf []byte
-	if s.ownedArena == nil {
-		buf = make([]byte, totalBytes, totalBytes+256)
+	if need <= metaSlabMaxItem {
+		if len(s.metaSlab) < need {
+			s.metaSlab = make([]byte, metaSlabSize)
+		}
+		buf = s.metaSlab[:totalBytes:need]
+		s.metaSlab = s.metaSlab[need:]
 	} else {
-		buf = make([]byte, totalBytes)
+		buf = make([]byte, totalBytes, need)
 	}
 	if wireHeaderDiagEnabled {
 		wireHeaderStats.wireOwnedBytes.Add(uint64(totalBytes))
@@ -856,7 +869,7 @@ func (a HeaderAccess) ReadServerMetaInfo(ctx context.Context) (context.Context, 
 	}
 	arena := unsafe.String(&buf[0], len(buf))
 	if ok {
-		if s.ownedArena == nil {
+		if reserveTail {
 			s.ownedArena = buf[totalBytes : totalBytes : totalBytes+256]
 		}
 		pi, tiIdx, si := 0, 0, 0

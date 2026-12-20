@@ -49,7 +49,7 @@ require (
 	golang.org/x/text v0.14.0 // indirect
 )
 
-replace github.com/bytedance/gopkg => github.com/junliurs/bytedance-gopkg v0.0.0-20261220082359-197e7c1f1de0
+replace github.com/bytedance/gopkg => github.com/junliurs/bytedance-gopkg v0.0.0-20261220094238-d926b5fa5efa
 
 replace github.com/cloudwego/gopkg => github.com/junliurs/cloudwego-gopkg v0.0.0-20261219142419-054938274b44
 

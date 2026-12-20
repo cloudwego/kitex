@@ -79,6 +79,8 @@ github.com/junliurs/bytedance-gopkg v0.0.0-20261219142446-53e967ec3eaf h1:bG0zcs
 github.com/junliurs/bytedance-gopkg v0.0.0-20261219142446-53e967ec3eaf/go.mod h1:v1zWfPm21Fb+OsyXN2VAHdL6TBb2L88anLQgdyje6R4=
 github.com/junliurs/bytedance-gopkg v0.0.0-20261220082359-197e7c1f1de0 h1:mOpSLER4M7Qk6qUHaPg8jGY4imwzQKCMbC4g+oRt+kc=
 github.com/junliurs/bytedance-gopkg v0.0.0-20261220082359-197e7c1f1de0/go.mod h1:v1zWfPm21Fb+OsyXN2VAHdL6TBb2L88anLQgdyje6R4=
+github.com/junliurs/bytedance-gopkg v0.0.0-20261220094238-d926b5fa5efa h1:orJ1cj6aq6c2vmQ5TxRUXaxz+xbED9pkGq83D2pia9M=
+github.com/junliurs/bytedance-gopkg v0.0.0-20261220094238-d926b5fa5efa/go.mod h1:v1zWfPm21Fb+OsyXN2VAHdL6TBb2L88anLQgdyje6R4=
 github.com/junliurs/cloudwego-gopkg v0.0.0-20261218082809-b4284d5b769e h1:H3mMoJoA+hkw+MVq+GF/SmYCKWmieXfanEt67UKX6uU=
 github.com/junliurs/cloudwego-gopkg v0.0.0-20261218082809-b4284d5b769e/go.mod h1:TT9yzxIMKXmPmcUekuOYz49tvFz5fnKrp+sRZR8Uot4=
 github.com/junliurs/cloudwego-gopkg v0.0.0-20261219142419-054938274b44 h1:HnQIk13AQocTwuO0w3b67bh3VfT2n1+NABnHtxodaLs=

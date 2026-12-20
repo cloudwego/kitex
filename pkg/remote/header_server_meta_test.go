@@ -151,3 +151,108 @@ func TestReadServerMetaInfoManyEntries(t *testing.T) {
 		t.Fatalf("sia_079 = %q, %v", v, ok)
 	}
 }
+
+func TestReadServerMetaInfoSlabImmutabilityAndTailCap(t *testing.T) {
+	ti := newTransInfo().(*transInfo)
+	h := enableShared(ti, false)
+	const cycles = 60
+	ctxs := make([]context.Context, 0, cycles)
+	wants := make([]string, 0, cycles)
+	for c := 0; c < cycles; c++ {
+		ti.shared.reset()
+		strs := make(map[string]string, 40)
+		for i := 0; i < 40; i++ {
+			strs[fmt.Sprintf("%sk_%02d", metainfo.PrefixPersistent, i)] = fmt.Sprintf("cycle_%02d_val_%02d_padding_bytes", c, i)
+		}
+		var wire []byte
+		out := bufiox.NewBytesWriter(&wire)
+		field, err := ttheader.Encode(context.Background(), ttheader.EncodeParam{
+			ProtocolID: ttheader.ProtocolIDThriftBinary,
+			StrInfo:    strs,
+			IntInfo:    map[uint16]string{3: fmt.Sprintf("caller_%02d", c)},
+		}, out)
+		if err != nil {
+			t.Fatalf("cycle %d encode: %v", c, err)
+		}
+		if err = out.Flush(); err != nil {
+			t.Fatalf("cycle %d flush: %v", c, err)
+		}
+		binary.BigEndian.PutUint32(field, uint32(len(wire)-4))
+		r := testBlockReader{bufiox.NewBytesReader(wire)}
+		if _, err := h.DecodeTTHeader(context.Background(), r); err != nil {
+			t.Fatalf("cycle %d decode: %v", c, err)
+		}
+		r.Release(nil)
+
+		gotCtx, ok := h.ReadServerMetaInfo(context.Background())
+		if !ok {
+			t.Fatalf("cycle %d ReadServerMetaInfo returned false", c)
+		}
+		if gotCap := cap(ti.shared.ownedArena); gotCap > 256 {
+			t.Fatalf("cycle %d cap(ownedArena) = %d, want <= 256", c, gotCap)
+		}
+		caller, vok := h.IntValue(3)
+		wantCaller := fmt.Sprintf("caller_%02d", c)
+		if !vok || caller != wantCaller {
+			t.Fatalf("cycle %d IntValue(3) = %q, %v want %q", c, caller, vok, wantCaller)
+		}
+		ctxs = append(ctxs, gotCtx)
+		wants = append(wants, fmt.Sprintf("cycle_%02d_val_39_padding_bytes", c))
+	}
+	for c := 0; c < cycles; c++ {
+		if v, ok := metainfo.GetPersistentValue(ctxs[c], "k_39"); !ok || v != wants[c] {
+			t.Fatalf("cycle %d k_39 mutated to %q, %v want %q", c, v, ok, wants[c])
+		}
+	}
+}
+
+var benchServerMetaSink context.Context
+
+func BenchmarkReadServerMetaInfo_80Headers(b *testing.B) {
+	strs := make(map[string]string, 80)
+	for i := 0; i < 80; i++ {
+		strs[fmt.Sprintf("%ssia_%03d", metainfo.PrefixPersistent, i)] = fmt.Sprintf("val-%03d", i)
+	}
+	var wire []byte
+	out := bufiox.NewBytesWriter(&wire)
+	field, err := ttheader.Encode(context.Background(), ttheader.EncodeParam{
+		ProtocolID: ttheader.ProtocolIDThriftBinary,
+		StrInfo:    strs,
+	}, out)
+	if err != nil {
+		b.Fatalf("encode: %v", err)
+	}
+	if err = out.Flush(); err != nil {
+		b.Fatalf("flush: %v", err)
+	}
+	binary.BigEndian.PutUint32(field, uint32(len(wire)-4))
+
+	ti := newTransInfo().(*transInfo)
+	h := enableShared(ti, false)
+	r := testBlockReader{bufiox.NewBytesReader(wire)}
+	if _, err := h.DecodeTTHeader(context.Background(), r); err != nil {
+		b.Fatalf("decode: %v", err)
+	}
+	r.Release(nil)
+	native := append([]byte(nil), ti.shared.block.data...)
+	sk := ti.shared.block.shortKeys
+	mm := ti.shared.block.metaMask
+	mme := ti.shared.block.metaMaskExt
+	mmv := ti.shared.block.metaMaskValid
+	mmev := ti.shared.block.metaMaskExtValid
+	base := context.Background()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ti.shared.reset()
+		if !ti.shared.bindNative(native, len(native), sk, mm, mme, mmv, mmev, -1, false) {
+			b.Fatal("bindNative failed")
+		}
+		ctx, ok := h.ReadServerMetaInfo(base)
+		if !ok {
+			b.Fatal("ReadServerMetaInfo failed")
+		}
+		benchServerMetaSink = ctx
+	}
+}
