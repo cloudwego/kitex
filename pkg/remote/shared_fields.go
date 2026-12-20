@@ -221,7 +221,9 @@ func (s *sharedFields) owned(p []byte) string {
 	}
 	start := len(s.ownedArena)
 	s.ownedArena = append(s.ownedArena, data[offset:offset+size]...)
-	wireHeaderStats.wireOwnedBytes.Add(uint64(size))
+	if wireHeaderDiagEnabled {
+		wireHeaderStats.wireOwnedBytes.Add(uint64(size))
+	}
 	return unsafe.String(&s.ownedArena[start], size)
 }
 

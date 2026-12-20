@@ -12,6 +12,9 @@ import (
 // scan returns the same entries as the cloning scan, allocates nothing for a
 // pre-sized destination, and never materializes the whole wire section.
 func TestAppendMetaEntriesBorrowedSkipsWireCopy(t *testing.T) {
+	oldDiag := wireHeaderDiagEnabled
+	wireHeaderDiagEnabled = true
+	defer func() { wireHeaderDiagEnabled = oldDiag }()
 	ti := newTransInfo().(*transInfo)
 	h := enableShared(ti, false)
 	wire := benchMetaWire(&testing.B{})

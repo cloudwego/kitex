@@ -16,6 +16,9 @@ import (
 // not materialize the whole-section wireOwned copy, and the owning accessors
 // must still do so (that copy is what the borrowed path avoids).
 func TestBorrowedBasicInfoSkipsWholeWireCopy(t *testing.T) {
+	oldDiag := wireHeaderDiagEnabled
+	wireHeaderDiagEnabled = true
+	defer func() { wireHeaderDiagEnabled = oldDiag }()
 	ti := newTransInfo().(*transInfo)
 	h := enableShared(ti, false)
 	ints := map[uint16]string{

@@ -15,11 +15,7 @@ import (
 // entry this scan did not see. The returned context may outlive the message, so
 // the keys and values must be owned rather than borrowing the reusable block.
 func readMetaInfoDirect(ctx context.Context, h remote.HeaderAccess) (context.Context, bool) {
-	entries := h.AppendMetaEntriesScratch()
-	if len(entries) == 0 {
-		return ctx, false
-	}
-	return metainfo.SetServerMetaInfoFromEntries(ctx, entries), true
+	return h.ReadServerMetaInfo(ctx)
 }
 
 func mergeMetaString(msg remote.Message, kvs map[string]string) {
