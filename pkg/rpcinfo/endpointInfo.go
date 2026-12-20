@@ -118,8 +118,10 @@ func (ei *endpointInfo) ResetFromBasicInfo(bi *EndpointBasicInfo) {
 	ei.serviceName = bi.ServiceName
 	ei.method = bi.Method
 	ei.address = nil
-	for k := range ei.tags {
-		delete(ei.tags, k)
+	if len(ei.tags) > 0 {
+		for k := range ei.tags {
+			delete(ei.tags, k)
+		}
 	}
 	if ei.tags == nil && len(bi.Tags) > 0 {
 		ei.tags = make(map[string]string, len(bi.Tags))
@@ -133,8 +135,10 @@ func (ei *endpointInfo) zero() {
 	ei.serviceName = ""
 	ei.method = ""
 	ei.address = nil
-	for k := range ei.tags {
-		delete(ei.tags, k)
+	if len(ei.tags) > 0 {
+		for k := range ei.tags {
+			delete(ei.tags, k)
+		}
 	}
 }
 

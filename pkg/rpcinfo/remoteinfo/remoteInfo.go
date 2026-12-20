@@ -186,11 +186,15 @@ func (ri *remoteInfo) zero() {
 	ri.serviceName = ""
 	ri.method = ""
 	ri.instance = nil
-	for k := range ri.tags {
-		delete(ri.tags, k)
+	if len(ri.tags) > 0 {
+		for k := range ri.tags {
+			delete(ri.tags, k)
+		}
 	}
-	for k := range ri.tagLocks {
-		delete(ri.tagLocks, k)
+	if len(ri.tagLocks) > 0 {
+		for k := range ri.tagLocks {
+			delete(ri.tagLocks, k)
+		}
 	}
 }
 

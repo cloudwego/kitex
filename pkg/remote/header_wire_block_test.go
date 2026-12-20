@@ -174,7 +174,7 @@ func TestTTHeaderDecodeToBlockEquivalence(t *testing.T) {
 	first, second := "wire-collision-0", ""
 	for i := 1; second == ""; i++ {
 		key := fmt.Sprintf("wire-collision-%d", i)
-		if headerStrHash(first)&(wireBlockSlots-1) == headerStrHash(key)&(wireBlockSlots-1) {
+		if headerStrHash(first)&(wireBlockStrSlots-1) == headerStrHash(key)&(wireBlockStrSlots-1) {
 			second = key
 		}
 	}
@@ -269,10 +269,10 @@ func TestTTHeaderWireBlockAdmission(t *testing.T) {
 		t.Fatal("overwrote initialized header")
 	}
 	ti.shared.reset()
-	if ti.DecodeHeaderBlock(testWireInfo(63), 2) || ti.shared.block.used {
+	if ti.DecodeHeaderBlock(testWireInfo(wireBlockMaxPairs-3), 2) || ti.shared.block.used {
 		t.Fatal("partial header after count fallback")
 	}
-	if ti.DecodeHeaderBlock(testWireInfo(100), 2) || ti.shared.block.used {
+	if ti.DecodeHeaderBlock(testWireInfo(250), 2) || ti.shared.block.used {
 		t.Fatal("partial header after size fallback")
 	}
 	h.SetNativeMetadata(1, "prior")
@@ -377,7 +377,93 @@ func BenchmarkTTHeaderWireBlock(b *testing.B) {
 }
 
 // wireInfoWithPadding builds one string group whose last value is padded, so
-// the caller can hit the exact 8 KiB fast-path limit.
+// testWireInfoCompact builds a large header with short keys/values so the
+// 80/200/256-pair cases stay inside the 16 KiB wire-block limit.
+func testWireInfoCompact(intCount, strCount int) []byte {
+	info := []byte{byte(ttheader.ProtocolIDThriftBinary), 0, byte(ttheader.InfoIDIntKeyValue)}
+	info = binary.BigEndian.AppendUint16(info, uint16(intCount))
+	fixed := []uint16{3, 4, 5, 6, 7, 8, 9, 10, 11, 14, 16, 19, 25, 40}
+	for i := 0; i < intCount; i++ {
+		id := uint16(40 + i)
+		if i < len(fixed) {
+			id = fixed[i]
+		}
+		value := fmt.Sprintf("i%02d", i)
+		if i == intCount-2 {
+			id, value = 9, "first-method"
+		}
+		if i == intCount-1 {
+			id, value = 9, "GetImpr"
+		}
+		info = appendWireString(binary.BigEndian.AppendUint16(info, id), value)
+	}
+	info = append(info, byte(ttheader.InfoIDKeyValue))
+	info = binary.BigEndian.AppendUint16(info, uint16(strCount))
+	for i := 0; i < strCount; i++ {
+		key := fmt.Sprintf("k%03d", i)
+		value := fmt.Sprintf("v%03d", i)
+		if i == strCount-2 {
+			key, value = "dup", "first"
+		}
+		if i == strCount-1 {
+			key, value = "dup", "last"
+		}
+		info = appendWireString(appendWireString(info, key), value)
+	}
+	return info
+}
+
+func TestTTHeaderWireBlockLargePairCounts(t *testing.T) {
+	compare := func(t *testing.T, frame []byte, response bool) wireObservation {
+		t.Helper()
+		want := observeWireDecode(t, frame, false, response, nil)
+		got := observeWireDecode(t, frame, true, response, nil)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("different observations for %d bytes", len(frame))
+		}
+		return got
+	}
+	for _, tc := range []struct {
+		name     string
+		ints     int
+		strs     int
+		accepted bool
+	}{
+		{"80-pairs", 15, 65, true},
+		{"200-pairs", 15, 185, true},
+		{"256-pairs", 15, 241, true},
+		{"257-pairs", 15, 242, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := testWireInfoCompact(tc.ints, tc.strs)
+			if len(info) > wireBlockMaxInfo {
+				t.Fatalf("info = %d bytes, exceeds limit %d", len(info), wireBlockMaxInfo)
+			}
+			ti := newTransInfo().(*transInfo)
+			h := enableShared(ti, false)
+			if ok := ti.DecodeHeaderBlock(info, 2); ok != tc.accepted {
+				t.Fatalf("DecodeHeaderBlock = %v, want %v", ok, tc.accepted)
+			}
+			if tc.accepted {
+				if got := h.String("dup"); got != "last" {
+					t.Fatalf("dup = %q, want last", got)
+				}
+				if got, ok := h.IntValue(9); !ok || got != "GetImpr" {
+					t.Fatalf("int 9 = %q, %v", got, ok)
+				}
+				if ti.shared.block.count != tc.ints+tc.strs-3 {
+					t.Fatalf("entry count = %d, want %d", ti.shared.block.count, tc.ints+tc.strs-3)
+				}
+				ti.shared.reset()
+			}
+			compare(t, testWireFrame(info), false)
+			compare(t, testWireFrame(info), true)
+		})
+	}
+}
+
+// wireInfoWithPadding builds one string group whose last value is padded, so
+// the caller can hit the exact 16 KiB fast-path limit.
 func wireInfoWithPadding(pairs, pad int) []byte {
 	info := []byte{byte(ttheader.ProtocolIDThriftBinary), 0, byte(ttheader.InfoIDKeyValue)}
 	info = binary.BigEndian.AppendUint16(info, uint16(pairs))
@@ -403,7 +489,7 @@ func TestTTHeaderWireBlockSizeBoundary(t *testing.T) {
 	if len(exact) != limit {
 		t.Fatalf("exact info = %d bytes, want %d", len(exact), limit)
 	}
-	// Exactly 8 KiB stays on the bounded block decoder; one byte more takes
+	// Exactly 16 KiB stays on the bounded block decoder; one byte more takes
 	// the generic decoder. Both must produce the same headers.
 	compare := func(frame []byte, response bool) {
 		t.Helper()

@@ -15,8 +15,7 @@ import (
 // entry this scan did not see. The returned context may outlive the message, so
 // the keys and values must be owned rather than borrowing the reusable block.
 func readMetaInfoDirect(ctx context.Context, h remote.HeaderAccess) (context.Context, bool) {
-	var small [64]metainfo.Entry
-	entries := h.AppendMetaEntries(small[:0])
+	entries := h.AppendMetaEntriesScratch()
 	if len(entries) == 0 {
 		return ctx, false
 	}

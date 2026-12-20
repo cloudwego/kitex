@@ -22,7 +22,6 @@ import (
 	"context"
 	"errors"
 	"net"
-	"runtime"
 	"runtime/debug"
 	"sync"
 	"syscall"
@@ -85,13 +84,6 @@ func (ts *transServer) BootstrapServer(ln net.Listener) (err error) {
 		netpoll.WithIdleTimeout(ts.opt.MaxConnectionIdleTime),
 		netpoll.WithReadTimeout(ts.opt.ReadWriteTimeout),
 	}
-	// Unary lifecycle traffic uses the TTHeader frame admission, adaptive
-	// readers and light-frame handoff from the baseline netpoll. Without the
-	// lifecycle the listener keeps the ordinary netpoll path.
-	if runtime.GOOS == "linux" && ts.opt.UnaryLifecycle != nil {
-		opts = append(opts, netpoll.WithAdaptiveTTHeader())
-	}
-
 	ts.Lock()
 	opts = append(opts, netpoll.WithOnPrepare(ts.onConnActive))
 	ts.evl, err = netpoll.NewEventLoop(ts.onConnRead, opts...)

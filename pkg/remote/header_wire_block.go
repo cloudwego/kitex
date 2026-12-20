@@ -11,9 +11,13 @@ import (
 var wireHeaderSeed = maphash.MakeSeed()
 
 const (
-	wireBlockMaxPairs = 64
-	wireBlockMaxInfo  = 8 << 10
-	wireBlockSlots    = 2 * wireBlockMaxPairs
+	wireBlockMaxPairs = 256
+	wireBlockMaxInfo  = 16 << 10
+	// String keys get a 512-slot table (at most 256 pairs, 50% load).
+	// Dynamic integer IDs (id >= headerBlockIntSlots) are bounded to 64
+	// slots so the stack frame does not double the integer table.
+	wireBlockStrSlots = 512
+	wireBlockIntSlots = 64
 )
 
 // Each position is relative to info. Offsets written into the final directory
@@ -27,8 +31,8 @@ type wireHeaderDecoder struct {
 	pos    int
 	pairs  int
 
-	strings   [wireBlockSlots]uint16
-	ints      [wireBlockSlots]uint16
+	strings   [wireBlockStrSlots]uint16
+	ints      [wireBlockIntSlots]uint16
 	shortKeys uint64
 }
 
@@ -103,6 +107,9 @@ func (ti *transInfo) DecodeHeaderBlock(info []byte, fieldsAt int) bool {
 	}
 	b.seal()
 	b.shortKeys, b.shortKeysKnown = d.shortKeys, true
+	b.metaMaskValid = b.count <= 64
+	b.metaMaskExtValid = b.count <= 256
+	b.metaMaskCount = b.count
 	if wireHeaderDiagEnabled {
 		recordWireHeader(d.pairs, false)
 	}
@@ -183,9 +190,14 @@ func (d *wireHeaderDecoder) addInt() bool {
 	var dynamic *uint16
 	if id >= headerBlockIntSlots {
 		fixed = -1
-		index := int(id) & (wireBlockSlots - 1)
+		index := int(id) & (wireBlockIntSlots - 1)
+		probes := 0
 		for d.ints[index] != 0 && binary.LittleEndian.Uint16(d.fields.entry(int(d.ints[index]) - 1)[2:]) != id {
-			index = (index + 1) & (wireBlockSlots - 1)
+			probes++
+			if probes >= wireBlockIntSlots {
+				return false
+			}
+			index = (index + 1) & (wireBlockIntSlots - 1)
 		}
 		dynamic = &d.ints[index]
 	}
@@ -194,7 +206,7 @@ func (d *wireHeaderDecoder) addInt() bool {
 		metadata = headerMetadataSlot[id]
 	}
 	_, intKind := d.fields.kinds()
-	d.store(intKind, id, fixed, dynamic, wireSpan{}, value, metadata, false)
+	d.store(intKind, id, fixed, dynamic, wireSpan{}, value, metadata, false, false)
 	return true
 }
 
@@ -220,9 +232,9 @@ func (d *wireHeaderDecoder) addString(implicitACL bool) bool {
 	var dynamic *uint16
 	if fixed < 0 {
 		hash := uint32(maphash.String(wireHeaderSeed, key))
-		index := int(hash & (wireBlockSlots - 1))
+		index := int(hash & (wireBlockStrSlots - 1))
 		for d.strings[index] != 0 && d.fields.span(d.fields.entry(int(d.strings[index]) - 1)[8:]) != key {
-			index = (index + 1) & (wireBlockSlots - 1)
+			index = (index + 1) & (wireBlockStrSlots - 1)
 		}
 		dynamic = &d.strings[index]
 	}
@@ -236,14 +248,15 @@ func (d *wireHeaderDecoder) addString(implicitACL bool) bool {
 		}
 	}
 	strKind, _ := d.fields.kinds()
-	d.store(strKind, 0, fixed, dynamic, keySpan, value, metadata, implicitACL)
+	_, _, isMeta := metaKeyCategory(key)
+	d.store(strKind, 0, fixed, dynamic, keySpan, value, metadata, implicitACL, isMeta)
 	return true
 }
 
 // fixed identifies a v3 ABI slot. Other keys use a decode-local slot pointing
 // to the first occurrence. The caller reserved directory and implicit-key space
 // for the entire group, so storing a record cannot relocate the block.
-func (d *wireHeaderDecoder) store(kind, id uint16, fixed int, dynamic *uint16, key, value wireSpan, metadata uint8, implicitACL bool) {
+func (d *wireHeaderDecoder) store(kind, id uint16, fixed int, dynamic *uint16, key, value wireSpan, metadata uint8, implicitACL, isMeta bool) {
 	b := &d.fields.block
 	var slot []byte
 	var ordinal uint16
@@ -271,6 +284,9 @@ func (d *wireHeaderDecoder) store(kind, id uint16, fixed int, dynamic *uint16, k
 			binary.LittleEndian.PutUint16(slot, ordinal)
 		} else {
 			*dynamic = ordinal
+		}
+		if isMeta && b.count <= 256 {
+			b.setMetaMaskBit(b.count - 1)
 		}
 	}
 	entry := d.fields.entry(int(ordinal) - 1)

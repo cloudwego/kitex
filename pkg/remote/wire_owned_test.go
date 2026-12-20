@@ -10,8 +10,8 @@ import (
 )
 
 // TestWireOwnedMetaEntriesNoClone decodes a 50-entry PT_/TT_ block and checks
-// that AppendMetaEntries returns wire-owned substrings instead of cloning each
-// key and value.
+// that AppendMetaEntries copies all entries into at most one arena chunk
+// instead of cloning each key and value individually.
 func TestWireOwnedMetaEntriesNoClone(t *testing.T) {
 	ti := newTransInfo().(*transInfo)
 	h := enableShared(ti, false)
@@ -27,8 +27,8 @@ func TestWireOwnedMetaEntriesNoClone(t *testing.T) {
 	allocs := testing.AllocsPerRun(100, func() {
 		dst = h.AppendMetaEntries(dst[:0])
 	})
-	if allocs != 0 {
-		t.Fatalf("AppendMetaEntries allocs = %v, want 0 (wire-owned strings)", allocs)
+	if allocs > 1 {
+		t.Fatalf("AppendMetaEntries allocs = %v, want <= 1 (one arena chunk)", allocs)
 	}
 	if len(dst) != 49 {
 		t.Fatalf("entries = %d, want 49 (\"sc\" has no metainfo prefix)", len(dst))

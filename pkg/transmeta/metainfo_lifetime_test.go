@@ -59,7 +59,7 @@ func TestMetainfoAppendKeepsExistingBits(t *testing.T) {
 				data, _ := h.NativeBlock()
 				m2, _ := lifetimeReviewMsg()
 				defer remote.RecycleMessage(m2)
-				if !remote.BindFusedRequestBlock(m2, data, 0, 0, 2, true) {
+				if !remote.BindFusedRequestBlock(m2, data, 0, 0, 2, [3]uint64{}, true, false, -1, false) {
 					t.Fatal("bind")
 				}
 				remote.Headers(m2).SetString("another", "123")
