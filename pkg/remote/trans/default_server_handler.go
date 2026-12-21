@@ -384,7 +384,14 @@ func (t *svrTransHandler) OnRead(ctx context.Context, conn net.Conn) (err error)
 				err = call.CompleteServer(ctx, err)
 			}
 		}
-		t.finishTracer(ctx, ri, err, conn, panicErr)
+		// A business failure that already wrote its exception reply (for
+		// example a response FFI Reject) leaves err nil while call.Err is set.
+		// Report it to the tracer without changing CompleteServer's state.
+		tracerErr := err
+		if tracerErr == nil && call != nil && call.Err != nil {
+			tracerErr = call.Err
+		}
+		t.finishTracer(ctx, ri, tracerErr, conn, panicErr)
 		t.finishProfiler(ctx)
 		if call != nil && call.WriteDeferred {
 			// An exception reply can take over the call's response slot.
