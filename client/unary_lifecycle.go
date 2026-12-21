@@ -224,6 +224,16 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 		}
 		return ctx, nil
 	}
+	fallback, _ := kc.opt.RemoteOpt.UnaryLifecycle.(remote.UnaryLifecycleDefaultTimeout)
+	rpcTimeout := func(ri rpcinfo.RPCInfo) time.Duration {
+		configured := ri.Config().RPCTimeout()
+		if configured <= 0 && fallback != nil {
+			if d := fallback.DefaultUnaryRPCTimeout(); d > 0 {
+				return d
+			}
+		}
+		return configured
+	}
 	run := func(ctx context.Context, request, response any) (err error) {
 		call := request.(*remote.UnaryCall)
 		ri := call.Request.RPCInfo()
@@ -265,66 +275,48 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 					return err
 				}
 			}
-			if timeout := ri.Config().RPCTimeout(); timeout > 0 && time.Since(call.Begin) >= timeout {
+			if timeout := rpcTimeout(ri); timeout > 0 && time.Since(call.Begin) >= timeout {
 				call.FailureStage = remote.UnaryFailurePrepare
 				return kerrors.ErrRPCTimeout.WithCause(context.DeadlineExceeded)
 			}
 		}
 		retrier, _ := call.Lifecycle.(remote.UnaryConnectRetrier)
 		for {
+			if retrier != nil {
+				if err = checkUnaryConnect(ctx, call); err != nil {
+					return err
+				}
+			}
 			if call.ShortConnection {
 				cli, err = remotecli.NewClient(ctx, ri, pipe, &shortOpt)
 			} else {
 				cli, err = remotecli.NewClient(ctx, ri, pipe, &fallbackOpt)
 			}
-			if err == nil || retrier == nil {
+			if err == nil {
 				break
 			}
-			retry, delay, finalErr := retrier.RetryConnect(ctx, call, err)
-			if !retry {
-				if finalErr != nil {
-					err = finalErr
-				}
-				break
+			if retrier == nil {
+				return err
 			}
-			// The dial error was consumed by a successful retry decision; the
-			// next loop iteration must dial again instead of treating it as a
-			// terminal failure.
-			err = nil
-			if ctx.Err() != nil {
-				err = ctx.Err()
-				break
+			if err = retryUnaryConnect(ctx, call, retrier, err); err != nil {
+				return err
 			}
-			if delay > 0 {
-				timer := time.NewTimer(delay)
-				select {
-				case <-timer.C:
-				case <-ctx.Done():
-					if !timer.Stop() {
-						select {
-						case <-timer.C:
-						default:
-						}
-					}
-					err = ctx.Err()
-				}
-				if err != nil {
-					break
-				}
-			}
-		}
-		if err != nil {
-			return err
 		}
 		if actx := call.Attempt; actx != nil {
 			// Preparation and dialing may have exhausted the attempt
 			// budget, even when the parent has no cancellation hook.
 			if err = actx.CheckBeforeSend(time.Now()); err != nil {
+				if retrier != nil {
+					resetUnaryConnect(call)
+				}
 				return err
 			}
-			if call.Conn != nil && actx.ParentDone() != nil {
-				// The read timeout covers a local deadline. A parent cancel
-				// must also wake a blocked read without touching a pooled call.
+			// The transport treats a configured zero as no read timeout.
+			// Wake a blocked read on a lifecycle fallback deadline as well
+			// as on parent cancellation, without touching a pooled call.
+			_, hasDeadline := actx.Deadline()
+			defaultDeadline := fallback != nil && hasDeadline && ri.Config().RPCTimeout() <= 0
+			if call.Conn != nil && (actx.ParentDone() != nil || defaultDeadline) {
 				actx.SetCancelConn(call.Conn)
 			}
 		}
@@ -410,12 +402,12 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 			// The workerless path arms the IO deadline after prepare. Arm the
 			// same attempt context before prepare so a context-aware
 			// ClientPrepare is cancelled by the attempt deadline too.
-			timeout := ri.Config().RPCTimeout()
+			timeout := rpcTimeout(ri)
 			if timeout > 0 {
 				timeout -= time.Since(call.Begin)
 				if timeout <= 0 {
 					call.FailureStage = remote.UnaryFailurePrepare
-					return makeTimeoutErr(origCtx, callBegin, ri.Config().RPCTimeout())
+					return makeTimeoutErr(origCtx, callBegin, rpcTimeout(ri))
 				}
 				actx.SetDeadline(timeout)
 				timer.arm(actx)
@@ -430,17 +422,17 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 					// context: 123 (parent cancel) / 124 (parent deadline) /
 					// 103 (RPC budget). A handler's self-made timeout/cancel
 					// with a live parent and unspent budget stays a local 119.
-					return makeTimeoutErr(origCtx, callBegin, ri.Config().RPCTimeout())
+					return makeTimeoutErr(origCtx, callBegin, rpcTimeout(ri))
 				}
 				return err
 			}
 		}
-		timeout := ri.Config().RPCTimeout()
+		timeout := rpcTimeout(ri)
 		if timeout > 0 {
 			timeout -= time.Since(call.Begin)
 			if timeout <= 0 {
 				call.FailureStage = remote.UnaryFailurePrepare
-				return makeTimeoutErr(origCtx, callBegin, ri.Config().RPCTimeout())
+				return makeTimeoutErr(origCtx, callBegin, rpcTimeout(ri))
 			}
 		}
 		handedOff = true
@@ -485,7 +477,7 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 					pref.PreferAttemptError(origCtx, err) {
 					business := false
 					if ddl, ok := origCtx.Deadline(); ok {
-						business = isBusinessTimeout(callBegin, ri.Config().RPCTimeout(), ddl,
+						business = isBusinessTimeout(callBegin, rpcTimeout(ri), ddl,
 							rpctimeout.LoadBusinessTimeoutThreshold())
 					}
 					if !business {
@@ -493,8 +485,86 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 					}
 				}
 			}
-			return makeTimeoutErr(origCtx, callBegin, ri.Config().RPCTimeout())
+			return makeTimeoutErr(origCtx, callBegin, rpcTimeout(ri))
 		}
 		return err
 	}, nil
+}
+
+// A consumed dial no longer describes the terminal outcome. In particular,
+// cancellation during backoff must not report another connect failure or
+// charge the previous dial's timestamps to an endpoint we never contacted.
+func resetUnaryConnect(call *remote.UnaryCall) {
+	call.Conn, call.ConnID, call.Reused = nil, 0, false
+	call.ConnectStart, call.ConnectEnd = time.Time{}, time.Time{}
+	call.FailureStage = remote.UnaryFailurePrepare
+}
+
+func checkUnaryConnect(ctx context.Context, call *remote.UnaryCall) error {
+	err := ctx.Err()
+	if err == nil && call.Attempt != nil {
+		err = call.Attempt.CheckBeforeSend(time.Now())
+	}
+	if err != nil {
+		resetUnaryConnect(call)
+	}
+	return err
+}
+
+func retryUnaryConnect(ctx context.Context, call *remote.UnaryCall, retrier remote.UnaryConnectRetrier, dialErr error) error {
+	// The attempt deadline can race a dial timeout. A request cancellation
+	// must not consume another retry or penalize an endpoint.
+	if err := checkUnaryConnect(ctx, call); err != nil {
+		return err
+	}
+	deferred, _ := retrier.(remote.UnaryDeferredConnectRetrier)
+	var (
+		retry bool
+		delay time.Duration
+		err   error
+	)
+	if deferred != nil {
+		retry, delay, err = deferred.RetryConnectDeferred(ctx, call, dialErr)
+	} else {
+		retry, delay, err = retrier.RetryConnect(ctx, call, dialErr)
+	}
+	if canceled := checkUnaryConnect(ctx, call); canceled != nil {
+		return canceled
+	}
+	if err != nil {
+		return err
+	}
+	if !retry {
+		return dialErr
+	}
+	resetUnaryConnect(call)
+	for {
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-timer.C:
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			}
+		}
+		if err = checkUnaryConnect(ctx, call); err != nil {
+			return err
+		}
+		if deferred == nil {
+			break
+		}
+		retry, delay, err = deferred.ResumeConnect(ctx, call)
+		if canceled := checkUnaryConnect(ctx, call); canceled != nil {
+			return canceled
+		}
+		if err != nil {
+			return err
+		}
+		if !retry {
+			break
+		}
+	}
+	call.FailureStage = remote.UnaryFailureNone
+	return nil
 }

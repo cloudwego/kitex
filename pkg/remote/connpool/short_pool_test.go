@@ -118,3 +118,13 @@ func TestShortPoolPutClosed(t *testing.T) {
 	err = p.Put(x)
 	test.Assert(t, err == nil)
 }
+
+func TestShortPoolPreservesDialTimeout(t *testing.T) {
+	d := remote.SynthesizedDialer{DialFunc: func(_, _ string, _ time.Duration) (net.Conn, error) {
+		return nil, context.DeadlineExceeded
+	}}
+	_, err := NewShortPool("test").Get(context.Background(), "tcp", "127.0.0.1:1234", remote.ConnOption{Dialer: d})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("lost timeout cause: %v", err)
+	}
+}

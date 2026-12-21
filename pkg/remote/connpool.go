@@ -28,6 +28,13 @@ type ConnOption struct {
 	ConnectTimeout time.Duration
 }
 
+// ConnectionPoolOverflow identifies a Get rejected by the pool's capacity
+// limit. Neither a dial failure nor a full idle list on Put is an overflow.
+type ConnectionPoolOverflow interface {
+	error
+	ConnectionPoolOverflow() bool
+}
+
 // ConnPool is used to get connections.
 type ConnPool interface {
 	// Get returns a connection to the given address.

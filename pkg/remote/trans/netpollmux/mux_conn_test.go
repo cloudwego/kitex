@@ -27,7 +27,12 @@ import (
 	"github.com/cloudwego/kitex/internal/test"
 	"github.com/cloudwego/kitex/pkg/remote"
 	"github.com/cloudwego/kitex/pkg/remote/codec"
+	"github.com/cloudwego/kitex/pkg/remote/codec/thrift"
+	np "github.com/cloudwego/kitex/pkg/remote/trans/netpoll"
+	"github.com/cloudwego/kitex/pkg/remote/transmeta"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
+	"github.com/cloudwego/kitex/pkg/serviceinfo"
+	"github.com/cloudwego/kitex/transport"
 )
 
 // TestOnRequest test muxSvrConn OnRequest return Err
@@ -104,4 +109,34 @@ func TestOnRequest(t *testing.T) {
 
 	err = conn.OnRequest(ctx, conn)
 	test.Assert(t, err == nil, err)
+}
+
+// Exercise the seqID-zero frame sent by GracefulShutdown with the real codec.
+func TestOnRequestControlFrame(t *testing.T) {
+	ctx := context.Background()
+	iv := rpcinfo.NewInvocation("none", "none")
+	iv.SetSeqID(0)
+	ri := rpcinfo.NewRPCInfo(nil, nil, iv, rpcinfo.NewRPCConfig(), nil)
+	cfg := rpcinfo.AsMutableRPCConfig(ri.Config())
+	cfg.SetTransportProtocol(transport.TTHeader)
+	cfg.SetPayloadCodec(serviceinfo.Thrift)
+	msg := remote.NewMessage(NewControlFrame(), ri, remote.Reply, remote.Server)
+	defer remote.RecycleMessage(msg)
+	setMuxString(msg, transmeta.HeaderConnectionReadyToReset, "1")
+
+	prev, _ := remote.GetPayloadCodec(msg)
+	remote.PutPayloadCode(serviceinfo.Thrift, thrift.NewThriftCodec())
+	defer remote.PutPayloadCode(serviceinfo.Thrift, prev)
+	buf := netpoll.NewLinkBuffer()
+	defer buf.Close()
+	out := np.NewWriterByteBuffer(buf)
+	err := defaultCodec.Encode(ctx, msg, out)
+	out.Release(err)
+	test.Assert(t, err == nil, err)
+	test.Assert(t, buf.Flush() == nil)
+
+	conn := newMuxCliConn(&MockNetpollConn{ReaderFunc: func() netpoll.Reader { return buf }})
+	err = conn.OnRequest(ctx, conn)
+	test.Assert(t, err == nil, err)
+	test.Assert(t, conn.closing)
 }

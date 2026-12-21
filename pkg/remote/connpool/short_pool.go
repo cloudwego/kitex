@@ -77,7 +77,7 @@ func (p *ShortPool) Get(ctx context.Context, network, address string, opt remote
 	addr := utils.NewNetAddr(network, address)
 	if err != nil {
 		p.reporter.ConnFailed(Short, p.serviceName, addr)
-		return nil, fmt.Errorf("dial connection err: %s, addr: %s", err, addr)
+		return nil, fmt.Errorf("dial connection err: %w, addr: %s", err, addr)
 	}
 	p.reporter.ConnSucceed(Short, p.serviceName, addr)
 	return &shortConn{Conn: conn}, nil
