@@ -64,6 +64,13 @@ type UnaryLifecyclePrepareOnCaller interface {
 	PrepareOnCaller() bool
 }
 
+// UnaryLifecycleDefaultTimeout provides a fallback budget when the configured
+// RPC timeout is nonpositive, including a locked zero. It does not overwrite the
+// caller's config. A positive configured or governed timeout always wins.
+type UnaryLifecycleDefaultTimeout interface {
+	DefaultUnaryRPCTimeout() time.Duration
+}
+
 // UnaryTargetPreparer lets a lifecycle publish explicit targets before meta
 // handlers encode the request. The regular proxy path merges callopt targets
 // into the egress instance; a lifecycle skips that proxy, so it must restore
@@ -102,6 +109,18 @@ type UnaryFinishErrorMapper interface {
 // terminal outcome (nil keeps the original dial error).
 type UnaryConnectRetrier interface {
 	RetryConnect(ctx context.Context, call *UnaryCall, err error) (retry bool, delay time.Duration, finalErr error)
+}
+
+// UnaryDeferredConnectRetrier lets a lifecycle choose the next endpoint after
+// backoff. Both methods are required so older lifecycles and clients can keep
+// using RetryConnect. RetryConnectDeferred replaces RetryConnect for a failed
+// dial. On retry, the client waits, then calls ResumeConnect even for zero
+// delay. ResumeConnect can request another wait without consuming a dial,
+// return an error to stop, or return false and nil to dial the selected target.
+type UnaryDeferredConnectRetrier interface {
+	UnaryConnectRetrier
+	RetryConnectDeferred(ctx context.Context, call *UnaryCall, err error) (retry bool, delay time.Duration, finalErr error)
+	ResumeConnect(ctx context.Context, call *UnaryCall) (wait bool, delay time.Duration, err error)
 }
 
 // UnaryAttemptErrorPreference lets a lifecycle preserve a mapped Sidecar
@@ -399,6 +418,9 @@ func (c *UnaryCall) Dialer(d Dialer) Dialer {
 
 func (c *UnaryCall) DialTimeout(network, address string, timeout time.Duration) (net.Conn, error) {
 	c.Reused = false
+	if _, ok := c.Lifecycle.(UnaryConnectRetrier); ok && c.Attempt != nil {
+		return dialUnary(c.Attempt, c.dialer, network, address, timeout)
+	}
 	return c.dialer.DialTimeout(network, address, timeout)
 }
 

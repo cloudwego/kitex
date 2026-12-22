@@ -58,6 +58,12 @@ func NewConnWrapper(connPool remote.ConnPool) *ConnWrapper {
 func (cm *ConnWrapper) GetConn(ctx context.Context, d remote.Dialer, ri rpcinfo.RPCInfo) (net.Conn, error) {
 	configs := ri.Config()
 	timeout := configs.ConnectTimeout()
+	if call, ok := d.(*remote.UnaryCall); ok {
+		var err error
+		if timeout, err = call.BoundConnectTimeout(timeout); err != nil {
+			return nil, err
+		}
+	}
 	if cm.connPool != nil {
 		conn, err := cm.getConnWithPool(ctx, cm.connPool, d, timeout, ri)
 		if err != nil {

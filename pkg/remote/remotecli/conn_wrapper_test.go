@@ -264,3 +264,25 @@ func TestReleaseConnKeepsConnOnApplicationError(t *testing.T) {
 		})
 	}
 }
+
+type overflowPool struct{ remote.ConnPool }
+
+func (overflowPool) Get(context.Context, string, string, remote.ConnOption) (net.Conn, error) {
+	return nil, poolOverflowError{}
+}
+
+type poolOverflowError struct{}
+
+func (poolOverflowError) Error() string                { return "active connection limit reached" }
+func (poolOverflowError) ConnectionPoolOverflow() bool { return true }
+
+func TestGetConnPreservesPoolOverflow(t *testing.T) {
+	to := remoteinfo.NewRemoteInfo(&rpcinfo.EndpointBasicInfo{}, "")
+	to.SetInstance(discovery.NewInstance("tcp", "127.0.0.1:1234", discovery.DefaultWeight, nil))
+	ri := rpcinfo.NewRPCInfo(nil, to, rpcinfo.NewInvocation("", ""), rpcinfo.NewRPCConfig(), rpcinfo.NewRPCStats())
+	_, err := NewConnWrapper(overflowPool{}).GetConn(context.Background(), nil, ri)
+	var overflow remote.ConnectionPoolOverflow
+	if !errors.Is(err, kerrors.ErrGetConnection) || !errors.As(err, &overflow) || !overflow.ConnectionPoolOverflow() {
+		t.Fatalf("lost pool overflow marker: %v", err)
+	}
+}
