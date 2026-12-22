@@ -464,6 +464,11 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 			var workerCtx context.Context
 			workerCtx, err = workerPool.RunTask(ctx, timeout, call, nil, run)
 			attemptCanceled = err != nil && err == workerCtx.Err()
+			if attemptCanceled {
+				// RunTask cancels its child context. Wake any blocked I/O on
+				// the attempt before Close clears its connection hook.
+				actx.Cancel(err)
+			}
 		}
 		if attemptCanceled {
 			// The attempt really expired or the parent canceled it. Reuse the
@@ -527,6 +532,10 @@ func retryUnaryConnect(ctx context.Context, call *remote.UnaryCall, retrier remo
 		retry, delay, err = deferred.RetryConnectDeferred(ctx, call, dialErr)
 	} else {
 		retry, delay, err = retrier.RetryConnect(ctx, call, dialErr)
+		// Legacy retriers may return the consumed dial error with retry=true.
+		if retry {
+			err = nil
+		}
 	}
 	if canceled := checkUnaryConnect(ctx, call); canceled != nil {
 		return canceled

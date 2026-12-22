@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	kt "github.com/cloudwego/kitex/internal/mocks/thrift"
 	"github.com/cloudwego/kitex/internal/mocks/thrift/testservice"
 	"github.com/cloudwego/kitex/pkg/discovery"
+	"github.com/cloudwego/kitex/pkg/kerrors"
 	"github.com/cloudwego/kitex/pkg/remote"
 	"github.com/cloudwego/kitex/pkg/rpcinfo/remoteinfo"
 	"github.com/cloudwego/kitex/transport"
@@ -54,6 +56,43 @@ func assertNoPendingDial(t *testing.T, c *remote.UnaryCall) {
 		c.Reused || !c.ConnectStart.IsZero() || !c.ConnectEnd.IsZero() {
 		t.Errorf("stale dial stage=%v id=%v conn=%v reused=%v start=%v end=%v",
 			c.FailureStage, c.ConnID, c.Conn, c.Reused, c.ConnectStart, c.ConnectEnd)
+	}
+}
+
+// A legacy retrier may return the consumed dial error together with retry=true.
+type legacyRetryHooks struct {
+	connectRetryHooks
+	retryAt time.Time
+}
+
+func (h *legacyRetryHooks) RetryConnect(ctx context.Context, c *remote.UnaryCall, dialErr error) (bool, time.Duration, error) {
+	retry, _, err := h.connectRetryHooks.RetryConnect(ctx, c, dialErr)
+	if !retry {
+		return false, 0, err
+	}
+	const delay = 10 * time.Millisecond
+	h.retryAt = time.Now().Add(delay)
+	return true, delay, dialErr
+}
+
+func TestUnaryLifecycleLegacyRetryWithDialError(t *testing.T) {
+	h := &legacyRetryHooks{}
+	secondErr := errors.New("second endpoint refused")
+	var targets []string
+	d := remote.SynthesizedDialer{DialFunc: func(_, address string, _ time.Duration) (net.Conn, error) {
+		targets = append(targets, address)
+		if len(targets) == 1 {
+			return nil, errors.New("first endpoint refused")
+		}
+		if time.Now().Before(h.retryAt) {
+			t.Error("redial before the requested backoff elapsed")
+		}
+		return nil, secondErr
+	}}
+	cli := retryClient(t, &h.connectRetryHooks, h, time.Second, d)
+	_, err := cli.EchoPingPong(context.Background(), &kt.Request{})
+	if !errors.Is(err, secondErr) || len(targets) != 2 || targets[0] != h.badAddr || targets[1] != h.goodAddr {
+		t.Fatalf("dials=%v err=%v, want both endpoints and the second error", targets, err)
 	}
 }
 
@@ -243,11 +282,11 @@ func TestUnaryLifecycleDeferredRetryStopsBeforeRedial(t *testing.T) {
 type timeoutRetryHooks struct {
 	deferredRetryHooks
 	fallback time.Duration
-	lookups  int
+	lookups  atomic.Int32
 }
 
 func (h *timeoutRetryHooks) DefaultUnaryRPCTimeout() time.Duration {
-	h.lookups++
+	h.lookups.Add(1)
 	return h.fallback
 }
 
@@ -290,25 +329,33 @@ func TestUnaryLifecycleDefaultRetryBudget(t *testing.T) {
 			}}
 			cli := retryClient(t, &h.connectRetryHooks, h, tc.config, d)
 			_, err := cli.EchoPingPong(context.Background(), &kt.Request{})
-			if err == nil || decisions != 1 || finishes != 1 || (h.lookups > 0) != (tc.config <= 0) {
-				t.Fatalf("err=%v decisions=%v finishes=%v default lookups=%v", err, decisions, finishes, h.lookups)
+			if err == nil || decisions != 1 || finishes != 1 || (h.lookups.Load() > 0) != (tc.config <= 0) {
+				t.Fatalf("err=%v decisions=%v finishes=%v default lookups=%v", err, decisions, finishes, h.lookups.Load())
 			}
 		})
 	}
 }
 
 func TestUnaryLifecycleDefaultBudgetWakesRead(t *testing.T) {
+	t.Run("caller", func(t *testing.T) { testDefaultBudgetWakesRead(t, true) })
+	t.Run("worker", func(t *testing.T) { testDefaultBudgetWakesRead(t, false) })
+}
+
+func testDefaultBudgetWakesRead(t *testing.T, prepareOnCaller bool) {
 	addr := governedSilentServer(t)
 	h := &timeoutRetryHooks{fallback: 200 * time.Millisecond}
-	h.prepareOnCaller = true
+	h.prepareOnCaller = prepareOnCaller
 	h.prepare = func(_ context.Context, c *remote.UnaryCall) error {
 		remoteinfo.AsRemoteInfo(c.Request.RPCInfo().To()).SetInstance(discovery.NewInstance("tcp", addr, 1, nil))
 		return nil
 	}
-	var stage remote.UnaryFailureStage
-	var cause error
+	type outcome struct {
+		stage remote.UnaryFailureStage
+		cause error
+	}
+	finished := make(chan outcome, 1)
 	h.finish = func(_ context.Context, c *remote.UnaryCall) error {
-		stage, cause = c.FailureStage, c.Err
+		finished <- outcome{c.FailureStage, c.Err}
 		return nil
 	}
 	cli, err := testservice.NewClient("meshlib.test", client.WithUnaryLifecycle(h),
@@ -321,12 +368,23 @@ func TestUnaryLifecycleDefaultBudgetWakesRead(t *testing.T) {
 		_, err := cli.EchoPingPong(context.Background(), &kt.Request{})
 		result <- err
 	}()
+	timer := time.NewTimer(3 * time.Second)
+	defer timer.Stop()
 	select {
 	case err := <-result:
-		if err == nil || stage != remote.UnaryFailureReceive || !errors.Is(cause, context.DeadlineExceeded) {
-			t.Fatalf("err=%v stage=%v cause=%v", err, stage, cause)
+		if !kerrors.IsTimeoutError(err) {
+			t.Fatalf("expected RPC timeout, got %v", err)
 		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("locked zero left a blocked read without a deadline")
+	case <-timer.C:
+		t.Fatal("caller did not return on the fallback deadline")
+	}
+	// A timeout returned to the caller does not prove Recv was interrupted.
+	select {
+	case got := <-finished:
+		if got.stage != remote.UnaryFailureReceive || !errors.Is(got.cause, context.DeadlineExceeded) {
+			t.Fatalf("stage=%v cause=%v", got.stage, got.cause)
+		}
+	case <-timer.C:
+		t.Fatal("fallback deadline did not unblock Recv and run ClientFinish")
 	}
 }
