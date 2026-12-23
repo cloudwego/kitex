@@ -1110,3 +1110,47 @@ func getKey(serviceName string, addr net.Addr) string {
 	}
 	return serviceName
 }
+
+type watchableConn struct {
+	net.Conn
+	watch func() func() bool
+}
+
+func (c *watchableConn) WatchIdle() func() bool { return c.watch() }
+
+func TestCheckoutSkipsClosedTLSAndRearmsOnReturn(t *testing.T) {
+	p := newPool(0, 2, time.Minute)
+	starts, stops := 0, 0
+	put := func(active bool) *longConn {
+		client, server := net.Pipe()
+		t.Cleanup(func() { client.Close(); server.Close() })
+		c := &longConn{Conn: &watchableConn{Conn: client, watch: func() func() bool {
+			starts++
+			return func() bool {
+				if !p.mu.TryLock() {
+					t.Fatal("pool lock held during idle reader shutdown")
+				}
+				p.mu.Unlock()
+				stops++
+				return active
+			}
+		}}}
+		if !p.Put(c) {
+			t.Fatal("put failed")
+		}
+		return c
+	}
+	live := put(true)
+	put(false)
+	got, reused, n := p.Get()
+	if !reused || got != live || n != 2 || starts != 2 || stops != 2 {
+		t.Fatalf("first checkout: reused=%v removed=%d starts=%d stops=%d", reused, n, starts, stops)
+	}
+	if !p.Put(got) {
+		t.Fatal("return failed")
+	}
+	got, reused, n = p.Get()
+	if !reused || got != live || n != 1 || starts != 3 || stops != 3 {
+		t.Fatalf("second checkout: reused=%v removed=%d starts=%d stops=%d", reused, n, starts, stops)
+	}
+}

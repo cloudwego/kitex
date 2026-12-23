@@ -68,11 +68,19 @@ func (na netAddr) Network() string { return na.network }
 // String implements the net.Addr interface.
 func (na netAddr) String() string { return na.address }
 
+// An idle transport can monitor protocol-level shutdown until checkout.
+// The returned function stops the monitor and reports whether reuse is safe.
+// Closing a pooled connection must also unblock its monitor.
+type idleWatcher interface {
+	WatchIdle() func() bool
+}
+
 // longConn implements the net.Conn interface.
 type longConn struct {
 	net.Conn
 	sync.RWMutex
 	deadline time.Time
+	stopIdle func() bool
 	address  string
 	id       uint64
 }
@@ -135,29 +143,27 @@ type pool struct {
 
 // Get gets the first active connection from the idleList. Return the number of connections decreased during the Get.
 func (p *pool) Get() (*longConn, bool, int) {
-	p.mu.Lock()
-	// Get the first active one
-	n := len(p.idleList)
-	selected := n - 1
-	for ; selected >= 0; selected-- {
-		o := p.idleList[selected]
-		// reset slice element to nil, active conn object only could be hold reference by user function
-		p.idleList[selected] = nil
-		if o.IsActive() {
-			p.idleList = p.idleList[:selected]
+	for removed := 0; ; removed++ {
+		p.mu.Lock()
+		n := len(p.idleList)
+		if n == 0 {
 			p.mu.Unlock()
-			return o, true, n - selected
+			return nil, false, removed
 		}
-		// inactive object
+		o := p.idleList[n-1]
+		p.idleList[n-1] = nil
+		p.idleList = p.idleList[:n-1]
+		p.mu.Unlock()
+
+		// Join the idle reader outside the pool lock, before any request can
+		// send bytes or install its own deadline on this connection.
+		stop := o.stopIdle
+		o.stopIdle = nil
+		if (stop == nil || stop()) && o.IsActive() {
+			return o, true, removed + 1
+		}
 		o.Close()
 	}
-	// in case all objects are inactive
-	if selected < 0 {
-		selected = 0
-	}
-	p.idleList = p.idleList[:selected]
-	p.mu.Unlock()
-	return nil, false, n - selected
 }
 
 // Put puts back a connection to the pool.
@@ -166,6 +172,9 @@ func (p *pool) Put(o *longConn) bool {
 	var recycled bool
 	if len(p.idleList) < p.maxIdle {
 		o.deadline = time.Now().Add(p.maxIdleTimeout)
+		if watcher, ok := o.Conn.(idleWatcher); ok {
+			o.stopIdle = watcher.WatchIdle()
+		}
 		p.idleList = append(p.idleList, o)
 		recycled = true
 	}
