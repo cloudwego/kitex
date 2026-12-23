@@ -1518,3 +1518,58 @@ func TestUnaryLifecycleMappedFinishError(t *testing.T) {
 		t.Fatalf("mapped timeout error = %v, want TransError 1204", err)
 	}
 }
+
+type checkoutLifecycle struct {
+	*unaryHooks
+	check func(*remote.UnaryCall) error
+}
+
+func (h *checkoutLifecycle) ClientCheckPeer(_ context.Context, c *remote.UnaryCall) error {
+	return h.check(c)
+}
+
+func TestUnaryPeerRejectionBeforeEncodingOnPoolHit(t *testing.T) {
+	addr, handler := startUnaryServer(t, nil)
+	codec := &countingPayload{PayloadCodec: thriftcodec.NewThriftCodec()}
+	var finishes atomic.Int32
+	hooks := &unaryHooks{finish: func(_ context.Context, c *remote.UnaryCall) error {
+		finishes.Add(1)
+		return nil
+	}}
+	rejected := errors.New("peer rejected")
+	var first uint64
+	var checks atomic.Int32
+	lifecycle := &checkoutLifecycle{unaryHooks: hooks, check: func(c *remote.UnaryCall) error {
+		if c.Conn == nil || c.ConnID == 0 || !c.WriteStart.IsZero() {
+			return errors.New("missing connection or already writing")
+		}
+		switch checks.Add(1) {
+		case 1:
+			first = c.ConnID
+		case 2:
+			if c.ConnID != first || !c.Reused {
+				return errors.New("expected the first connection")
+			}
+			return rejected
+		case 3:
+			if c.ConnID == first || c.Reused {
+				return errors.New("rejected connection returned to pool")
+			}
+		}
+		return nil
+	}}
+	cli := unaryClient(t, addr, hooks, client.WithUnaryLifecycle(lifecycle), client.WithPayloadCodec(codec))
+	for i := 0; i < 3; i++ {
+		_, err := cli.EchoPingPong(context.Background(), &kt.Request{Message: "peer"})
+		if i == 1 {
+			if !errors.Is(err, rejected) {
+				t.Fatalf("expected peer rejection, got %v", err)
+			}
+		} else if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if checks.Load() != 3 || finishes.Load() != 3 || codec.writes.Load() != 2 || handler.calls.Load() != 2 {
+		t.Fatalf("checks=%d finishes=%d writes=%d calls=%d", checks.Load(), finishes.Load(), codec.writes.Load(), handler.calls.Load())
+	}
+}

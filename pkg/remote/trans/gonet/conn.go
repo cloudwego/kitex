@@ -107,3 +107,8 @@ func (bc *svrConn) Reader() *bufiox.DefaultReader {
 func (bc *svrConn) Writer() *bufiox.DefaultWriter {
 	return bc.w
 }
+
+// NetConn exposes the transport beneath the bufiox wrapper, including the
+// completed TLS handshake. Reads and writes still use the buffered connection.
+func (c *cliConn) NetConn() net.Conn { return c.Conn }
+func (c *svrConn) NetConn() net.Conn { return c.Conn }

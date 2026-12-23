@@ -140,6 +140,7 @@ func WithDialer(d remote.Dialer) Option {
 			panic("invalid Dialer: nil")
 		}
 		o.RemoteOpt.Dialer = d
+		o.RemoteOpt.HostTransport = true
 	}}
 }
 
@@ -153,6 +154,7 @@ func WithConnPool(pool remote.ConnPool) Option {
 
 		if o.RemoteOpt.ConnPool == nil {
 			o.RemoteOpt.ConnPool = pool
+			o.RemoteOpt.HostTransport = pool != nil || o.RemoteOpt.HostTransport
 		} else {
 			klog.Warnf("The connection pool has been initialized. The call to WithConnPool will not take effect.")
 		}

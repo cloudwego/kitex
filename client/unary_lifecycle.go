@@ -161,7 +161,7 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 	if !shortConn {
 		shortOpt.ConnPool = nil
 	}
-	canInvokeRing := hasRingInvoker
+	canInvokeRing := hasRingInvoker && !fallbackOpt.HostTransport
 	if canInvokeRing {
 		metaBoundCount := 0
 		if len(kc.opt.MetaHandlers) > 0 {
@@ -318,6 +318,12 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 			defaultDeadline := fallback != nil && hasDeadline && ri.Config().RPCTimeout() <= 0
 			if call.Conn != nil && (actx.ParentDone() != nil || defaultDeadline) {
 				actx.SetCancelConn(call.Conn)
+			}
+		}
+		if checker, ok := call.Lifecycle.(remote.UnaryPeerChecker); ok {
+			stage = remote.UnaryFailurePrepare
+			if err = checker.ClientCheckPeer(ctx, call); err != nil {
+				return err
 			}
 		}
 		stage = remote.UnaryFailureSend
