@@ -49,8 +49,9 @@ type DuplexBoundHandler interface {
 type TransPipeline struct {
 	netHdlr TransHandler
 
-	inboundHdrls  []InboundHandler
-	outboundHdrls []OutboundHandler
+	inboundHdrls            []InboundHandler
+	outboundHdrls           []OutboundHandler
+	requestContextDecorator RequestContextDecorator
 }
 
 var (
@@ -80,6 +81,12 @@ func (p *TransPipeline) AddInboundHandler(hdlr InboundHandler) *TransPipeline {
 func (p *TransPipeline) AddOutboundHandler(hdlr OutboundHandler) *TransPipeline {
 	p.outboundHdrls = append(p.outboundHdrls, hdlr)
 	return p
+}
+
+// SetRequestContextDecorator installs the per-server Proxyless request context
+// decorator. It must be called before the pipeline serves requests.
+func (p *TransPipeline) SetRequestContextDecorator(decorate RequestContextDecorator) {
+	p.requestContextDecorator = decorate
 }
 
 // Write implements the OutboundHandler interface.
@@ -157,7 +164,8 @@ func (p *TransPipeline) OnMessage(ctx context.Context, args, result Message) (co
 	// value. Decorate the server request context here, above those wrappers,
 	// so middleware and the handler see the single-layer aggregate directly
 	// instead of walking the context chain.
-	if decorate := RequestContextDecorator; decorate != nil && args != nil && args.RPCRole() == Server {
+	if decorate := p.requestContextDecorator; decorate != nil && args != nil &&
+		args.RPCRole() == Server && IsProxylessMessage(args) {
 		ctx = decorate(ctx)
 	}
 	return p.netHdlr.OnMessage(ctx, args, result)

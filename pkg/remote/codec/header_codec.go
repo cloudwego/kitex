@@ -114,12 +114,14 @@ func (t ttHeader) decodeVerified(ctx context.Context, message remote.Message, in
 }
 
 func (t ttHeader) apply(ctx context.Context, message remote.Message, param ttheader.DecodeParam) {
-	if call := remote.UnaryCallFromContext(ctx); call != nil {
-		wire := remote.UnaryWire{SeqID: param.SeqID, ProtocolID: uint16(param.ProtocolID), Flags: uint16(param.Flags)}
-		if message.RPCRole() == remote.Server {
-			call.RequestWire = wire
-		} else {
-			call.ResponseWire = wire
+	if remote.IsProxylessMessage(message) {
+		if call := remote.UnaryCallFromContext(ctx); call != nil {
+			wire := remote.UnaryWire{SeqID: param.SeqID, ProtocolID: uint16(param.ProtocolID), Flags: uint16(param.Flags)}
+			if message.RPCRole() == remote.Server {
+				call.RequestWire = wire
+			} else {
+				call.ResponseWire = wire
+			}
 		}
 	}
 	setFlags(param.Flags, message)
@@ -241,6 +243,7 @@ func (m meshHeader) decode(ctx context.Context, message remote.Message, in remot
 // commit the returned address after the response payload has been validated.
 func fillBasicInfoOfTTHeader(msg remote.Message) {
 	headers := remote.Headers(msg)
+	shared := headers.SharedFields()
 	if msg.RPCRole() == remote.Server {
 		fi := rpcinfo.AsMutableEndpointInfo(msg.RPCInfo().From())
 		if fi != nil {
@@ -250,7 +253,10 @@ func fillBasicInfoOfTTHeader(msg remote.Message) {
 				// NetAddr would lose the IPString() fast path in the tracer.
 				current := msg.RPCInfo().From().Address()
 				if current == nil || current.Network() != "tcp" || current.String() != v {
-					fi.SetAddress(utils.NewNetAddr("tcp", strings.Clone(v)))
+					if shared {
+						v = strings.Clone(v)
+					}
+					fi.SetAddress(utils.NewNetAddr("tcp", v))
 				}
 			}
 			// Borrowed reads: RPCInfo retains these three short fields, so
@@ -258,22 +264,34 @@ func fillBasicInfoOfTTHeader(msg remote.Message) {
 			// materialize the whole 3.5 KiB wire header section
 			// (sharedFields.wireSpan) for ~60 B of values.
 			if v, ok := headers.IntValueBorrowed(transmeta.FromService); ok && v != "" {
-				fi.SetServiceName(strings.Clone(v))
+				if shared {
+					v = strings.Clone(v)
+				}
+				fi.SetServiceName(v)
 			}
 			if v, ok := headers.IntValueBorrowed(transmeta.FromMethod); ok && v != "" {
-				fi.SetMethod(strings.Clone(v))
+				if shared {
+					v = strings.Clone(v)
+				}
+				fi.SetMethod(v)
 			}
 		}
 		if ink, ok := msg.RPCInfo().Invocation().(rpcinfo.InvocationSetter); ok {
 			if svcName, ok := headers.StringValueBorrowed(transmeta.HeaderIDLServiceName); ok {
-				ink.SetServiceName(strings.Clone(svcName))
+				if shared {
+					svcName = strings.Clone(svcName)
+				}
+				ink.SetServiceName(svcName)
 			}
 		}
 	} else {
 		ti := remoteinfo.AsRemoteInfo(msg.RPCInfo().To())
 		if ti != nil {
 			if v, ok := headers.StringValueBorrowed(transmeta.HeaderTransRemoteAddr); ok && v != "" {
-				ti.SetRemoteAddr(utils.NewNetAddr("tcp", strings.Clone(v)))
+				if shared {
+					v = strings.Clone(v)
+				}
+				ti.SetRemoteAddr(utils.NewNetAddr("tcp", v))
 			}
 		}
 	}

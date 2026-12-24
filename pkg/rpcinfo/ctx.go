@@ -38,35 +38,54 @@ func NewCtxWithRPCInfo(ctx context.Context, ri RPCInfo) context.Context {
 // attempt above this boundary. Parent deadlines, cancellation and application
 // values still propagate, including for a client without a unary lifecycle.
 func NewCtxWithClientRPCInfo(ctx context.Context, ri RPCInfo) context.Context {
-	return &clientRPCInfoContext{ctx, ri}
+	return &clientRPCInfoContext{Context: ctx, ri: ri}
+}
+
+// NewCtxWithClientRPCInfoAndReqOp starts a top-level client call, embedding the
+// retry request-op state alongside RPCInfo so the caller skips an extra
+// PrepareRetryContext wrapper allocation.
+func NewCtxWithClientRPCInfoAndReqOp(ctx context.Context, ri RPCInfo) context.Context {
+	return &clientRPCInfoContext{Context: ctx, ri: ri, ownReqOp: true}
+}
+
+// ClientCtxHasReqOp reports whether ctx already carries a folded retry request-op slot.
+func ClientCtxHasReqOp(ctx context.Context) bool {
+	c, ok := ctx.(*clientRPCInfoContext)
+	return ok && c.ownReqOp
 }
 
 type clientRPCInfoContext struct {
 	context.Context
-	ri RPCInfo
+	ri       RPCInfo
+	reqOp    int32 // zero value equals retry.OpNo
+	ownReqOp bool
 }
 
 func (c *clientRPCInfoContext) Value(key any) any {
-	switch key.(type) {
+	switch k := key.(type) {
 	case ctxRPCInfoKeyType:
 		return c.ri
 	case internal.UnaryCallKey:
 		return nil
-	default:
-		return c.Context.Value(key)
+	case internal.RetryCtxKey:
+		if c.ownReqOp && k == internal.CtxReqOp {
+			return &c.reqOp
+		}
 	}
+	return c.Context.Value(key)
+}
+
+// IsRPCInfoContextKey reports whether key is the context key used by
+// NewCtxWithRPCInfo. Aggregate request contexts use it to resolve the slot in
+// Value without adding an interface assertion to every ordinary context.
+func IsRPCInfoContextKey(key any) bool {
+	_, ok := key.(ctxRPCInfoKeyType)
+	return ok
 }
 
 // GetRPCInfo gets RPCInfo from ctx.
 // Returns nil if not found.
 func GetRPCInfo(ctx context.Context) RPCInfo {
-	// Aggregate request contexts expose the slot directly; every other
-	// context keeps the original chain lookup.
-	if fc, ok := ctx.(interface{ RPCInfoValue() RPCInfo }); ok {
-		if ri := fc.RPCInfoValue(); ri != nil {
-			return ri
-		}
-	}
 	if ri, ok := ctx.Value(ctxRPCInfoKey).(RPCInfo); ok {
 		return ri
 	}

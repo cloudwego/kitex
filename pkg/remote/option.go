@@ -109,6 +109,10 @@ type ServerOption struct {
 	ProfilerTransInfoTagging TransInfoTagging
 	ProfilerMessageTagging   MessageTagging
 
+	// RequestContextDecorator wraps the server request context for native
+	// Proxyless unary messages after the inbound meta phase.
+	RequestContextDecorator RequestContextDecorator
+
 	GRPCCfg *grpc.ServerConfig
 
 	GRPCUnknownServiceHandler func(ctx context.Context, method string, stream streaming.Stream) error

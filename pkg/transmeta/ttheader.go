@@ -90,7 +90,22 @@ func (ch *clientTTHeaderHandler) ReadMeta(ctx context.Context, msg remote.Messag
 	}
 	ri := msg.RPCInfo()
 	headers := remote.Headers(msg)
-
+	if !headers.SharedFields() {
+		strInfo := msg.TransInfo().TransStrInfo()
+		bizErr, err := ParseBizStatusErr(strInfo)
+		if err != nil {
+			return ctx, err
+		}
+		if setter, ok := ri.Invocation().(rpcinfo.InvocationSetter); ok && bizErr != nil {
+			setter.SetBizStatusErr(bizErr)
+		}
+		if val, ok := strInfo[transmeta.HeaderConnectionReadyToReset]; ok {
+			if ei := rpcinfo.AsTaggable(ri.To()); ei != nil {
+				ei.SetTag(rpcinfo.ConnResetTag, val)
+			}
+		}
+		return ctx, nil
+	}
 	// The peer's drain signal remains valid even if biz-status is malformed.
 	if val := ReadConnResetTag(headers); val != "" {
 		if ei := rpcinfo.AsTaggable(ri.To()); ei != nil {

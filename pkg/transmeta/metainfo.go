@@ -67,15 +67,19 @@ func (mi *metainfoClientHandler) OnReadStream(ctx context.Context) (context.Cont
 
 func (mi *metainfoClientHandler) WriteMeta(ctx context.Context, sendMsg remote.Message) (context.Context, error) {
 	if metainfo.HasMetaInfo(ctx) {
+		h := remote.Headers(sendMsg)
+		if !h.SharedFields() {
+			kvs := make(map[string]string)
+			metainfo.SaveMetaInfoToMap(ctx, kvs)
+			sendMsg.TransInfo().PutTransStrInfo(kvs)
+			return ctx, nil
+		}
 		// Reuse the request-scoped forward snapshot (shared with the Base
 		// handler) instead of walking the metainfo node again.
 		var snap *metainfo.ForwardMetaSnapshot
 		ctx, snap = metainfo.SnapshotForward(ctx)
 		if snap.Len() != 0 {
-			h := remote.Headers(sendMsg)
-			if !h.SharedFields() {
-				sendMsg.TransInfo().PutTransStrInfo(snap.Map())
-			} else if !h.AppendForwardSnapshot(snap) {
+			if !h.AppendForwardSnapshot(snap) {
 				for _, entry := range snap.Entries() {
 					h.SetString(entry.Key, entry.Value)
 				}
@@ -86,20 +90,28 @@ func (mi *metainfoClientHandler) WriteMeta(ctx context.Context, sendMsg remote.M
 }
 
 func (mi *metainfoClientHandler) ReadMeta(ctx context.Context, recvMsg remote.Message) (context.Context, error) {
+	headers := remote.Headers(recvMsg)
+	if !headers.Available() {
+		return ctx, nil
+	}
+	if !headers.SharedFields() {
+		if kvs := recvMsg.TransInfo().TransStrInfo(); len(kvs) > 0 {
+			metainfo.SetBackwardValuesFromMap(ctx, kvs)
+		}
+		return ctx, nil
+	}
 	// SetBackwardValues is a no-op without a receiver. Skip the header walk
 	// when the caller did not opt into backward values.
 	if !metainfo.HasBackwardValues(ctx) {
 		return ctx, nil
 	}
-	if headers := remote.Headers(recvMsg); headers.Available() {
-		// Collect owned key/value pairs and hand them to the receiver with one
-		// lock, instead of building a temporary map and hashing every key.
-		// Size for up to 32 string response headers on the stack.
-		var small [64]string
-		pairs := headers.AppendStringPairsOwned(small[:0])
-		if len(pairs) > 0 {
-			metainfo.SetBackwardValues(ctx, pairs...)
-		}
+	// Collect owned key/value pairs and hand them to the receiver with one
+	// lock, instead of building a temporary map and hashing every key.
+	// Size for up to 32 string response headers on the stack.
+	var small [64]string
+	pairs := headers.AppendStringPairsOwned(small[:0])
+	if len(pairs) > 0 {
+		metainfo.SetBackwardValues(ctx, pairs...)
 	}
 	return ctx, nil
 }
@@ -123,7 +135,7 @@ func (mi *metainfoServerHandler) ReadMeta(ctx context.Context, recvMsg remote.Me
 	// prefixes and empty-value rules as the pair/map fallbacks, so a miss means
 	// there is no forward metainfo to publish. Skip the two redundant full
 	// header scans (and their scratch buffers).
-	ctx = metainfo.WithBackwardValuesToSend(ctx)
+	ctx = metainfo.WithBackwardValuesToSendInline(ctx)
 	return ctx, nil
 }
 
@@ -158,9 +170,17 @@ func addStreamIDToContext(ctx context.Context, md metadata.MD) context.Context {
 }
 
 func (mi *metainfoServerHandler) WriteMeta(ctx context.Context, sendMsg remote.Message) (context.Context, error) {
-	if snap := metainfo.SnapshotBackwardValuesToSend(ctx); snap != nil && snap.Len() > 0 {
-		mergeMetaStringSnapshot(sendMsg, snap)
+	h := remote.Headers(sendMsg)
+	if !h.SharedFields() {
+		if kvs := metainfo.AllBackwardValuesToSend(ctx); len(kvs) > 0 {
+			sendMsg.TransInfo().PutTransStrInfo(kvs)
+		}
+		return ctx, nil
 	}
+	metainfo.RangeBackwardValuesToSend(ctx, func(k, v string) bool {
+		h.SetString(k, v)
+		return true
+	})
 	return ctx, nil
 }
 

@@ -24,6 +24,7 @@ func TestUnaryWireMetadata(t *testing.T) {
 					send = initServerSendMsg(tp, 16<<10)
 				}
 				defer remote.RecycleMessage(send)
+				remote.MarkProxylessMessage(send)
 				send.SetPayloadCodec(mpc)
 				send.RPCInfo().Invocation().(rpcinfo.InvocationSetter).SetSeqID(33)
 				send.RPCInfo().Invocation().(rpcinfo.InvocationSetter).SetMethodName(mockMethod)
@@ -61,6 +62,7 @@ func TestUnaryWireMetadata(t *testing.T) {
 					recv.RPCInfo().Invocation().(rpcinfo.InvocationSetter).SetSeqID(33)
 				}
 				defer remote.RecycleMessage(recv)
+				remote.MarkProxylessMessage(recv)
 				recv.SetPayloadCodec(mpc)
 				in := remote.NewReaderBuffer(wire)
 				defer in.Release(nil)

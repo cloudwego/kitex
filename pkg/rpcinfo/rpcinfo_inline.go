@@ -33,35 +33,45 @@ func init() {
 	inlineClientRPCInfoPool.New = newInlineClientRPCInfo
 }
 
-type inlineRPCInfo struct {
+// inlineBase holds the fields shared by server and client inline RPCInfo.
+// The client wrapper embeds it without the server-only endpoint slot.
+type inlineBase struct {
 	from       endpointInfo
-	to         endpointInfo
 	invocation invocation
 	config     rpcConfig
 	stats      rpcStats
 }
 
 // From implements the RPCInfo interface.
-func (r *inlineRPCInfo) From() EndpointInfo { return &r.from }
+func (r *inlineBase) From() EndpointInfo { return &r.from }
+
+// Invocation implements the RPCInfo interface.
+func (r *inlineBase) Invocation() Invocation { return &r.invocation }
+
+// Config implements the RPCInfo interface.
+func (r *inlineBase) Config() RPCConfig { return &r.config }
+
+// Stats implements the RPCInfo interface.
+func (r *inlineBase) Stats() RPCStats { return &r.stats }
+
+func (r *inlineBase) reset() {
+	r.from.zero()
+	r.invocation.zero()
+	r.config.initialize()
+	r.stats.Reset()
+}
+
+type inlineRPCInfo struct {
+	inlineBase
+	to endpointInfo
+}
 
 // To implements the RPCInfo interface.
 func (r *inlineRPCInfo) To() EndpointInfo { return &r.to }
 
-// Invocation implements the RPCInfo interface.
-func (r *inlineRPCInfo) Invocation() Invocation { return &r.invocation }
-
-// Config implements the RPCInfo interface.
-func (r *inlineRPCInfo) Config() RPCConfig { return &r.config }
-
-// Stats implements the RPCInfo interface.
-func (r *inlineRPCInfo) Stats() RPCStats { return &r.stats }
-
 func (r *inlineRPCInfo) reset() {
-	r.from.zero()
+	r.inlineBase.reset()
 	r.to.zero()
-	r.invocation.zero()
-	r.config.initialize()
-	r.stats.Reset()
 }
 
 // Recycle reuses the inlineRPCInfo.
@@ -94,9 +104,9 @@ func newInlineRPCInfo() interface{} {
 
 // inlineClientRPCInfo keeps the client's RemoteInfo (To) outside the inline
 // struct because the client mutates instance and tags during discovery and
-// retry. The other five components stay inlined.
+// retry. The remaining components stay inlined without an unused server To.
 type inlineClientRPCInfo struct {
-	inlineRPCInfo
+	inlineBase
 	remoteTo EndpointInfo
 }
 
@@ -111,7 +121,7 @@ func (r *inlineClientRPCInfo) Recycle() {
 	if v, ok := r.remoteTo.(internal.Reusable); ok {
 		v.Recycle()
 	}
-	r.inlineRPCInfo.reset()
+	r.inlineBase.reset()
 	r.remoteTo = nil
 	inlineClientRPCInfoPool.Put(r)
 }

@@ -108,6 +108,7 @@ func TestUnaryClientSkipsFlushAfterDeadline(t *testing.T) {
 	}}
 	handler, err := NewDefaultCliTransHandler(opt, ext)
 	test.Assert(t, err == nil)
+	handler.(*cliTransHandler).hasLifecycle = true
 	msg := &mockmessage.MockMessage{RPCInfoFunc: func() rpcinfo.RPCInfo { return newMockRPCInfo() }}
 	_, err = handler.Write(ctx, &mocks.Conn{}, msg)
 	if err != context.DeadlineExceeded || ctx.Err() != err || buf.flushed || !call.WriteStart.IsZero() {
@@ -115,7 +116,7 @@ func TestUnaryClientSkipsFlushAfterDeadline(t *testing.T) {
 	}
 }
 
-func TestOrdinaryClientSkipsFlushAfterCancellation(t *testing.T) {
+func TestOrdinaryClientFlushesAfterCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	buf := &observeFlush{ByteBuffer: remote.NewReaderWriterBuffer(16)}
@@ -129,7 +130,37 @@ func TestOrdinaryClientSkipsFlushAfterCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	msg := &mockmessage.MockMessage{RPCInfoFunc: func() rpcinfo.RPCInfo { return newMockRPCInfo() }}
-	if _, err = handler.Write(ctx, &mocks.Conn{}, msg); err != context.Canceled || buf.flushed {
+	if _, err = handler.Write(ctx, &mocks.Conn{}, msg); err != nil || !buf.flushed {
 		t.Fatalf("err=%v flushed=%v", err, buf.flushed)
 	}
+}
+
+func TestDefaultCliTransHandlerNilStats(t *testing.T) {
+	buf := remote.NewReaderWriterBuffer(1024)
+	ext := &MockExtension{
+		NewWriteByteBufferFunc: func(context.Context, net.Conn, remote.Message) remote.ByteBuffer { return buf },
+		NewReadByteBufferFunc:  func(context.Context, net.Conn, remote.Message) remote.ByteBuffer { return buf },
+	}
+	opt := &remote.ClientOption{
+		Codec: &MockCodec{
+			EncodeFunc: func(context.Context, remote.Message, remote.ByteBuffer) error { return nil },
+			DecodeFunc: func(context.Context, remote.Message, remote.ByteBuffer) error { return nil },
+		},
+		ConnPool: connpool.NewShortPool("opt"),
+	}
+	handler, err := NewDefaultCliTransHandler(opt, ext)
+	test.Assert(t, err == nil)
+
+	ri := rpcinfo.NewRPCInfo(
+		rpcinfo.EmptyEndpointInfo(),
+		rpcinfo.FromBasicInfo(&rpcinfo.EndpointBasicInfo{Method: mocks.MockMethod}),
+		rpcinfo.NewInvocation("", mocks.MockMethod),
+		rpcinfo.NewRPCConfig(),
+		nil,
+	)
+	msg := &mockmessage.MockMessage{RPCInfoFunc: func() rpcinfo.RPCInfo { return ri }}
+	ctx, err := handler.Write(context.Background(), &mocks.Conn{}, msg)
+	test.Assert(t, err == nil, err)
+	_, err = handler.Read(ctx, &mocks.Conn{}, msg)
+	test.Assert(t, err == nil, err)
 }

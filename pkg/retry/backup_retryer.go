@@ -27,6 +27,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/bytedance/gopkg/cloud/metainfo"
+
 	"github.com/cloudwego/kitex/internal/backward"
 	"github.com/cloudwego/kitex/pkg/circuitbreak"
 	"github.com/cloudwego/kitex/pkg/gofunc"
@@ -111,6 +113,7 @@ func (r *backupRetryer) Do(ctx context.Context, rpcCall RPCCallFunc, firstRI rpc
 		timer.Stop()
 	}()
 	newRespFunc := getNewRespFunc(firstRI.Invocation().MethodInfo())
+	hasBackward := metainfo.HasBackwardValues(ctx)
 	// include first call, max loop is retryTimes + 1
 	doCall := true
 	for i := 0; ; {
@@ -121,7 +124,10 @@ func (r *backupRetryer) Do(ctx context.Context, rpcCall RPCCallFunc, firstRI rpc
 				if atomic.LoadInt32(&abort) == 1 {
 					return
 				}
-				attemptCtx := backward.Fork(ctx)
+				attemptCtx := ctx
+				if hasBackward {
+					attemptCtx = backward.Fork(ctx)
+				}
 				var (
 					e       error
 					cRI     rpcinfo.RPCInfo
@@ -153,7 +159,9 @@ func (r *backupRetryer) Do(ctx context.Context, rpcCall RPCCallFunc, firstRI rpc
 				timer.Reset(retryDelay)
 			}
 		case res := <-done:
-			backward.Publish(res.ctx)
+			if hasBackward {
+				backward.Publish(res.ctx)
+			}
 			shallowCopyResults(res.resp, resp)
 			atomic.StoreInt32(&abort, 1)
 			recordRetryInfo(res.ri, atomic.LoadInt32(&callTimes), callCosts.String())

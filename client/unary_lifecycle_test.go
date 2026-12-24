@@ -1573,3 +1573,29 @@ func TestUnaryPeerRejectionBeforeEncodingOnPoolHit(t *testing.T) {
 		t.Fatalf("checks=%d finishes=%d writes=%d calls=%d", checks.Load(), finishes.Load(), codec.writes.Load(), handler.calls.Load())
 	}
 }
+
+// TestUnaryLifecycleWorkerHandlerCanceledNotMappedToTimeout ensures that when a
+// worker-pooled attempt (!PrepareOnCaller) has a live parent and unexpired RPC
+// budget, a context.Canceled error returned directly by the prepare/handler
+// is not misclassified as ErrRPCTimeout.
+func TestUnaryLifecycleWorkerHandlerCanceledNotMappedToTimeout(t *testing.T) {
+	addr := governedSilentServer(t)
+	h := &unaryHooks{
+		prepareOnCaller: false,
+		prepare: func(_ context.Context, c *remote.UnaryCall) error {
+			remoteinfo.AsRemoteInfo(c.Request.RPCInfo().To()).SetInstance(discovery.NewInstance("tcp", addr, 1, nil))
+			return context.Canceled
+		},
+	}
+	cli, err := testservice.NewClient("meshlib.test",
+		client.WithUnaryLifecycle(h),
+		client.WithTransportProtocol(transport.TTHeaderFramed),
+		client.WithRPCTimeout(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = cli.EchoPingPong(context.Background(), &kt.Request{Message: "canceled"})
+	if !errors.Is(err, context.Canceled) || kerrors.IsTimeoutError(err) {
+		t.Fatalf("worker handler context.Canceled mapped to %v, must not look like ErrRPCTimeout", err)
+	}
+}

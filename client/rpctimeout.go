@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/cloudwego/kitex/internal/backward"
 	"github.com/cloudwego/kitex/pkg/endpoint"
 	"github.com/cloudwego/kitex/pkg/kerrors"
 	"github.com/cloudwego/kitex/pkg/klog"
@@ -116,26 +115,22 @@ func rpcTimeoutMW(mwCtx context.Context) endpoint.UnaryMiddleware {
 			if tm > 0 {
 				tm += moreTimeout
 			}
+			// fast path if no timeout
+			if ctx.Done() == nil && tm <= 0 {
+				return next(ctx, request, response)
+			}
 			// Do not dispatch an already canceled call to a worker. It could
 			// send after Wait has returned, even without a request base.
 			if ctx.Err() != nil {
 				return makeTimeoutErr(ctx, time.Now(), tm)
 			}
-			// fast path if no timeout
-			if ctx.Done() == nil && tm <= 0 {
-				return next(ctx, request, response)
-			}
 			start := time.Now()
-			// The worker can still be reading a response or inside a user
-			// callback after RunTask returns. Only publish a finished result.
-			workerCtx := backward.Fork(ctx)
-			ctx, err := workerPool.RunTask(workerCtx, tm, request, response, backgroundEP)
+			ctx, err := workerPool.RunTask(ctx, tm, request, response, backgroundEP)
 			if err != nil && err == ctx.Err() {
 				// err is from ctx.Err()
 				// either parent is cancelled by user, or timeout
 				return makeTimeoutErr(ctx, start, tm)
 			}
-			backward.Publish(workerCtx)
 			return err
 		}
 	}

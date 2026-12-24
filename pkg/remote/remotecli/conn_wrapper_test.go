@@ -228,11 +228,10 @@ func newReleaseConnRPCInfo(addr net.Addr, keepTag, resetTag bool) rpcinfo.RPCInf
 	return rpcinfo.NewRPCInfo(from, to, rpcinfo.NewInvocation("", ""), conf, rpcinfo.NewRPCStats())
 }
 
-// TestReleaseConnKeepsConnOnApplicationError covers the sidecar-alignment
-// rule: an application-level error (decoded Thrift exception / biz status)
-// leaves the connection healthy; only transport errors discard it. An
-// explicit ConnResetTag always wins, even when the error itself would keep
-// the connection (application exception / biz status).
+// TestReleaseConnKeepsConnOnApplicationError covers the isolated connection
+// policy: only the unary lifecycle sets ConnKeepTag after proving the reply
+// was decoded completely. Ordinary clients discard on any error, and an
+// explicit ConnResetTag always wins.
 func TestReleaseConnKeepsConnOnApplicationError(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	defer ctrl.Finish()
@@ -249,7 +248,8 @@ func TestReleaseConnKeepsConnOnApplicationError(t *testing.T) {
 	}{
 		{"transport error", errors.New("connection reset by peer"), false, false, 0, 1},
 		{"application error with keep tag", errors.New("unknown method"), true, false, 1, 0},
-		{"biz status error", kerrors.NewBizStatusError(1001, "biz"), false, false, 1, 0},
+		{"biz status error", kerrors.NewBizStatusError(1001, "biz"), false, false, 0, 1},
+		{"biz status error with keep tag", kerrors.NewBizStatusError(1001, "biz"), true, false, 1, 0},
 		{"application error with reset tag", errors.New("unknown method"), true, true, 0, 1},
 		{"biz status with reset tag", kerrors.NewBizStatusError(1001, "biz"), false, true, 0, 1},
 		{"reset tag without keep", errors.New("unknown method"), false, true, 0, 1},

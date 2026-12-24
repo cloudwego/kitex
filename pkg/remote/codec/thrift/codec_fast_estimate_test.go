@@ -128,9 +128,9 @@ func (w *unmarkedWriter) Malloc(n int) ([]byte, error) { return w.w.Malloc(n) }
 func (w *unmarkedWriter) WriteBinary(bs []byte) (int, error) {
 	return w.w.WriteBinary(bs)
 }
-func (w *unmarkedWriter) WrittenLen() int           { return w.w.WrittenLen() }
-func (w *unmarkedWriter) Flush() error              { return nil }
-func (w *unmarkedWriter) MallocAck(n int) error     { return w.w.MallocAck(n) }
+func (w *unmarkedWriter) WrittenLen() int       { return w.w.WrittenLen() }
+func (w *unmarkedWriter) Flush() error          { return nil }
+func (w *unmarkedWriter) MallocAck(n int) error { return w.w.MallocAck(n) }
 func (w *unmarkedWriter) WriteDirect(b []byte, r int) error {
 	return w.w.WriteDirect(b, r)
 }
@@ -140,7 +140,7 @@ var _ remote.NocopyWrite = (*unmarkedWriter)(nil)
 func marshalFastMsg(t *testing.T, msg thrift.FastCodec) []byte {
 	t.Helper()
 	w := newAckWriter()
-	if err := fastMarshal(w, "size", remote.Reply, 7, msg); err != nil {
+	if err := fastMarshal(w, "size", remote.Reply, 7, msg, true); err != nil {
 		t.Fatalf("fastMarshal: %v", err)
 	}
 	return append([]byte(nil), w.Bytes()...)
@@ -227,7 +227,7 @@ func TestFastMarshalDirectFallsBackOnGrowth(t *testing.T) {
 
 func marshalFastMsgErr(msg thrift.FastCodec) ([]byte, error) {
 	w := newAckWriter()
-	if err := fastMarshal(w, "size", remote.Reply, 7, msg); err != nil {
+	if err := fastMarshal(w, "size", remote.Reply, 7, msg, true); err != nil {
 		return nil, err
 	}
 	return append([]byte(nil), w.Bytes()...), nil
@@ -256,7 +256,7 @@ func TestFastMarshalDirectRecoversAfterLarge(t *testing.T) {
 			t.Fatalf("large=%d: small responses hit %d/32 times after the large response", large, hits)
 		}
 		key := reflect.TypeOf(&sizeFastMsg{})
-		if h, ok := fastMarshalHint(key); !ok || h > 4*small {
+		if _, h, ok := fastMarshalHint(key); !ok || h > 4*small {
 			t.Fatalf("large=%d: hint = %d, want <= %d", large, h, 4*small)
 		}
 	}
@@ -313,7 +313,7 @@ func TestFastMarshalDirectRequiresVerifiedWriter(t *testing.T) {
 	msg := &nocopyStringMsg{s: string(bytes.Repeat([]byte("y"), 32<<10))}
 	encode := func() []byte {
 		w := &unmarkedWriter{w: newAckWriter()}
-		if err := fastMarshal(w, "size", remote.Reply, 7, msg); err != nil {
+		if err := fastMarshal(w, "size", remote.Reply, 7, msg, true); err != nil {
 			t.Fatalf("fastMarshal: %v", err)
 		}
 		return append([]byte(nil), w.w.Bytes()...)
@@ -326,7 +326,36 @@ func TestFastMarshalDirectRequiresVerifiedWriter(t *testing.T) {
 	if hits := atomic.LoadInt64(&fastMarshalHits); hits != 0 {
 		t.Fatalf("unmarked NocopyWrite used direct path %d times", hits)
 	}
-	if h, ok := fastMarshalHint(reflect.TypeOf(msg)); ok {
+	if _, h, ok := fastMarshalHint(reflect.TypeOf(msg)); ok {
 		t.Fatalf("unmarked NocopyWrite stored direct hint %d", h)
+	}
+}
+
+func TestFastMarshalDirectSmallSteadyAnd8KiBDecay(t *testing.T) {
+	setFastMarshalMode(t, true)
+	resetFastMarshalHints()
+	const small = 1024
+	key := reflect.TypeOf(&sizeFastMsg{})
+	for i := 0; i < 64; i++ {
+		marshalFastMsg(t, &sizeFastMsg{n: small})
+	}
+	e, hint, ok := fastMarshalHint(key)
+	if !ok || hint <= 0 {
+		t.Fatalf("hint missing after steady small: ok=%v hint=%d", ok, hint)
+	}
+	if got := atomic.LoadInt32(&e.smallStreak); got != 0 {
+		t.Fatalf("steady small streak = %d, want 0", got)
+	}
+	const large = 16 << 10
+	marshalFastMsg(t, &sizeFastMsg{n: large})
+	for i := 0; i < fastMarshalRecoverHits; i++ {
+		marshalFastMsg(t, &sizeFastMsg{n: small})
+	}
+	e, hint, ok = fastMarshalHint(key)
+	if !ok || hint > 4*small {
+		t.Fatalf("hint = %d after >8KiB decay, want <= %d", hint, 4*small)
+	}
+	if got := atomic.LoadInt32(&e.smallStreak); got != 0 {
+		t.Fatalf("decayed streak = %d, want 0", got)
 	}
 }

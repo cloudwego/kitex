@@ -37,8 +37,11 @@ type transMetaHandler struct {
 
 // Write exec before encode
 func (h *transMetaHandler) Write(ctx context.Context, conn net.Conn, sendMsg remote.Message) (context.Context, error) {
-	if c := remote.UnaryCallFromContext(ctx); c != nil && c.MetaPrepared && sendMsg.RPCRole() == remote.Client {
-		return ctx, nil
+	isProxylessClient := sendMsg.RPCRole() == remote.Client && remote.IsProxylessMessage(sendMsg)
+	if isProxylessClient {
+		if c := remote.UnaryCallFromContext(ctx); c != nil && c.MetaPrepared {
+			return ctx, nil
+		}
 	}
 	base := ctx
 	var err error
@@ -48,7 +51,7 @@ func (h *transMetaHandler) Write(ctx context.Context, conn net.Conn, sendMsg rem
 			return ctx, err
 		}
 	}
-	if sendMsg.RPCRole() == remote.Client && remote.IsUnaryThrift(sendMsg.RPCInfo()) {
+	if isProxylessClient {
 		ctx = remote.WithUnaryMetaValues(base, ctx)
 	}
 	return ctx, nil

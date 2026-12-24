@@ -237,9 +237,15 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 		return ctx, nil
 	}
 	fallback, _ := kc.opt.RemoteOpt.UnaryLifecycle.(remote.UnaryLifecycleDefaultTimeout)
-	rpcTimeout := func(ri rpcinfo.RPCInfo) time.Duration {
+	rpcTimeout := func(ri rpcinfo.RPCInfo, call *remote.UnaryCall) time.Duration {
 		configured := ri.Config().RPCTimeout()
-		if configured <= 0 && fallback != nil {
+		if configured > 0 {
+			return configured
+		}
+		if call != nil && call.GovernedRPCTimeout > 0 {
+			return call.GovernedRPCTimeout
+		}
+		if fallback != nil {
 			if d := fallback.DefaultUnaryRPCTimeout(); d > 0 {
 				return d
 			}
@@ -287,7 +293,7 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 					return err
 				}
 			}
-			if timeout := rpcTimeout(ri); timeout > 0 && time.Since(call.Begin) >= timeout {
+			if timeout := rpcTimeout(ri, call); timeout > 0 && time.Since(call.Begin) >= timeout {
 				call.FailureStage = remote.UnaryFailurePrepare
 				return kerrors.ErrRPCTimeout.WithCause(context.DeadlineExceeded)
 			}
@@ -327,7 +333,7 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 			// Wake a blocked read on a lifecycle fallback deadline as well
 			// as on parent cancellation, without touching a pooled call.
 			_, hasDeadline := actx.Deadline()
-			defaultDeadline := fallback != nil && hasDeadline && ri.Config().RPCTimeout() <= 0
+			defaultDeadline := (fallback != nil || call.GovernedRPCTimeout > 0) && hasDeadline && ri.Config().RPCTimeout() <= 0
 			if call.Conn != nil && (actx.ParentDone() != nil || defaultDeadline) {
 				actx.SetCancelConn(call.Conn)
 			}
@@ -381,8 +387,13 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 		actx := remote.NewAttemptContext(ctx, call, 0)
 		defer actx.Close()
 		ctx = actx
-		call.Request = remote.NewMessageWithSharedHeaders(request, ri, remote.Call, remote.Client, remote.UsesSharedHeaders(kc.opt.RemoteOpt.UnaryLifecycle))
-		call.Response = remote.NewMessageWithSharedHeaders(response, ri, remote.Reply, remote.Client, remote.UsesSharedHeaders(kc.opt.RemoteOpt.UnaryLifecycle))
+		usesShared := remote.UsesSharedHeaders(kc.opt.RemoteOpt.UnaryLifecycle)
+		call.Request = remote.NewMessageWithSharedHeaders(request, ri, remote.Call, remote.Client, usesShared)
+		call.Response = remote.NewMessageWithSharedHeaders(response, ri, remote.Reply, remote.Client, usesShared)
+		if !usesShared {
+			remote.MarkProxylessMessage(call.Request)
+			remote.MarkProxylessMessage(call.Response)
+		}
 		call.Request.SetPayloadCodec(kc.opt.RemoteOpt.PayloadCodec)
 		handedOff := false
 		defer func() {
@@ -421,12 +432,12 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 			// The workerless path arms the IO deadline after prepare. Arm the
 			// same attempt context before prepare so a context-aware
 			// ClientPrepare is cancelled by the attempt deadline too.
-			timeout := rpcTimeout(ri)
-			if timeout > 0 {
-				timeout -= time.Since(call.Begin)
+			budget := rpcTimeout(ri, call)
+			if budget > 0 {
+				timeout := budget - time.Since(call.Begin)
 				if timeout <= 0 {
 					call.FailureStage = remote.UnaryFailurePrepare
-					return makeTimeoutErr(origCtx, callBegin, rpcTimeout(ri))
+					return makeTimeoutErr(origCtx, callBegin, budget)
 				}
 				actx.SetDeadline(timeout)
 				timer.arm(actx)
@@ -441,17 +452,20 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 					// context: 123 (parent cancel) / 124 (parent deadline) /
 					// 103 (RPC budget). A handler's self-made timeout/cancel
 					// with a live parent and unspent budget stays a local 119.
-					return makeTimeoutErr(origCtx, callBegin, rpcTimeout(ri))
+					return makeTimeoutErr(origCtx, callBegin, rpcTimeout(ri, call))
 				}
 				return err
 			}
 		}
-		timeout := rpcTimeout(ri)
+		// Snapshot the effective timeout before handing off to run/RunTask: the
+		// worker or runWithoutWorker recycles call on completion.
+		effectiveTimeout := rpcTimeout(ri, call)
+		timeout := effectiveTimeout
 		if timeout > 0 {
 			timeout -= time.Since(call.Begin)
 			if timeout <= 0 {
 				call.FailureStage = remote.UnaryFailurePrepare
-				return makeTimeoutErr(origCtx, callBegin, rpcTimeout(ri))
+				return makeTimeoutErr(origCtx, callBegin, effectiveTimeout)
 			}
 		}
 		handedOff = true
@@ -480,9 +494,8 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 			// already be visible through Err while its watcher is still pending.
 			attemptCanceled, err = runWithoutWorker(ctx, actx, call, nil, run)
 		} else {
-			var workerCtx context.Context
-			workerCtx, err = workerPool.RunTask(ctx, timeout, call, nil, run)
-			attemptCanceled = err != nil && err == workerCtx.Err()
+			actx.Init()
+			_, attemptCanceled, err = attemptWorkerPool.RunTask(ctx, timeout, call, nil, run)
 			if attemptCanceled {
 				// RunTask cancels its child context. Wake any blocked I/O on
 				// the attempt before Close clears its connection hook.
@@ -501,7 +514,7 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 					pref.PreferAttemptError(origCtx, err) {
 					business := false
 					if ddl, ok := origCtx.Deadline(); ok {
-						business = isBusinessTimeout(callBegin, rpcTimeout(ri), ddl,
+						business = isBusinessTimeout(callBegin, effectiveTimeout, ddl,
 							rpctimeout.LoadBusinessTimeoutThreshold())
 					}
 					if !business {
@@ -509,7 +522,7 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 					}
 				}
 			}
-			return makeTimeoutErr(origCtx, callBegin, rpcTimeout(ri))
+			return makeTimeoutErr(origCtx, callBegin, effectiveTimeout)
 		}
 		return err
 	}, nil

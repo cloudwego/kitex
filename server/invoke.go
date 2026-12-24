@@ -94,6 +94,7 @@ func (s *tInvoker) newInvokeHandler() (handler invoke.Handler, err error) {
 	}
 	hdlr.(remote.InvokeHandleFuncSetter).SetInvokeHandleFunc(s.eps)
 	pl := remote.NewTransPipeline(hdlr)
+	pl.SetRequestContextDecorator(opt.RequestContextDecorator)
 	hdlr.SetPipeline(pl)
 	for _, ib := range opt.Inbounds {
 		pl.AddInboundHandler(ib)

@@ -138,6 +138,9 @@ func NewRPCStats() RPCStats {
 // Record implements the RPCStats interface.
 // It only record once for each event, it will ignore follow events with the same Index()
 func (r *rpcStats) Record(ctx context.Context, e stats.Event, status stats.Status, info string) {
+	if e.Level() > r.level {
+		return
+	}
 	r.RecordAt(ctx, e, status, info, time.Now())
 }
 
@@ -327,6 +330,7 @@ func (r *rpcStats) SetLevel(level stats.Level) {
 // Reset resets the stats.
 func (r *rpcStats) Reset() {
 	r.level = 0
+	r.copied = false
 	if r.err.Load() != nil {
 		r.err.Store(nil)
 	}

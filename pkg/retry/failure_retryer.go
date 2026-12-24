@@ -25,6 +25,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bytedance/gopkg/cloud/metainfo"
+
 	"github.com/cloudwego/kitex/internal/backward"
 	"github.com/cloudwego/kitex/pkg/circuitbreak"
 	"github.com/cloudwego/kitex/pkg/kerrors"
@@ -89,6 +91,7 @@ func (r *failureRetryer) Do(ctx context.Context, rpcCall RPCCallFunc, firstRI rp
 	var callCosts strings.Builder
 	var cRI rpcinfo.RPCInfo
 	cbKey, _ := r.cbContainer.cbCtl.GetKey(ctx, req)
+	isolate := retryTimes > 0 && metainfo.HasBackwardValues(ctx)
 	defer func() {
 		if panicInfo := recover(); panicInfo != nil {
 			err = panicToErr(ctx, panicInfo, firstRI)
@@ -123,7 +126,11 @@ func (r *failureRetryer) Do(ctx context.Context, rpcCall RPCCallFunc, firstRI rp
 			recordRetryStat(cbKey, r.cbContainer.cbPanel, callTimes)
 		}
 		curResp = newRespFunc()
-		attemptCtx = backward.Fork(ctx)
+		if isolate {
+			attemptCtx = backward.Fork(ctx)
+		} else {
+			attemptCtx = ctx
+		}
 		cRI, err = rpcCall(attemptCtx, r, req, curResp)
 		callCosts.WriteString(strconv.FormatInt(time.Since(callStart).Microseconds(), 10))
 
@@ -134,7 +141,9 @@ func (r *failureRetryer) Do(ctx context.Context, rpcCall RPCCallFunc, firstRI rp
 			break
 		}
 	}
-	backward.Publish(attemptCtx)
+	if isolate {
+		backward.Publish(attemptCtx)
+	}
 	shallowCopyResults(curResp, resp)
 	recordRetryInfo(cRI, callTimes, callCosts.String())
 	if err == nil && callTimes == 1 {

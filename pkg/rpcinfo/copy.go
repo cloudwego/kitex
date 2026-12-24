@@ -73,7 +73,17 @@ func copyEndpointInfo(ei EndpointInfo) EndpointInfo {
 		address:     ei.Address(),
 	}
 	if v, ok := ei.(*endpointInfo); ok {
-		p.tags = copyMap(v.tags)
+		if !v.tagsDirty {
+			if v.baseSnap != nil && len(v.baseSnap.tags) > 0 {
+				p.tags = copyMap(v.baseSnap.tags)
+				p.tagsDirty = true
+			} else {
+				p.tags = make(map[string]string)
+			}
+		} else {
+			p.tags = copyMap(v.tags)
+			p.tagsDirty = len(p.tags) > 0
+		}
 	} else {
 		p.tags = make(map[string]string)
 	}

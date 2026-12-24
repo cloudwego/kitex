@@ -9,7 +9,7 @@ import (
 )
 
 func TestPublishSelectedAttempt(t *testing.T) {
-	parent := metainfo.WithBackwardValues(context.Background())
+	parent := metainfo.WithBackwardValuesInline(context.Background())
 	// Exercise unchanged, changed and explicitly empty values in both
 	// the inline slots and the overflow map.
 	metainfo.SetBackwardValues(parent, "a", "old", "b", "old", "c", "old", "d", "old", "e", "old", "f", "old")
@@ -71,7 +71,7 @@ func TestForkInlineAllocations(t *testing.T) {
 	if got := testing.AllocsPerRun(100, func() { Publish(Fork(empty)) }); got != 0 {
 		t.Fatalf("allocated without a receiver: %v", got)
 	}
-	ctx := metainfo.WithBackwardValues(empty)
+	ctx := metainfo.WithBackwardValuesInline(empty)
 	metainfo.SetBackwardValue(ctx, "seed", "caller")
 	// Alternate values so each measured call publishes a change, even
 	// after AllocsPerRun has warmed up the receiver.

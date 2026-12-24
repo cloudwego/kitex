@@ -19,6 +19,8 @@ package thrift
 import (
 	"fmt"
 	"reflect"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -75,6 +77,9 @@ const (
 	// fastMarshalRecoverHits is the number of consecutive small hits that
 	// lower an oversized hint back to the observed payload size.
 	fastMarshalRecoverHits = 4
+	// fastMarshalMinDecaySize is the smallest reservation worth decaying; a
+	// hint at or below this size cannot cause meaningful over-allocation.
+	fastMarshalMinDecaySize = 8 * 1024
 
 	// The direct path commits the actual written length with MallocAck, so its
 	// reservation only needs a small growth margin. A larger slack would be
@@ -98,16 +103,16 @@ type fastMarshalEntry struct {
 	smallStreak int32
 }
 
-func fastMarshalHint(key reflect.Type) (int, bool) {
+func fastMarshalHint(key reflect.Type) (*fastMarshalEntry, int, bool) {
 	if e := fastMarshalRecent.Load(); e != nil && e.typ == key {
-		return int(atomic.LoadInt64(&e.value)), true
+		return e, int(atomic.LoadInt64(&e.value)), true
 	}
 	if v, ok := fastMarshalHints.Load(key); ok {
 		e := v.(*fastMarshalEntry)
 		fastMarshalRecent.Store(e)
-		return int(atomic.LoadInt64(&e.value)), true
+		return e, int(atomic.LoadInt64(&e.value)), true
 	}
-	return 0, false
+	return nil, 0, false
 }
 
 // storeFastMarshalHint keeps a high-water mark per message type instead of the
@@ -119,19 +124,13 @@ func fastMarshalHint(key reflect.Type) (int, bool) {
 // The direct reservation was clamped to fastMarshalMaxEstimate, so a response
 // well below it should not keep reserving a megabyte. The streak bounds the
 // lowering: alternating large responses reset it and only pay one fallback.
-func noteFastMarshalHit(key reflect.Type, usable, written int) {
-	if usable <= fastMarshalMaxEstimate/4 || written <= 0 || written*4 >= usable {
-		v, ok := fastMarshalHints.Load(key)
-		if ok {
-			atomic.StoreInt32(&v.(*fastMarshalEntry).smallStreak, 0)
+func noteFastMarshalHit(e *fastMarshalEntry, usable, written int) {
+	if usable <= fastMarshalMinDecaySize || written <= 0 || written*4 >= usable {
+		if atomic.LoadInt32(&e.smallStreak) != 0 {
+			atomic.StoreInt32(&e.smallStreak, 0)
 		}
 		return
 	}
-	v, ok := fastMarshalHints.Load(key)
-	if !ok {
-		return
-	}
-	e := v.(*fastMarshalEntry)
 	if atomic.AddInt32(&e.smallStreak, 1) < fastMarshalRecoverHits {
 		return
 	}
@@ -140,13 +139,10 @@ func noteFastMarshalHit(key reflect.Type, usable, written int) {
 	fastMarshalRecent.Store(e)
 }
 
-func storeFastMarshalHint(key reflect.Type, payloadLen int) {
+func growFastMarshalHint(e *fastMarshalEntry, payloadLen int) {
 	if payloadLen <= 0 || payloadLen > fastMarshalMaxHint {
 		return
 	}
-	v, _ := fastMarshalHints.LoadOrStore(key, &fastMarshalEntry{typ: key})
-	e := v.(*fastMarshalEntry)
-	fastMarshalRecent.Store(e)
 	for {
 		old := atomic.LoadInt64(&e.value)
 		if int64(payloadLen) <= old {
@@ -156,6 +152,22 @@ func storeFastMarshalHint(key reflect.Type, payloadLen int) {
 			return
 		}
 	}
+}
+
+func storeFastMarshalHint(key reflect.Type, payloadLen int) {
+	if payloadLen <= 0 || payloadLen > fastMarshalMaxHint {
+		return
+	}
+	if v, ok := fastMarshalHints.Load(key); ok {
+		e := v.(*fastMarshalEntry)
+		fastMarshalRecent.Store(e)
+		growFastMarshalHint(e, payloadLen)
+		return
+	}
+	v, _ := fastMarshalHints.LoadOrStore(key, &fastMarshalEntry{typ: key})
+	e := v.(*fastMarshalEntry)
+	fastMarshalRecent.Store(e)
+	growFastMarshalHint(e, payloadLen)
 }
 
 // fastMarshalDirect encodes into the output writer's unpublished reservation
@@ -170,7 +182,7 @@ func storeFastMarshalHint(key reflect.Type, payloadLen int) {
 func fastMarshalDirect(out bufiox.Writer, nw remote.NocopyWrite, key reflect.Type,
 	methodName string, msgType remote.MessageType, seqID int32, msg thrift.FastCodec, beginLen int,
 ) (error, bool) {
-	hint, ok := fastMarshalHint(key)
+	e, hint, ok := fastMarshalHint(key)
 	if !ok || hint <= 0 {
 		return nil, false
 	}
@@ -192,10 +204,16 @@ func fastMarshalDirect(out bufiox.Writer, nw remote.NocopyWrite, key reflect.Typ
 	written, panicked := 0, false
 	func() {
 		defer func() {
-			if recover() != nil {
-				panicked = true
+			if r := recover(); r != nil {
+				if re, ok := r.(runtime.Error); ok && (strings.Contains(re.Error(), "bounds out of range") || strings.Contains(re.Error(), "index out of range")) {
+					panicked = true
+					return
+				}
+				panic(r)
 			}
 		}()
+		// Custom FastCodec implementations must write exactly BLength bytes;
+		// a short or mismatched length cannot be recovered by the direct path.
 		written = msg.FastWriteNocopy(payload, nw)
 	}()
 	if !panicked {
@@ -209,9 +227,9 @@ func fastMarshalDirect(out bufiox.Writer, nw remote.NocopyWrite, key reflect.Typ
 		// Only the contiguous part is what the reservation must fit next
 		// time; the direct-linked bodies are counted by the writer.
 		if written > hint {
-			storeFastMarshalHint(key, written)
+			growFastMarshalHint(e, written)
 		}
-		noteFastMarshalHit(key, usable, written)
+		noteFastMarshalHit(e, usable, written)
 		if fastMarshalStats.Load() {
 			atomic.AddInt64(&fastMarshalHits, 1)
 		}
@@ -245,10 +263,13 @@ func fastMarshalDirect(out bufiox.Writer, nw remote.NocopyWrite, key reflect.Typ
 }
 
 // encodeFastThrift encode with the FastCodec way
-func fastMarshal(out bufiox.Writer, methodName string, msgType remote.MessageType, seqID int32, msg thrift.FastCodec) error {
+func fastMarshal(out bufiox.Writer, methodName string, msgType remote.MessageType, seqID int32, msg thrift.FastCodec, allowDirect bool) error {
 	nw, _ := out.(remote.NocopyWrite)
-	_, directSafe := out.(remote.FastMarshalDirectWriter)
-	direct := nw != nil && directSafe && fastMarshalDirectOn()
+	direct := false
+	if allowDirect && nw != nil {
+		_, directSafe := out.(remote.FastMarshalDirectWriter)
+		direct = nw != nil && directSafe && fastMarshalDirectOn()
+	}
 	// nocopy write is a special implementation of linked buffer, only bytebuffer implement NocopyWrite do FastWrite
 	msgBeginLen := thrift.Binary.MessageBeginLength(methodName)
 	// The exact-size path needs a full BLength walk over the message. The
@@ -275,7 +296,7 @@ func fastMarshal(out bufiox.Writer, methodName string, msgType remote.MessageTyp
 			inline = payloadLen
 		}
 		key := reflect.TypeOf(msg)
-		if h, ok := fastMarshalHint(key); !ok || inline > h {
+		if _, h, ok := fastMarshalHint(key); !ok || inline > h {
 			storeFastMarshalHint(key, inline)
 		}
 	}

@@ -46,6 +46,14 @@ func WithUnaryLifecycle(h remote.UnaryLifecycle) Option {
 	}}
 }
 
+// WithRequestContextDecorator installs the per-server request context
+// decorator used for native Proxyless unary messages.
+func WithRequestContextDecorator(decorate remote.RequestContextDecorator) Option {
+	return Option{F: func(o *internal_server.Options, di *utils.Slice) {
+		o.RemoteOpt.RequestContextDecorator = decorate
+	}}
+}
+
 // WithServerBasicInfo provides initial information for client endpoint in RPCInfo.
 func WithServerBasicInfo(ebi *rpcinfo.EndpointBasicInfo) Option {
 	return Option{F: func(o *internal_server.Options, di *utils.Slice) {

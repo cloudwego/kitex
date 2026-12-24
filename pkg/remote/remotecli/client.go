@@ -44,11 +44,12 @@ var clientPool = &sync.Pool{
 }
 
 type client struct {
-	transHdlr   remote.TransHandler
-	connManager *ConnWrapper
-	conn        net.Conn
-	unary       bool
-	writeCtx    context.Context
+	transHdlr    remote.TransHandler
+	connManager  *ConnWrapper
+	conn         net.Conn
+	unary        bool
+	hasLifecycle bool
+	writeCtx     context.Context
 }
 
 // NewClient creates a new Client using the given params.
@@ -65,7 +66,11 @@ func NewClient(ctx context.Context, ri rpcinfo.RPCInfo, handler remote.TransHand
 		}
 	}
 	dialer := opt.Dialer
-	call := remote.UnaryCallFromContext(ctx)
+	hasLifecycle := opt.UnaryLifecycle != nil
+	var call *remote.UnaryCall
+	if hasLifecycle {
+		call = remote.UnaryCallFromContext(ctx)
+	}
 	if call != nil {
 		call.ConnectStart = time.Now()
 		dialer = call.Dialer(dialer)
@@ -91,7 +96,8 @@ func NewClient(ctx context.Context, ri rpcinfo.RPCInfo, handler remote.TransHand
 	}
 	cli := clientPool.Get().(*client)
 	cli.init(handler, cm, rawConn)
-	cli.unary = call != nil || remote.IsUnaryThrift(ri)
+	cli.unary = call != nil
+	cli.hasLifecycle = hasLifecycle
 	return cli, nil
 }
 
@@ -103,6 +109,7 @@ func (c *client) Recycle() {
 	c.connManager = nil
 	c.conn = nil
 	c.unary = false
+	c.hasLifecycle = false
 	c.writeCtx = nil
 	clientPool.Put(c)
 }
@@ -116,22 +123,24 @@ func (c *client) init(handler remote.TransHandler, cm *ConnWrapper, conn net.Con
 // Send is blocked.
 func (c *client) Send(ctx context.Context, ri rpcinfo.RPCInfo, req remote.Message) (err error) {
 	written, err := c.transHdlr.Write(ctx, c.conn, req)
-	if err == nil && remote.UnaryCallFromContext(ctx) == nil && remote.IsUnaryThrift(ri) {
-		// Ordinary Send and Recv are separate calls. Carry the values from
-		// WriteMeta across that boundary without adopting its timeout.
+	if err == nil && c.hasLifecycle && remote.UnaryCallFromContext(ctx) == nil && remote.IsUnaryThrift(ri) {
+		// Unary lifecycle Send and Recv are separate calls. Carry the values
+		// from WriteMeta across that boundary without adopting its timeout.
 		c.writeCtx = written
 	}
 	if err != nil {
-		if call := remote.UnaryCallFromContext(ctx); call != nil {
-			call.FailureStage = remote.UnaryFailureSend
-			if call.Attempt != nil {
-				if ctxErr := call.Attempt.Err(); ctxErr != nil {
-					err = ctxErr
+		if c.hasLifecycle {
+			if call := remote.UnaryCallFromContext(ctx); call != nil {
+				call.FailureStage = remote.UnaryFailureSend
+				if call.Attempt != nil {
+					if ctxErr := call.Attempt.Err(); ctxErr != nil {
+						err = ctxErr
+					}
 				}
-			}
-			err = call.FinishClient(ctx, err)
-			if call.Attempt != nil {
-				call.Attempt.ClearCancelHook()
+				err = call.FinishClient(ctx, err)
+				if call.Attempt != nil {
+					call.Attempt.ClearCancelHook()
+				}
 			}
 		}
 		c.connManager.ReleaseConn(err, ri)
@@ -149,19 +158,17 @@ func (c *client) Recv(ctx context.Context, ri rpcinfo.RPCInfo, resp remote.Messa
 			ctx = remote.WithUnaryMetaValues(ctx, c.writeCtx)
 		}
 		ctx, err = c.transHdlr.Read(ctx, c.conn, resp)
-		call := remote.UnaryCallFromContext(ctx)
+		var call *remote.UnaryCall
+		if c.hasLifecycle {
+			call = remote.UnaryCallFromContext(ctx)
+		}
 		if call != nil {
 			err = call.FinishClient(ctx, err)
 		}
-		// The ordinary Thrift client (including SHMIPC) and the unary
-		// lifecycle must agree on which replies may publish metadata and
-		// on the retry classification of a failed metadata handler.
-		if call != nil || remote.IsUnaryThrift(ri) {
+		// Only the unary lifecycle changes reply metadata/retry handling.
+		// Ordinary Thrift clients (including SHMIPC) keep the upstream path.
+		if call != nil {
 			reuse := false
-			if call == nil && ctx.Err() != nil {
-				// The caller may have returned while Read was blocked.
-				err = ctx.Err()
-			}
 			if err == nil {
 				_, err = c.transHdlr.OnMessage(ctx, nil, resp)
 				if err != nil {
@@ -230,11 +237,13 @@ func (c *client) Recv(ctx context.Context, ri rpcinfo.RPCInfo, resp remote.Messa
 		time.Sleep(time.Millisecond / 2)
 	}
 
-	if call := remote.UnaryCallFromContext(ctx); call != nil && call.Attempt != nil {
-		// The hook must be gone before the connection returns to the pool.
-		// ClearCancelHook waits for an in-flight hook, so a concurrent parent
-		// cancel cannot close a connection that is already reusable.
-		call.Attempt.ClearCancelHook()
+	if c.hasLifecycle {
+		if call := remote.UnaryCallFromContext(ctx); call != nil && call.Attempt != nil {
+			// The hook must be gone before the connection returns to the pool.
+			// ClearCancelHook waits for an in-flight hook, so a concurrent parent
+			// cancel cannot close a connection that is already reusable.
+			call.Attempt.ClearCancelHook()
+		}
 	}
 	if c.connManager != nil {
 		c.connManager.ReleaseConn(err, releaseRI)

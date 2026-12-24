@@ -62,7 +62,7 @@ func TestUnaryThriftReplyProtocol(t *testing.T) {
 		req, want transport.Protocol
 		header    bool
 	}{
-		{transport.TTHeaderFramed, transport.TTHeader, true},
+		{transport.TTHeaderFramed, transport.TTHeaderFramed, true},
 		{transport.TTHeaderFramed, transport.PurePayload, false},
 		{transport.TTHeaderFramed | transport.TTHeaderStreaming, transport.TTHeaderFramed | transport.TTHeaderStreaming, true},
 	} {
@@ -323,6 +323,7 @@ func TestDefaultCodec_DecodeVerifiedTTHeader(t *testing.T) {
 		totalLen:   int(totalLen),
 	}
 	ctx, recvMsg := initServerRecvMsg(ctx)
+	remote.MarkProxylessMessage(recvMsg)
 	if err := dc.Decode(ctx, recvMsg, vb); err != nil {
 		t.Fatal(err)
 	}

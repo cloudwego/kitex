@@ -127,7 +127,7 @@ func (a HeaderAccess) StringValueBorrowed(key string) (string, bool) {
 }
 
 func (a HeaderAccess) SetInt(id uint16, value string) { a.change(true, id, "", value, false) }
-func (a HeaderAccess) SetString(key, value string) { a.change(false, 0, key, value, false) }
+func (a HeaderAccess) SetString(key, value string)    { a.change(false, 0, key, value, false) }
 
 // SetStringPairs writes consecutive key/value string pairs in one
 // shared-block batch (single sync and single seal), preserving last-wins
@@ -149,7 +149,7 @@ func (a HeaderAccess) SetStringPairs(kvs []string) {
 }
 
 func (a HeaderAccess) DeleteInt(id uint16)     { a.change(true, id, "", "", true) }
-func (a HeaderAccess) DeleteString(key string)        { a.change(false, 0, key, "", true) }
+func (a HeaderAccess) DeleteString(key string) { a.change(false, 0, key, "", true) }
 
 // SetStringBytes writes a string header from a reusable byte buffer (for
 // example a stack [24]byte filled by strconv.AppendInt). The bytes are copied
@@ -862,7 +862,7 @@ func (a HeaderAccess) ReadServerMetaInfo(ctx context.Context) (context.Context, 
 		metaSlabMaxItem = 8 << 10
 	)
 	need := totalBytes
-	reserveTail := s.ownedArena == nil
+	reserveTail := ok && s.ownedArena == nil
 	if reserveTail {
 		need += 256
 	}
@@ -880,7 +880,7 @@ func (a HeaderAccess) ReadServerMetaInfo(ctx context.Context) (context.Context, 
 		wireHeaderStats.wireOwnedBytes.Add(uint64(totalBytes))
 	}
 	data := s.block.data
-	arena := unsafe.String(&buf[0], len(buf))
+	base := unsafe.Pointer(unsafe.SliceData(buf))
 	if ok {
 		if reserveTail {
 			s.ownedArena = buf[totalBytes : totalBytes : totalBytes+256]
@@ -905,8 +905,8 @@ func (a HeaderAccess) ReadServerMetaInfo(ctx context.Context) (context.Context, 
 				valAt = pos
 				pos += valLen
 			}
-			key := arena[keyAt : keyAt+keyLen]
-			val := arena[valAt : valAt+valLen]
+			key := unsafe.String((*byte)(unsafe.Add(base, keyAt)), keyLen)
+			val := unsafe.String((*byte)(unsafe.Add(base, valAt)), valLen)
 			switch h.category {
 			case metainfo.CategoryPersistent:
 				sink.SetPersistent(pi, key, val)
@@ -955,8 +955,8 @@ func (a HeaderAccess) ReadServerMetaInfo(ctx context.Context) (context.Context, 
 			pos += valLen
 		}
 		entries[i] = metainfo.Entry{
-			Key:      arena[keyAt : keyAt+keyLen],
-			Value:    arena[valAt : valAt+valLen],
+			Key:      unsafe.String((*byte)(unsafe.Add(base, keyAt)), keyLen),
+			Value:    unsafe.String((*byte)(unsafe.Add(base, valAt)), valLen),
 			Category: h.category,
 		}
 	}
@@ -1323,12 +1323,8 @@ func (a HeaderAccess) DecodeTTHeader(ctx context.Context, in bufiox.Reader) (tth
 		return p, err
 	}
 	if a.info != nil {
-		if !reuse || intInfo == nil {
-			legacyPutInt(a.info, p.IntInfo)
-		}
-		if !reuse || strInfo == nil {
-			legacyPutStr(a.info, p.StrInfo)
-		}
+		legacyPutInt(a.info, p.IntInfo)
+		legacyPutStr(a.info, p.StrInfo)
 	}
 	return p, nil
 }
@@ -1532,12 +1528,8 @@ func (a HeaderAccess) DecodeTTHeaderInfo(ctx context.Context, in bufiox.Reader, 
 		return p, err
 	}
 	if a.info != nil {
-		if !reuse || intInfo == nil {
-			legacyPutInt(a.info, p.IntInfo)
-		}
-		if !reuse || strInfo == nil {
-			legacyPutStr(a.info, p.StrInfo)
-		}
+		legacyPutInt(a.info, p.IntInfo)
+		legacyPutStr(a.info, p.StrInfo)
 	}
 	return p, nil
 }

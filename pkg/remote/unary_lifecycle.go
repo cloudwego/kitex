@@ -170,6 +170,12 @@ type UnaryCall struct {
 	// ChangedFieldsKnown is true; an older SO does not report the mask.
 	ChangedFields      HeaderChangeMask
 	ChangedFieldsKnown bool
+	// GovernedRPCTimeout holds a per-call timeout discovered during
+	// ClientPrepare when the configured RPC timeout is nonpositive (including
+	// a locked zero). When positive, the unary client prefers it over the
+	// static UnaryLifecycleDefaultTimeout fallback without mutating a locked
+	// RPCConfig.
+	GovernedRPCTimeout time.Duration
 	// FusedBegin is set when the transport already parsed TTHeader and ran
 	// ingress BEGIN natively. ServerBegin then skips the CGO begin call and
 	// applies this result instead. fusedBegin backs the pointer so the pooled

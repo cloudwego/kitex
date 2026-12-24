@@ -16,6 +16,7 @@ import (
 	"github.com/cloudwego/kitex/pkg/kerrors"
 	"github.com/cloudwego/kitex/pkg/remote"
 	"github.com/cloudwego/kitex/pkg/rpcinfo/remoteinfo"
+	"github.com/cloudwego/kitex/pkg/rpctimeout"
 	"github.com/cloudwego/kitex/transport"
 )
 
@@ -387,4 +388,216 @@ func testDefaultBudgetWakesRead(t *testing.T, prepareOnCaller bool) {
 	case <-timer.C:
 		t.Fatal("fallback deadline did not unblock Recv and run ClientFinish")
 	}
+}
+
+func TestUnaryLockedWorkerCancelWakesBlockedDial(t *testing.T) {
+	h := &connectRetryHooks{}
+	h.prepareOnCaller = false
+	h.badAddr = "127.0.0.1:23450"
+	var prepareHasDone bool
+	h.prepare = func(_ context.Context, c *remote.UnaryCall) error {
+		prepareHasDone = c.Attempt != nil && c.Attempt.Done() != nil
+		remoteinfo.AsRemoteInfo(c.Request.RPCInfo().To()).SetInstance(discovery.NewInstance("tcp", h.badAddr, 1, nil))
+		return nil
+	}
+	left, right := net.Pipe()
+	defer right.Close()
+	defer left.Close()
+	started, block, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	d := remote.SynthesizedDialer{DialFunc: func(_, _ string, _ time.Duration) (net.Conn, error) {
+		close(started)
+		<-block
+		return left, nil
+	}}
+	h.finish = func(_ context.Context, c *remote.UnaryCall) error {
+		if !errors.Is(c.Err, context.DeadlineExceeded) {
+			t.Errorf("finish error = %v, want context.DeadlineExceeded", c.Err)
+		}
+		close(finished)
+		return nil
+	}
+	cli, err := testservice.NewClient("meshlib.test", client.WithUnaryLifecycle(h),
+		client.WithTransportProtocol(transport.TTHeaderFramed),
+		client.WithRPCTimeout(100*time.Millisecond),
+		client.WithConnectTimeout(5*time.Second),
+		client.WithDialer(d))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := make(chan error, 1)
+	go func() {
+		_, err := cli.EchoPingPong(context.Background(), &kt.Request{})
+		result <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		close(block)
+		t.Fatal("worker did not reach dialer")
+	}
+	select {
+	case err := <-result:
+		if !kerrors.IsTimeoutError(err) {
+			close(block)
+			t.Fatalf("expected RPC timeout, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		close(block)
+		t.Fatal("locked RPC timeout did not return")
+	}
+	select {
+	case <-finished:
+	case <-time.After(2 * time.Second):
+		close(block)
+		t.Fatal("actx.Cancel did not wake blocked dialUnary worker")
+	}
+	close(block)
+	if !prepareHasDone {
+		t.Fatal("worker path did not initialize AttemptContext.Done() before RunTask")
+	}
+	_ = right.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, rerr := right.Read(make([]byte, 1)); n != 0 || rerr != io.EOF {
+		t.Fatalf("late dialed connection was not closed without writing: n=%d err=%v", n, rerr)
+	}
+}
+
+type deadlineOnlyContext struct {
+	context.Context
+	dl time.Time
+}
+
+func (c deadlineOnlyContext) Deadline() (time.Time, bool) { return c.dl, true }
+func (c deadlineOnlyContext) Done() <-chan struct{}       { return nil }
+func (c deadlineOnlyContext) Err() error {
+	if !time.Now().Before(c.dl) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func TestUnaryLockedWorkerDeadlineOnlyParentWakesEarly(t *testing.T) {
+	h := &connectRetryHooks{}
+	h.prepareOnCaller = false
+	h.badAddr = "127.0.0.1:23450"
+	h.prepare = func(_ context.Context, c *remote.UnaryCall) error {
+		remoteinfo.AsRemoteInfo(c.Request.RPCInfo().To()).SetInstance(discovery.NewInstance("tcp", h.badAddr, 1, nil))
+		return nil
+	}
+	left, right := net.Pipe()
+	defer right.Close()
+	defer left.Close()
+	started, block, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	d := remote.SynthesizedDialer{DialFunc: func(_, _ string, _ time.Duration) (net.Conn, error) {
+		close(started)
+		<-block
+		return left, nil
+	}}
+	h.finish = func(_ context.Context, c *remote.UnaryCall) error {
+		if !errors.Is(c.Err, context.DeadlineExceeded) {
+			t.Errorf("finish error = %v, want context.DeadlineExceeded", c.Err)
+		}
+		close(finished)
+		return nil
+	}
+	cli, err := testservice.NewClient("meshlib.test", client.WithUnaryLifecycle(h),
+		client.WithTransportProtocol(transport.TTHeaderFramed),
+		client.WithRPCTimeout(5*time.Second),
+		client.WithConnectTimeout(5*time.Second),
+		client.WithDialer(d))
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent := deadlineOnlyContext{Context: context.Background(), dl: time.Now().Add(80 * time.Millisecond)}
+	result := make(chan error, 1)
+	start := time.Now()
+	go func() {
+		_, err := cli.EchoPingPong(parent, &kt.Request{})
+		result <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		close(block)
+		t.Fatal("worker did not reach dialer")
+	}
+	select {
+	case err := <-result:
+		if elapsed := time.Since(start); elapsed > time.Second {
+			close(block)
+			t.Fatalf("deadline-only parent took %v (err=%v), want ~80ms", elapsed, err)
+		}
+		if err == nil {
+			close(block)
+			t.Fatal("expected deadline error, got nil")
+		}
+	case <-time.After(time.Second):
+		close(block)
+		t.Fatal("deadline-only parent did not wake blocked worker before RPCTimeout")
+	}
+	select {
+	case <-finished:
+	case <-time.After(2 * time.Second):
+		close(block)
+		t.Fatal("actx.Cancel did not wake blocked dialUnary worker")
+	}
+	close(block)
+	_ = right.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, rerr := right.Read(make([]byte, 1)); n != 0 || rerr != io.EOF {
+		t.Fatalf("late dialed connection was not closed without writing: n=%d err=%v", n, rerr)
+	}
+}
+
+func TestUnaryLockedZeroUsesGovernedRPCTimeout(t *testing.T) {
+	t.Run("shorter than static default", func(t *testing.T) {
+		addr := governedSilentServer(t)
+		h := &timeoutRetryHooks{fallback: 5 * time.Second}
+		h.prepareOnCaller = true
+		h.prepare = func(_ context.Context, c *remote.UnaryCall) error {
+			c.GovernedRPCTimeout = 80 * time.Millisecond
+			remoteinfo.AsRemoteInfo(c.Request.RPCInfo().To()).SetInstance(discovery.NewInstance("tcp", addr, 1, nil))
+			return nil
+		}
+		cli, err := testservice.NewClient("meshlib.test", client.WithUnaryLifecycle(h),
+			client.WithTransportProtocol(transport.TTHeaderFramed), client.WithRPCTimeout(0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err = cli.EchoPingPong(context.Background(), &kt.Request{})
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("locked zero waited %v (err=%v), want governed 80ms", elapsed, err)
+		}
+		if !kerrors.IsTimeoutError(err) {
+			t.Fatalf("expected RPC timeout, got %v", err)
+		}
+	})
+
+	t.Run("longer than static default preserves business timeout", func(t *testing.T) {
+		prev := rpctimeout.LoadGlobalNeedFineGrainedErrCode()
+		rpctimeout.EnableGlobalNeedFineGrainedErrCode()
+		t.Cleanup(func() {
+			if !prev {
+				rpctimeout.DisableGlobalNeedFineGrainedErrCode()
+			}
+		})
+		addr := governedSilentServer(t)
+		h := &timeoutRetryHooks{fallback: 60 * time.Millisecond}
+		h.prepareOnCaller = true
+		h.prepare = func(_ context.Context, c *remote.UnaryCall) error {
+			c.GovernedRPCTimeout = 2 * time.Second
+			remoteinfo.AsRemoteInfo(c.Request.RPCInfo().To()).SetInstance(discovery.NewInstance("tcp", addr, 1, nil))
+			return nil
+		}
+		cli, err := testservice.NewClient("meshlib.test", client.WithUnaryLifecycle(h),
+			client.WithTransportProtocol(transport.TTHeaderFramed), client.WithRPCTimeout(0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		parent, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		defer cancel()
+		_, err = cli.EchoPingPong(parent, &kt.Request{})
+		if !errors.Is(err, kerrors.ErrTimeoutByBusiness) {
+			t.Fatalf("err = %v, want ErrTimeoutByBusiness when governed timeout (2s) outlives parent (150ms)", err)
+		}
+	})
 }

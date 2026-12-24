@@ -120,6 +120,7 @@ func (c thriftCodec) Marshal(ctx context.Context, message remote.Message, out re
 	}
 	msgType := message.MessageType()
 	seqID := message.RPCInfo().Invocation().SeqID()
+	allowDirect := remote.IsProxylessMessage(message)
 
 	// ???? for fixing resp==nil, err==nil? don't know
 	if err := codec.NewDataIfNeeded(methodName, message); err != nil {
@@ -130,10 +131,10 @@ func (c thriftCodec) Marshal(ctx context.Context, message remote.Message, out re
 		// if remote.Exception, we always use fastcodec
 		if transErr, ok := data.(*remote.TransError); ok {
 			ex := thrift.NewApplicationException(transErr.TypeID(), transErr.Error())
-			return fastMarshal(out, methodName, msgType, seqID, ex)
+			return fastMarshal(out, methodName, msgType, seqID, ex, allowDirect)
 		} else if err, ok := data.(error); ok {
 			ex := thrift.NewApplicationException(remote.InternalError, err.Error())
-			return fastMarshal(out, methodName, msgType, seqID, ex)
+			return fastMarshal(out, methodName, msgType, seqID, ex, allowDirect)
 		} else {
 			return fmt.Errorf("got %T for remote.Exception", data)
 		}
@@ -148,7 +149,7 @@ func (c thriftCodec) Marshal(ctx context.Context, message remote.Message, out re
 
 	// encode with FastWrite
 	if c.IsSet(FastWrite) && typecodec.FastCodec {
-		return fastMarshal(out, methodName, msgType, seqID, data.(thrift.FastCodec))
+		return fastMarshal(out, methodName, msgType, seqID, data.(thrift.FastCodec), allowDirect)
 	}
 
 	// generic call
@@ -163,7 +164,7 @@ func (c thriftCodec) Marshal(ctx context.Context, message remote.Message, out re
 
 	// try fallback to fastcodec or frugal even though CodecType=Basic
 	if typecodec.FastCodec {
-		return fastMarshal(out, methodName, msgType, seqID, data.(thrift.FastCodec))
+		return fastMarshal(out, methodName, msgType, seqID, data.(thrift.FastCodec), allowDirect)
 	}
 	if typecodec.Frugal {
 		return frugalMarshal(out, methodName, msgType, seqID, data)
@@ -185,20 +186,23 @@ func encodeGenericThrift(out bufiox.Writer, ctx context.Context, method string, 
 
 // Unmarshal implements the remote.PayloadCodec interface.
 func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in remote.ByteBuffer) error {
+	proxyless := remote.IsProxylessMessage(message)
 	// ReadMessageBegin uses a stream reader. Check the fixed fields and
 	// method length against this frame before reading the name or sequence.
 	// PurePayload has no declared size and follows the streaming read below.
-	if n := message.PayloadLen(); n > 0 && message.RPCRole() == remote.Client && message.MessageType() == remote.Reply {
-		base := thrift.Binary.MessageBeginLength("")
-		if n < base {
-			return perrors.NewProtocolErrorWithMsg("truncated Thrift response envelope")
-		}
-		prefix, err := in.Peek(8)
-		if err != nil {
-			return perrors.NewProtocolErrorWithErrMsg(err, "cannot read Thrift response envelope")
-		}
-		if uint64(binary.BigEndian.Uint32(prefix[4:])) > uint64(n-base) {
-			return perrors.NewProtocolErrorWithMsg("Thrift method and sequence exceed response frame")
+	if proxyless {
+		if n := message.PayloadLen(); n > 0 && message.RPCRole() == remote.Client && message.MessageType() == remote.Reply {
+			base := thrift.Binary.MessageBeginLength("")
+			if n < base {
+				return perrors.NewProtocolErrorWithMsg("truncated Thrift response envelope")
+			}
+			prefix, err := in.Peek(8)
+			if err != nil {
+				return perrors.NewProtocolErrorWithErrMsg(err, "cannot read Thrift response envelope")
+			}
+			if uint64(binary.BigEndian.Uint32(prefix[4:])) > uint64(n-base) {
+				return perrors.NewProtocolErrorWithMsg("Thrift method and sequence exceed response frame")
+			}
 		}
 	}
 
@@ -211,7 +215,7 @@ func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in r
 	}
 	// UpdateMsgType also supports streaming. A unary reply must never
 	// switch to Stream, which would bypass response sequence validation.
-	if message.RPCRole() == remote.Client && message.MessageType() == remote.Reply && remote.MessageType(msgType) == remote.Stream {
+	if proxyless && message.RPCRole() == remote.Client && message.MessageType() == remote.Reply && remote.MessageType(msgType) == remote.Stream {
 		return remote.NewTransErrorWithMsg(remote.InvalidMessageTypeException, fmt.Sprintf("client side, invalid message type %d", msgType))
 	}
 	if err = codec.UpdateMsgType(uint32(msgType), message); err != nil {
@@ -219,25 +223,34 @@ func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in r
 	}
 
 	dataLen := message.PayloadLen() - thrift.Binary.MessageBeginLength(methodName)
-	clientReply := message.RPCRole() == remote.Client && message.PayloadLen() > 0 &&
-		(message.MessageType() == remote.Reply || message.MessageType() == remote.Exception)
-	if clientReply && dataLen <= 0 {
-		return remote.NewTransErrorWithMsg(remote.ProtocolError, "missing Thrift response body")
+	clientReply := false
+	if proxyless {
+		clientReply = message.RPCRole() == remote.Client && message.PayloadLen() > 0 &&
+			(message.MessageType() == remote.Reply || message.MessageType() == remote.Exception)
+		if clientReply && dataLen <= 0 {
+			return remote.NewTransErrorWithMsg(remote.ProtocolError, "missing Thrift response body")
+		}
 	}
-	// Validate the envelope before treating an exception as a decoded
-	// business result. A synthetic proxy error may omit both identifiers.
+	// Loose exception validation keeps compatibility with older proxies and
+	// Thrift 0.9.2, which may synthesize an exception without a method name.
 	if message.MessageType() == remote.Exception {
-		if message.RPCRole() == remote.Client {
-			if err = codec.SetOrCheckSeqID(seqID, message); err != nil {
-				return err
-			}
-			if seqID != 0 || methodName != "" {
-				if err = codec.SetOrCheckMethodName(ctx, methodName, message); err != nil {
-					return err
+		if proxyless {
+			if message.RPCRole() == remote.Client {
+				if seqID != 0 {
+					expectSeqID := message.RPCInfo().Invocation().SeqID()
+					if expectSeqID != seqID {
+						return remote.NewTransErrorWithMsg(remote.BadSequenceID, fmt.Sprintf("method[%s] out of order sequence response, expect[%d], receive[%d]", message.RPCInfo().Invocation().MethodName(), expectSeqID, seqID))
+					}
+				}
+				if seqID != 0 || methodName != "" {
+					if err = codec.SetOrCheckMethodName(ctx, methodName, message); err != nil {
+						return err
+					}
 				}
 			}
+			return unmarshalThriftExceptionBounded(in, dataLen)
 		}
-		return unmarshalThriftException(in, dataLen)
+		return unmarshalThriftException(in)
 	}
 
 	if err = validateMessageBeforeDecode(ctx, message, seqID, methodName); err != nil {

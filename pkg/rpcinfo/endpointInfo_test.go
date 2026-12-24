@@ -17,6 +17,7 @@
 package rpcinfo_test
 
 import (
+	"context"
 	"testing"
 
 	"github.com/cloudwego/kitex/internal/test"
@@ -105,13 +106,28 @@ func TestResetFromBasicInfoFastPath(t *testing.T) {
 	test.Assert(t, ei.ServiceName() == "svc1" && ei.Method() == "mtd1" && ei.Address() == nil)
 	test.Assert(t, ei.DefaultTag("a", "-") == "b" && ei.DefaultTag("1", "-") == "2")
 
-	// SetTag dirties the cached tags: adding a new key and overriding an existing key must both restore.
+	// SetTag mutates the cached tags: adding a new key and overriding an existing key must both restore.
 	_ = mei.SetTag("extra", "1")
 	_ = mei.SetTag("a", "mutated")
 	mei.ResetFromBasicInfo(bi1)
 	_, ok := ei.Tag("extra")
 	test.Assert(t, !ok)
 	test.Assert(t, ei.DefaultTag("a", "-") == "b" && ei.DefaultTag("1", "-") == "2")
+
+	// In-place caller mutation of bi1.Tags keeping length equal must not hit a stale fast path.
+	bi1.Tags["a"] = "v2"
+	mei.ResetFromBasicInfo(bi1)
+	test.Assert(t, ei.DefaultTag("a", "-") == "v2" && ei.DefaultTag("1", "-") == "2")
+	delete(bi1.Tags, "1")
+	bi1.Tags["c"] = "3"
+	mei.ResetFromBasicInfo(bi1)
+	_, ok = ei.Tag("1")
+	test.Assert(t, !ok)
+	test.Assert(t, ei.DefaultTag("a", "-") == "v2" && ei.DefaultTag("c", "-") == "3")
+	delete(bi1.Tags, "c")
+	bi1.Tags["a"] = "b"
+	bi1.Tags["1"] = "2"
+	mei.ResetFromBasicInfo(bi1)
 
 	// Switching to a different EndpointBasicInfo replaces tags cleanly.
 	mei.ResetFromBasicInfo(bi2)
@@ -134,4 +150,51 @@ func TestResetFromBasicInfoFastPath(t *testing.T) {
 	_, ok = ei2.Tag("tmp")
 	test.Assert(t, !ok)
 	test.Assert(t, ei2.DefaultTag("a", "-") == "b" && ei2.DefaultTag("1", "-") == "2")
+}
+
+func TestResetEndpointFromSnapshot(t *testing.T) {
+	bi1 := &rpcinfo.EndpointBasicInfo{
+		ServiceName: "svc1",
+		Method:      "mtd1",
+		Tags:        map[string]string{"cluster": "default", "idc": "boe", "env": "prod", "mesh": "1"},
+	}
+	snap1 := rpcinfo.NewBasicInfoSnapshot(bi1)
+	// Caller mutating original map must not affect snapshot.
+	bi1.Tags["cluster"] = "mutated"
+
+	mei := rpcinfo.NewMutableEndpointInfo("stale", "old", utils.NewNetAddr("tcp", "127.0.0.1:9"), map[string]string{"tmp": "z"})
+	ei := mei.ImmutableView()
+	rpcinfo.ResetEndpointFromSnapshot(mei, snap1)
+	_, ok := ei.Tag("tmp")
+	test.Assert(t, !ok)
+	test.Assert(t, ei.ServiceName() == "svc1" && ei.Method() == "mtd1" && ei.Address() == nil)
+	test.Assert(t, ei.DefaultTag("cluster", "-") == "default" && ei.DefaultTag("mesh", "0") == "1")
+
+	// Repeat clean reset stays 0-alloc and preserves COW snapshot tags.
+	allocs := testing.AllocsPerRun(100, func() {
+		rpcinfo.ResetEndpointFromSnapshot(mei, snap1)
+	})
+	test.Assert(t, allocs == 0, allocs)
+	test.Assert(t, ei.DefaultTag("idc", "-") == "boe")
+
+	// Copy / FreezeRPCInfo preserves snapshot tags on an untouched endpoint.
+	frozen := rpcinfo.GetRPCInfo(rpcinfo.FreezeRPCInfo(rpcinfo.NewCtxWithRPCInfo(
+		context.Background(),
+		rpcinfo.NewRPCInfo(ei, rpcinfo.EmptyEndpointInfo(), nil, nil, nil),
+	)))
+	test.Assert(t, frozen.From().DefaultTag("cluster", "-") == "default" && frozen.From().DefaultTag("mesh", "0") == "1")
+
+	// COW SetTag materializes private map without mutating snapshot, and next reset clears it.
+	_ = mei.SetTag("extra", "1")
+	_ = mei.SetTag("cluster", "canary")
+	test.Assert(t, ei.DefaultTag("extra", "-") == "1" && ei.DefaultTag("cluster", "-") == "canary")
+	rpcinfo.ResetEndpointFromSnapshot(mei, snap1)
+	_, ok = ei.Tag("extra")
+	test.Assert(t, !ok)
+	test.Assert(t, ei.DefaultTag("cluster", "-") == "default")
+
+	// ResetFromBasicInfo clears prior snapshot cleanly even when new BasicInfo has empty Tags.
+	mei.ResetFromBasicInfo(&rpcinfo.EndpointBasicInfo{ServiceName: "empty"})
+	_, ok = ei.Tag("mesh")
+	test.Assert(t, !ok && ei.ServiceName() == "empty")
 }

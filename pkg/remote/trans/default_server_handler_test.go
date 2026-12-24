@@ -391,6 +391,7 @@ func TestResetRequestRPCInfoZeroAlloc(t *testing.T) {
 	handler, err := NewDefaultSvrTransHandler(opt, &MockExtension{})
 	test.Assert(t, err == nil)
 	sh := handler.(*svrTransHandler)
+	sh.hasLifecycle = true
 	ri := rpcinfo.NewRPCInfo(rpcinfo.EmptyEndpointInfo(), rpcinfo.FromBasicInfo(&rpcinfo.EndpointBasicInfo{}),
 		rpcinfo.NewInvocation("", mocks.MockMethod), nil, rpcinfo.NewRPCStats())
 	conn := &deferredResetConn{}
@@ -404,4 +405,34 @@ func TestResetRequestRPCInfoZeroAlloc(t *testing.T) {
 	if conn.calls == 0 {
 		t.Fatal("deferred reset was never handed to the connection")
 	}
+}
+
+func TestDefaultSvrTransHandlerNilStats(t *testing.T) {
+	buf := remote.NewReaderWriterBuffer(1024)
+	ext := &MockExtension{
+		NewWriteByteBufferFunc: func(context.Context, net.Conn, remote.Message) remote.ByteBuffer { return buf },
+		NewReadByteBufferFunc:  func(context.Context, net.Conn, remote.Message) remote.ByteBuffer { return buf },
+	}
+	opt := &remote.ServerOption{
+		Codec: &MockCodec{
+			EncodeFunc: func(context.Context, remote.Message, remote.ByteBuffer) error { return nil },
+			DecodeFunc: func(context.Context, remote.Message, remote.ByteBuffer) error { return nil },
+		},
+		SvcSearcher: svcSearcher,
+	}
+	handler, err := NewDefaultSvrTransHandler(opt, ext)
+	test.Assert(t, err == nil)
+
+	ri := rpcinfo.NewRPCInfo(
+		rpcinfo.EmptyEndpointInfo(),
+		rpcinfo.FromBasicInfo(&rpcinfo.EndpointBasicInfo{Method: mocks.MockMethod}),
+		rpcinfo.NewInvocation("", mocks.MockMethod),
+		rpcinfo.NewRPCConfig(),
+		nil,
+	)
+	msg := &mockmessage.MockMessage{RPCInfoFunc: func() rpcinfo.RPCInfo { return ri }}
+	ctx, err := handler.Write(context.Background(), &mocks.Conn{}, msg)
+	test.Assert(t, err == nil, err)
+	_, err = handler.Read(ctx, &mocks.Conn{}, msg)
+	test.Assert(t, err == nil, err)
 }

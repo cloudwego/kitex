@@ -26,6 +26,7 @@ import (
 
 	"github.com/bytedance/gopkg/cloud/metainfo"
 
+	"github.com/cloudwego/kitex/internal"
 	"github.com/cloudwego/kitex/pkg/kerrors"
 	"github.com/cloudwego/kitex/pkg/klog"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
@@ -34,7 +35,7 @@ import (
 	"github.com/cloudwego/kitex/pkg/utils"
 )
 
-type ctxKey string
+type ctxKey = internal.RetryCtxKey
 
 const (
 	// TransitKey is transited persistently when the req is a retry call.
@@ -42,7 +43,7 @@ const (
 	TransitKey = "RetryReq"
 
 	// CtxReqOp is used to ignore RPC Request concurrent write
-	CtxReqOp ctxKey = "K_REQ_OP"
+	CtxReqOp ctxKey = internal.CtxReqOp
 
 	// Wildcard stands for 'any method' when associated with a retryer.
 	Wildcard = "*"

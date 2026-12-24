@@ -25,6 +25,7 @@ import (
 
 	"github.com/cloudwego/kitex/pkg/klog"
 	"github.com/cloudwego/kitex/pkg/remote"
+	"github.com/cloudwego/kitex/pkg/remote/codec/perrors"
 )
 
 const marshalThriftBufferSize = 1024
@@ -80,7 +81,21 @@ func checkThriftSize(consumed, expected int) error {
 	return nil
 }
 
-func unmarshalThriftException(in bufiox.Reader, dataLen int) error {
+func unmarshalThriftException(in bufiox.Reader) error {
+	d := thrift.NewSkipDecoder(in)
+	defer d.Release()
+	b, err := d.Next(thrift.STRUCT)
+	if err != nil {
+		return err
+	}
+	ex := thrift.NewApplicationException(thrift.UNKNOWN_APPLICATION_EXCEPTION, "")
+	if _, err := ex.FastRead(b); err != nil {
+		return perrors.NewProtocolErrorWithErrMsg(err, fmt.Sprintf("thrift unmarshal Exception failed: %s", err.Error()))
+	}
+	return remote.NewTransError(ex.TypeId(), ex)
+}
+
+func unmarshalThriftExceptionBounded(in bufiox.Reader, dataLen int) error {
 	var b []byte
 	var err error
 	if dataLen > 0 {
