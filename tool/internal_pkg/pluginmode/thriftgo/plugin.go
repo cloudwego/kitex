@@ -85,7 +85,10 @@ func HandleRequest(req *plugin.Request) *plugin.Response {
 
 	// TODO: should we move this to Generator.GenerateService?
 	if len(conv.Services) > 0 {
-		conv.Package.ServiceInfo = conv.Services[len(conv.Services)-1]
+		lastSvc := conv.Services[len(conv.Services)-1]
+		conv.Package.ServiceInfo = lastSvc
+		// the loop above is skipped when -use is specified, but custom templates still need the namespace
+		conv.Package.Namespace = conv.svc2ast[lastSvc].GetNamespaceOrReferenceName("go")
 		var svcs []*generator.ServiceInfo
 		for _, svc := range conv.Services {
 			if svc.GenerateHandler {
