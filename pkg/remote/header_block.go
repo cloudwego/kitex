@@ -5,15 +5,15 @@ import "encoding/binary"
 const idlServiceHeaderKey = "isn"
 
 const (
-	headerBlockVersion        = 0x34424d54
-	headerBlockHeadSize       = 256
+	headerBlockVersion        = 0x35424d54
+	headerBlockHeadSize       = 320
 	headerBlockEntrySize      = 24
 	headerBlockMetadata       = 16
 	headerBlockMetadataFields = 18
 	headerBlockMetadataSize   = headerBlockMetadataFields + 1
 	headerBlockSlots          = 168
 	headerBlockIntSlots       = 32
-	headerBlockSlotCount      = 44
+	headerBlockSlotCount      = 76
 	headerBlockInitialSize    = 1024
 	// A request header block usually carries ~45 entries plus metadata and
 	// the native fallback area; starting at 8 KiB avoids the 1->2->4->8 KiB
@@ -221,12 +221,31 @@ func headerBlockStringSlot(key string) int {
 			return headerBlockIntSlots + 6
 		}
 	case 3:
-		if key == "rip" {
+		switch key {
+		case "rip":
 			return headerBlockIntSlots + 10
+		case "mct":
+			return headerBlockIntSlots + 15
+		case "mtt":
+			return headerBlockIntSlots + 16
+		case "pss":
+			return headerBlockIntSlots + 17
+		}
+	case 4:
+		if key == "scpu" {
+			return headerBlockIntSlots + 13
 		}
 	case 5:
 		if key == "crrst" {
 			return headerBlockIntSlots + 7
+		}
+	case 6:
+		if key == "s_scpu" {
+			return headerBlockIntSlots + 14
+		}
+	case 10:
+		if key == "serv_level" {
+			return headerBlockIntSlots + 12
 		}
 	case 15:
 		if key == "K_ProcessAtTime" {

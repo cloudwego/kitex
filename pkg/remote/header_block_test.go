@@ -250,7 +250,7 @@ func TestNativeBlockDecodeFillsEntriesAndMetadata(t *testing.T) {
 }
 
 func TestNativeBlockSlotsIndexKnownFields(t *testing.T) {
-	keys := []string{"RPC_PERSIST_SERVICE_LEVEL", "RPC_PERSIST_ori_psm", "RPC_PERSIST_SAMPLE_REQUEST", "RPC_TRANSIT_secondary-acl-token", "Rpc-Persist-Lane-P-Did", "RPC_TRANSIT_EGRESS_SENT_TS", "sc", "crrst", "RPC_PERSIST_crrst", "K_ProcessAtTime", "rip", ttheader.GDPRToken}
+	keys := []string{"RPC_PERSIST_SERVICE_LEVEL", "RPC_PERSIST_ori_psm", "RPC_PERSIST_SAMPLE_REQUEST", "RPC_TRANSIT_secondary-acl-token", "Rpc-Persist-Lane-P-Did", "RPC_TRANSIT_EGRESS_SENT_TS", "sc", "crrst", "RPC_PERSIST_crrst", "K_ProcessAtTime", "rip", ttheader.GDPRToken, "serv_level", "scpu", "s_scpu", "mct", "mtt", "pss"}
 	if headerBlockSlots+2*headerBlockSlotCount != headerBlockHeadSize || headerBlockIntSlots+len(keys) > headerBlockSlotCount {
 		t.Fatal("slot table layout")
 	}
