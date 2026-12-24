@@ -45,6 +45,12 @@ func IsThriftApplicationException(resp Message, err error) bool {
 	return errors.As(err, &app)
 }
 
+// UnaryPeerChecker runs once after a successful checkout and before any
+// outbound handler or encoding. Rejection must not enter the dial retry loop.
+type UnaryPeerChecker interface {
+	ClientCheckPeer(context.Context, *UnaryCall) error
+}
+
 type UnaryLifecycle interface {
 	ClientPrepare(context.Context, *UnaryCall) error
 	ClientFinish(context.Context, *UnaryCall) error

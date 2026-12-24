@@ -136,6 +136,9 @@ type ClientOption struct {
 	ConnPool ConnPool
 
 	Dialer Dialer
+	// HostTransport keeps custom dialers and pools (including TLS) on the
+	// checkout path. A native ring opens its own plaintext socket.
+	HostTransport bool
 
 	Option
 

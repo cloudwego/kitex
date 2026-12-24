@@ -18,6 +18,7 @@ package gonet
 
 import (
 	"context"
+	"crypto/tls"
 	"net"
 	"time"
 
@@ -41,4 +42,19 @@ func (d *dialer) DialTimeout(network, address string, timeout time.Duration) (ne
 		return nil, err
 	}
 	return newCliConn(conn), nil
+}
+
+// NewTLSDialer completes the handshake within the connect budget. Use with
+// NewCliTransHandlerFactory so pooled connections retain their bufiox state.
+func NewTLSDialer(config *tls.Config) remote.Dialer {
+	d := tls.Dialer{Config: config}
+	return remote.SynthesizedDialer{DialFunc: func(network, address string, timeout time.Duration) (net.Conn, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		conn, err := d.DialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		return newCliConn(conn), nil
+	}}
 }

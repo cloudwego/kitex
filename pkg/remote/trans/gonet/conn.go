@@ -17,9 +17,12 @@
 package gonet
 
 import (
+	"crypto/tls"
 	"errors"
 	"net"
+	"os"
 	"sync/atomic"
+	"time"
 
 	"github.com/cloudwego/gopkg/bufiox"
 )
@@ -36,7 +39,6 @@ type bufioxReadWriter interface {
 }
 
 // cliConn implements the net.Conn interface.
-// FIXME: add proactive state check of long connection
 type cliConn struct {
 	net.Conn
 	r      *bufiox.DefaultReader
@@ -62,6 +64,32 @@ func (c *cliConn) Writer() *bufiox.DefaultWriter {
 
 func (c *cliConn) Read(b []byte) (int, error) {
 	return c.r.Read(b)
+}
+
+// WatchIdle observes TLS close_notify even when the peer leaves TCP open.
+// Only the long pool calls this, while it has exclusive ownership of the
+// connection. Any application data between unary calls is unsolicited.
+func (c *cliConn) WatchIdle() func() bool {
+	conn, ok := c.Conn.(*tls.Conn)
+	if !ok {
+		return nil
+	}
+	if c.r.Buffered() != 0 || conn.SetReadDeadline(time.Time{}) != nil {
+		return func() bool { return false }
+	}
+	done := make(chan bool, 1)
+	go func() {
+		var b [1]byte
+		n, err := conn.Read(b[:])
+		// A deadline imposed by checkout is the only successful interruption.
+		done <- n == 0 && errors.Is(err, os.ErrDeadlineExceeded)
+	}()
+	return func() bool {
+		if err := conn.SetReadDeadline(time.Now()); err != nil {
+			return false
+		}
+		return <-done && conn.SetReadDeadline(time.Time{}) == nil && idleSocketQuiet(conn.NetConn())
+	}
 }
 
 func (c *cliConn) Close() error {
@@ -107,3 +135,8 @@ func (bc *svrConn) Reader() *bufiox.DefaultReader {
 func (bc *svrConn) Writer() *bufiox.DefaultWriter {
 	return bc.w
 }
+
+// NetConn exposes the transport beneath the bufiox wrapper, including the
+// completed TLS handshake. Reads and writes still use the buffered connection.
+func (c *cliConn) NetConn() net.Conn { return c.Conn }
+func (c *svrConn) NetConn() net.Conn { return c.Conn }
