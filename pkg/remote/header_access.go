@@ -127,8 +127,28 @@ func (a HeaderAccess) StringValueBorrowed(key string) (string, bool) {
 }
 
 func (a HeaderAccess) SetInt(id uint16, value string) { a.change(true, id, "", value, false) }
-func (a HeaderAccess) SetString(key, value string)    { a.change(false, 0, key, value, false) }
-func (a HeaderAccess) DeleteInt(id uint16)            { a.change(true, id, "", "", true) }
+func (a HeaderAccess) SetString(key, value string) { a.change(false, 0, key, value, false) }
+
+// SetStringPairs writes consecutive key/value string pairs in one
+// shared-block batch (single sync and single seal), preserving last-wins
+// semantics. When SharedFields() is true, bytes are copied into the block
+// before returning so callers may pass transient string views.
+func (a HeaderAccess) SetStringPairs(kvs []string) {
+	if len(kvs) < 2 {
+		return
+	}
+	if ti, ok := a.info.(*transInfo); ok && ti.shared != nil {
+		if ti.shared.setStringPairs(kvs) {
+			return
+		}
+		panic(sharedHeaderFull)
+	}
+	for i := 0; i+1 < len(kvs); i += 2 {
+		a.SetString(kvs[i], kvs[i+1])
+	}
+}
+
+func (a HeaderAccess) DeleteInt(id uint16)     { a.change(true, id, "", "", true) }
 func (a HeaderAccess) DeleteString(key string)        { a.change(false, 0, key, "", true) }
 
 // SetStringBytes writes a string header from a reusable byte buffer (for
@@ -1157,7 +1177,51 @@ func (a HeaderAccess) AppendStringPairsOwned(dst []string) []string {
 			s := ti.shared
 			s.sync()
 			strKind, _ := s.kinds()
-			for i := 0; i < s.block.count; i++ {
+			count := s.block.count
+			nPairs, totalBytes := 0, 0
+			for i := 0; i < count; i++ {
+				e := s.entry(i)
+				if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
+					continue
+				}
+				nPairs++
+				totalBytes += int(binary.LittleEndian.Uint32(e[12:])) + int(binary.LittleEndian.Uint32(e[20:]))
+			}
+			if nPairs == 0 {
+				return dst
+			}
+			if need := len(dst) + nPairs*2; cap(dst) < need {
+				grown := make([]string, len(dst), need)
+				copy(grown, dst)
+				dst = grown
+			}
+			if totalBytes <= 8192 {
+				var buf []byte
+				if totalBytes > 0 {
+					buf = make([]byte, totalBytes)
+				}
+				pos := 0
+				for i := 0; i < count; i++ {
+					e := s.entry(i)
+					if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
+						continue
+					}
+					var k, v string
+					if ks := s.span(e[8:]); len(ks) != 0 {
+						n := copy(buf[pos:], ks)
+						k = unsafe.String(&buf[pos], n)
+						pos += n
+					}
+					if vs := s.span(e[16:]); len(vs) != 0 {
+						n := copy(buf[pos:], vs)
+						v = unsafe.String(&buf[pos], n)
+						pos += n
+					}
+					dst = append(dst, k, v)
+				}
+				return dst
+			}
+			for i := 0; i < count; i++ {
 				e := s.entry(i)
 				if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
 					continue

@@ -382,6 +382,56 @@ func (s *sharedFields) set(integer bool, id uint16, key, value string, deleted b
 	return true
 }
 
+// setStringPairs writes consecutive key/value pairs in one batch, syncing and
+// sealing once instead of paying per-key overhead.
+func (s *sharedFields) setStringPairs(kvs []string) bool {
+	s.sync()
+	b := &s.block
+	strKind, _ := s.kinds()
+	for i := 0; i+1 < len(kvs); i += 2 {
+		key, value := kvs[i], kvs[i+1]
+		if len(key) > 16<<20 || len(value) > 16<<20 {
+			return false
+		}
+		e := s.find(false, 0, key)
+		active := e != nil && binary.LittleEndian.Uint32(e[4:]) == 0
+		if active && s.span(e[16:]) == value {
+			continue
+		}
+		if e == nil {
+			if _, ok := b.append(strKind, 0, 0, key, value, headerBlockStringSlot(key)); !ok {
+				return false
+			}
+			e = s.entry(b.count - 1)
+		} else {
+			before := len(b.data)
+			if !b.ensure(len(value)) {
+				return false
+			}
+			if len(b.data) != before {
+				e = s.find(false, 0, key)
+			}
+			offset := b.put(value)
+			binary.LittleEndian.PutUint32(e[4:], 0)
+			binary.LittleEndian.PutUint32(e[16:], offset)
+			binary.LittleEndian.PutUint32(e[20:], uint32(len(value)))
+		}
+		if !s.response {
+			metadata := uint8(0)
+			if key == ttheader.GDPRToken {
+				metadata = 16
+			}
+			if key == "RPC_TRANSIT_secondary-acl-token" {
+				metadata = 17
+			}
+			if metadata > 0 && metadata <= headerBlockMetadataFields {
+				b.setMetadata(int(metadata-1), binary.LittleEndian.Uint32(e[16:]), len(value))
+			}
+		}
+	}
+	return b.seal() != nil
+}
+
 // beginIntBatch starts a group of integer headers decoded from one TTHeader
 // block. The block is synced once and sealed once in endIntBatch.
 func (s *sharedFields) beginIntBatch() {

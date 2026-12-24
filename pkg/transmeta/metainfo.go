@@ -94,7 +94,8 @@ func (mi *metainfoClientHandler) ReadMeta(ctx context.Context, recvMsg remote.Me
 	if headers := remote.Headers(recvMsg); headers.Available() {
 		// Collect owned key/value pairs and hand them to the receiver with one
 		// lock, instead of building a temporary map and hashing every key.
-		var small [16]string
+		// Size for up to 32 string response headers on the stack.
+		var small [64]string
 		pairs := headers.AppendStringPairsOwned(small[:0])
 		if len(pairs) > 0 {
 			metainfo.SetBackwardValues(ctx, pairs...)
