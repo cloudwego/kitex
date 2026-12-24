@@ -61,6 +61,10 @@ type headerBlock struct {
 	// connection slot. Such a block must never be zeroed, pinned or grown in
 	// place; ensure() copies it into Go storage before the first append.
 	native bool
+	// externalGrow optionally upgrades an externally bound request block
+	// (e.g. an egress ring inline buffer -> dynamic mmap chunk) in place so
+	// header overflow avoids Go heap allocation and a second copy.
+	externalGrow func(minCap int, copyInto func(dst []byte)) []byte
 }
 
 func (b *headerBlock) recycle() {
@@ -68,6 +72,7 @@ func (b *headerBlock) recycle() {
 		b.data, b.dataEnd, b.count, b.used, b.grown, b.external, b.shortKeysKnown = nil, 0, 0, false, false, false, false
 		b.metaMask, b.metaMaskExt, b.metaMaskValid, b.metaMaskExtValid, b.metaMaskCount = 0, [3]uint64{}, false, false, 0
 		b.idlServiceEntry = 0
+		b.externalGrow = nil
 		return
 	}
 	if b.native {
@@ -102,6 +107,7 @@ func (b *headerBlock) reset() {
 	b.metaMaskExtValid = false
 	b.metaMaskCount = 0
 	b.idlServiceEntry = 0
+	b.externalGrow = nil
 	if b.external {
 		b.data, b.dataEnd, b.count, b.used, b.grown, b.external = nil, 0, 0, false, false, false
 		return
@@ -172,6 +178,17 @@ func (b *headerBlock) grow(size int) bool {
 	if next > headerBlockMaxSize {
 		return false
 	}
+	if b.external && b.externalGrow != nil {
+		oldData := b.data
+		dataEnd := b.dataEnd
+		if dst := b.externalGrow(next, func(dst []byte) {
+			copy(dst, oldData[:dataEnd])
+			copy(dst[len(dst)-entries:], oldData[len(oldData)-entries:])
+		}); len(dst) >= next {
+			b.data = dst
+			return true
+		}
+	}
 	data := make([]byte, next)
 	if b.data != nil {
 		copy(data, b.data[:b.dataEnd])
@@ -179,6 +196,7 @@ func (b *headerBlock) grow(size int) bool {
 		b.grown = true
 	}
 	b.external = false
+	b.externalGrow = nil
 	if b.pins != nil {
 		// The old Go buffer is copied; release its pin before pinning the new
 		// backing array so a long-lived reused message does not retain every
@@ -197,31 +215,53 @@ func (b *headerBlock) put(value string) uint32 {
 }
 
 func headerBlockStringSlot(key string) int {
-	switch key {
-	case "RPC_PERSIST_SERVICE_LEVEL":
-		return headerBlockIntSlots
-	case "RPC_PERSIST_ori_psm":
-		return headerBlockIntSlots + 1
-	case "RPC_PERSIST_SAMPLE_REQUEST":
-		return headerBlockIntSlots + 2
-	case "RPC_TRANSIT_secondary-acl-token":
-		return headerBlockIntSlots + 3
-	case "Rpc-Persist-Lane-P-Did":
-		return headerBlockIntSlots + 4
-	case "RPC_TRANSIT_EGRESS_SENT_TS":
-		return headerBlockIntSlots + 5
-	case "sc":
-		return headerBlockIntSlots + 6
-	case "crrst":
-		return headerBlockIntSlots + 7
-	case "RPC_PERSIST_crrst":
-		return headerBlockIntSlots + 8
-	case "K_ProcessAtTime":
-		return headerBlockIntSlots + 9
-	case "rip":
-		return headerBlockIntSlots + 10
-	case "RPC_TRANSIT_gdpr-token":
-		return headerBlockIntSlots + 11
+	switch len(key) {
+	case 2:
+		if key == "sc" {
+			return headerBlockIntSlots + 6
+		}
+	case 3:
+		if key == "rip" {
+			return headerBlockIntSlots + 10
+		}
+	case 5:
+		if key == "crrst" {
+			return headerBlockIntSlots + 7
+		}
+	case 15:
+		if key == "K_ProcessAtTime" {
+			return headerBlockIntSlots + 9
+		}
+	case 17:
+		if key == "RPC_PERSIST_crrst" {
+			return headerBlockIntSlots + 8
+		}
+	case 19:
+		if key == "RPC_PERSIST_ori_psm" {
+			return headerBlockIntSlots + 1
+		}
+	case 22:
+		switch key {
+		case "Rpc-Persist-Lane-P-Did":
+			return headerBlockIntSlots + 4
+		case "RPC_TRANSIT_gdpr-token":
+			return headerBlockIntSlots + 11
+		}
+	case 25:
+		if key == "RPC_PERSIST_SERVICE_LEVEL" {
+			return headerBlockIntSlots
+		}
+	case 26:
+		switch key {
+		case "RPC_PERSIST_SAMPLE_REQUEST":
+			return headerBlockIntSlots + 2
+		case "RPC_TRANSIT_EGRESS_SENT_TS":
+			return headerBlockIntSlots + 5
+		}
+	case 31:
+		if key == "RPC_TRANSIT_secondary-acl-token" {
+			return headerBlockIntSlots + 3
+		}
 	}
 	return -1
 }
@@ -389,8 +429,23 @@ func (a HeaderAccess) BindArenaRequestBlock(buf []byte) bool {
 	s.block.used = false
 	s.block.grown = false
 	s.block.external = true
+	s.block.externalGrow = nil
 	s.block.shortKeysKnown = false
 	s.block.shortKeys = 0
+	return true
+}
+
+// BindArenaRequestBlockWithGrow binds an externally owned (arena) buffer like
+// BindArenaRequestBlock and installs an optional in-place grow callback. When
+// the request headers exceed len(buf), growFn allocates a larger external slice
+// (>= minCap), calls copyInto(dst) while the previous backing buffer is still
+// valid, and returns dst. Returning nil falls back to a Go-heap slice.
+func (a HeaderAccess) BindArenaRequestBlockWithGrow(buf []byte, growFn func(minCap int, copyInto func(dst []byte)) []byte) bool {
+	if !a.BindArenaRequestBlock(buf) {
+		return false
+	}
+	ti := a.info.(*transInfo)
+	ti.shared.block.externalGrow = growFn
 	return true
 }
 
@@ -439,6 +494,7 @@ func (a HeaderAccess) BindArenaResponseBlock(buf []byte) bool {
 	s.block.used = true
 	s.block.grown = false
 	s.block.external = true
+	s.block.externalGrow = nil
 	s.block.shortKeysKnown = false
 	s.block.shortKeys = 0
 	s.intBatch = false
@@ -462,6 +518,7 @@ func (a HeaderAccess) DetachArenaBlock() {
 		s.block.used = false
 		s.block.grown = false
 		s.block.external = false
+		s.block.externalGrow = nil
 		s.block.shortKeysKnown = false
 		s.strIndex = nil
 	}

@@ -142,6 +142,15 @@ const (
 	UnaryFailureBusiness
 )
 
+// UnaryMetaHandlersKind values cache whether the client's MetaHandlers and
+// StreamingMetaHandlers are all non-blocking, computed once at endpoint setup
+// so hot paths like InvokeRing avoid per-RPC interface assertions.
+const (
+	UnaryMetaHandlersUnknown uint8 = iota
+	UnaryMetaHandlersNonBlocking
+	UnaryMetaHandlersBlocking
+)
+
 type UnaryCall struct {
 	Request, Response         Message
 	RequestWire, ResponseWire UnaryWire
@@ -172,6 +181,9 @@ type UnaryCall struct {
 	// KeepOnError is provisional until the metadata callbacks finish.
 	KeepOnError  bool
 	MetaPrepared bool
+	// MetaHandlersKind carries the endpoint-level non-blocking classification
+	// (UnaryMetaHandlersUnknown/NonBlocking/Blocking).
+	MetaHandlersKind uint8
 	// RequestWirePrepared/ResponseWirePrepared report that PrepareUnaryWire
 	// already validated this side's wire for the current message. The default
 	// codec skips the duplicate call in Encode when the recomputed wire is

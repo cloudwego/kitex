@@ -149,6 +149,17 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 			break
 		}
 	}
+	metaHandlersKind := remote.UnaryMetaHandlersNonBlocking
+	if isolateMeta {
+		metaHandlersKind = remote.UnaryMetaHandlersBlocking
+	} else {
+		for _, h := range kc.opt.RemoteOpt.StreamingMetaHandlers {
+			if !transmeta.IsNonBlockingMetaHandler(h) {
+				metaHandlersKind = remote.UnaryMetaHandlersBlocking
+				break
+			}
+		}
+	}
 	ringInvoker, hasRingInvoker := kc.opt.RemoteOpt.UnaryLifecycle.(unaryRingInvoker)
 	shortConn := kc.opt.PoolCfg != nil && *kc.opt.PoolCfg == (connpool.IdleConfig{})
 	// Keep the client's short pool when configured. For individual short
@@ -387,6 +398,7 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 			prepareOnCaller = p.PrepareOnCaller()
 		}
 		if canInvokeRing {
+			call.MetaHandlersKind = metaHandlersKind
 			if handled, rerr := ringInvoker.InvokeRing(ctx, ri, call, kc.opt.RemoteOpt.Codec,
 				kc.opt.MetaHandlers, kc.opt.RemoteOpt.StreamingMetaHandlers,
 				shortConn, kc.opt.RemoteOpt.PayloadCodec); handled {

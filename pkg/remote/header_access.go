@@ -1311,7 +1311,8 @@ func (a HeaderAccess) AppendForwardSnapshot(snap *metainfo.ForwardMetaSnapshot) 
 			continue
 		}
 		key := s.span(e[8:])
-		if !strings.HasPrefix(key, metainfo.PrefixPersistent) && !strings.HasPrefix(key, metainfo.PrefixTransient) {
+		if len(key) < 12 || key[:4] != "RPC_" ||
+			(!strings.HasPrefix(key, metainfo.PrefixPersistent) && !strings.HasPrefix(key, metainfo.PrefixTransient)) {
 			continue
 		}
 		for _, pair := range entries {
@@ -1333,16 +1334,65 @@ func (a HeaderAccess) AppendForwardSnapshot(snap *metainfo.ForwardMetaSnapshot) 
 	if !b.ensure(total) {
 		return false
 	}
-	// Count and total capacity were checked for the entire batch. Update
+	// Count and total capacity were checked for the entire batch. Write all
+	// entries directly into b.data without per-entry ensure() calls, updating
 	// fixed slots and request metadata in the same pass, then publish once.
+	b.used = true
+	data := b.data
+	dataLen := len(data)
+	dataEnd := b.dataEnd
+	count := b.count
+	trackShort := b.shortKeysKnown
+	trackMeta := b.metaMaskValid || b.metaMaskExtValid
+	if trackMeta && count+len(entries) > 256 {
+		b.metaMaskValid = false
+		b.metaMaskExtValid = false
+		trackMeta = false
+	}
 	for _, pair := range entries {
-		at, _ := b.append(kind, 0, 0, pair.Key, pair.Value, headerBlockStringSlot(pair.Key))
-		switch pair.Key {
-		case ttheader.GDPRToken:
-			b.setMetadata(15, at, len(pair.Value))
-		case "RPC_TRANSIT_secondary-acl-token":
-			b.setMetadata(16, at, len(pair.Value))
+		key, value := pair.Key, pair.Value
+		if trackShort && len(key) > 0 && len(key) <= 8 {
+			b.shortKeys |= shortKeyBit(key)
 		}
+		keyAt := dataEnd
+		if len(key) != 0 {
+			dataEnd += copy(data[keyAt:], key)
+		}
+		valueAt := dataEnd
+		if len(value) != 0 {
+			dataEnd += copy(data[valueAt:], value)
+		}
+		count++
+		if trackMeta {
+			if _, _, ok := metaKeyCategory(key); ok {
+				b.setMetaMaskBit(count - 1)
+			}
+			if count > 64 {
+				b.metaMaskValid = false
+			}
+		}
+		at := dataLen - count*headerBlockEntrySize
+		p := data[at : at+headerBlockEntrySize : at+headerBlockEntrySize]
+		binary.LittleEndian.PutUint16(p[0:], kind)
+		binary.LittleEndian.PutUint16(p[2:], 0)
+		binary.LittleEndian.PutUint32(p[4:], 0)
+		binary.LittleEndian.PutUint32(p[8:], uint32(keyAt))
+		binary.LittleEndian.PutUint32(p[12:], uint32(len(key)))
+		binary.LittleEndian.PutUint32(p[16:], uint32(valueAt))
+		binary.LittleEndian.PutUint32(p[20:], uint32(len(value)))
+		if slot := headerBlockStringSlot(key); slot >= 0 {
+			binary.LittleEndian.PutUint16(data[headerBlockSlots+2*slot:], uint16(count))
+			if slot == headerBlockIntSlots+11 {
+				b.setMetadata(15, uint32(valueAt), len(value))
+			} else if slot == headerBlockIntSlots+3 {
+				b.setMetadata(16, uint32(valueAt), len(value))
+			}
+		}
+	}
+	b.dataEnd = dataEnd
+	b.count = count
+	if trackMeta {
+		b.metaMaskCount = count
 	}
 	b.seal()
 	return true

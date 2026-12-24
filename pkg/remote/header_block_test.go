@@ -398,3 +398,86 @@ func TestHeaderBlockInitialSizes(t *testing.T) {
 		t.Fatalf("response initial = %d, want %d", len(response.data), headerBlockInitialSize)
 	}
 }
+
+func TestBindArenaRequestBlockWithGrowInPlaceAndFallback(t *testing.T) {
+	ti := newTransInfo().(*transInfo)
+	h := enableShared(ti, false)
+	inlineBuf := make([]byte, 8192)
+	var slabs [][]byte
+	growCalls := 0
+	growFn := func(minCap int, copyInto func(dst []byte)) []byte {
+		growCalls++
+		size := 16384
+		for size < minCap {
+			size *= 2
+		}
+		dst := make([]byte, size)
+		copyInto(dst)
+		slabs = append(slabs, dst)
+		return dst
+	}
+	if !h.BindArenaRequestBlockWithGrow(inlineBuf, growFn) {
+		t.Fatal("BindArenaRequestBlockWithGrow failed")
+	}
+	// <= 8 KiB stays inline without calling growFn.
+	h.SetInt(3, "caller-svc")
+	h.SetString(ttheader.GDPRToken, "gdpr-tok")
+	h.SetString("x-mid", strings.Repeat("a", 6000))
+	if growCalls != 0 {
+		t.Fatalf("expected 0 grow calls for <=8K block, got %d", growCalls)
+	}
+	data, inArena := h.SealArenaRequestBlock()
+	if !inArena || &data[0] != &inlineBuf[0] || len(data) != len(inlineBuf) {
+		t.Fatalf("expected sealed block inline (inArena=%v len=%d)", inArena, len(data))
+	}
+
+	// Cross 8 KiB -> 16 KiB external slab in place, keeping external=true.
+	h.SetString("x-big1", strings.Repeat("b", 6000))
+	if growCalls != 1 {
+		t.Fatalf("expected 1 grow call crossing 8K, got %d", growCalls)
+	}
+	data, inArena = h.SealArenaRequestBlock()
+	if !inArena || len(slabs) != 1 || &data[0] != &slabs[0][0] || len(data) != 16384 {
+		t.Fatalf("expected sealed block in 16K external slab (inArena=%v len=%d)", inArena, len(data))
+	}
+	if h.Int(3) != "caller-svc" || h.String(ttheader.GDPRToken) != "gdpr-tok" || len(h.String("x-mid")) != 6000 || len(h.String("x-big1")) != 6000 {
+		t.Fatal("headers corrupted after 8K->16K external grow")
+	}
+
+	// Cross 16 KiB -> 64 KiB (multi-step external grow).
+	h.SetString("x-big2", strings.Repeat("c", 20000))
+	if growCalls != 2 || len(slabs) != 2 {
+		t.Fatalf("expected 2nd external grow, got calls=%d slabs=%d", growCalls, len(slabs))
+	}
+	data, inArena = h.SealArenaRequestBlock()
+	if !inArena || &data[0] != &slabs[1][0] || len(data) < 32768 {
+		t.Fatalf("expected sealed block in 2nd external slab (inArena=%v len=%d)", inArena, len(data))
+	}
+	if h.Int(3) != "caller-svc" || h.String(ttheader.GDPRToken) != "gdpr-tok" || len(h.String("x-big2")) != 20000 {
+		t.Fatal("headers corrupted after 2nd external grow")
+	}
+
+	// Detach clears externalGrow and next request binds inline again.
+	h.DetachArenaBlock()
+	if ti.shared.block.externalGrow != nil || ti.shared.block.external {
+		t.Fatal("DetachArenaBlock did not clear externalGrow")
+	}
+
+	// Fallback to Go heap when growFn returns nil.
+	nilCalls := 0
+	if !h.BindArenaRequestBlockWithGrow(inlineBuf, func(int, func([]byte)) []byte {
+		nilCalls++
+		return nil
+	}) {
+		t.Fatal("BindArenaRequestBlockWithGrow nil-fallback bind failed")
+	}
+	h.SetInt(3, "caller-fb")
+	h.SetString("x-overflow", strings.Repeat("d", 10000))
+	data, inArena = h.SealArenaRequestBlock()
+	if nilCalls != 1 || inArena || &data[0] == &inlineBuf[0] {
+		t.Fatalf("expected Go heap fallback (nilCalls=%d inArena=%v)", nilCalls, inArena)
+	}
+	if h.Int(3) != "caller-fb" || len(h.String("x-overflow")) != 10000 {
+		t.Fatal("headers corrupted after nil-fallback grow")
+	}
+}
