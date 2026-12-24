@@ -95,6 +95,15 @@ type unaryConnIDSource interface {
 	NextUnaryConn() (uint64, bool)
 }
 
+type unaryConnFast interface {
+	remote.UnaryConnReuse
+	unaryConnIDSource
+}
+
+type legacyDeferredWriteFlusher interface {
+	FlushDeferred(func(error)) (bool, error)
+}
+
 // Write implements the remote.ServerTransHandler interface.
 func (t *svrTransHandler) Write(ctx context.Context, conn net.Conn, sendMsg remote.Message) (nctx context.Context, err error) {
 	var bufWriter remote.ByteBuffer
@@ -103,17 +112,24 @@ func (t *svrTransHandler) Write(ctx context.Context, conn net.Conn, sendMsg remo
 	call := remote.UnaryCallFromContext(ctx)
 	rpcinfo.Record(ctx, ri, stats.WriteStart, nil)
 	defer func() {
-		finishNow := time.Now()
+		var finishNow time.Time
 		if call != nil {
 			if err != nil {
 				call.FailureStage = failureStage
 			}
 			if !call.WriteDeferred {
+				finishNow = time.Now()
 				if !call.WriteStart.IsZero() {
 					call.WriteEnd = finishNow
 				}
 				err = call.CompleteServer(ctx, err)
+			} else if !call.WriteStart.IsZero() {
+				finishNow = call.WriteStart
+			} else {
+				finishNow = time.Now()
 			}
+		} else {
+			finishNow = time.Now()
 		}
 		t.ext.ReleaseBuffer(bufWriter, err)
 		rpcinfo.RecordAt(ctx, ri, stats.WriteFinish, err, finishNow)
@@ -150,16 +166,12 @@ func (t *svrTransHandler) Write(ctx context.Context, conn net.Conn, sendMsg remo
 		// this path flushes exactly once. Prefer the closure-free form that
 		// stores the handler state on the connection; keep the callback form
 		// for transports that only implement it.
-		if flusher, ok := bufWriter.(interface {
-			FlushDeferredWrite(remote.DeferredWriteCompleter, context.Context, net.Conn, *remote.UnaryCall) (bool, error)
-		}); ok {
+		if flusher, ok := bufWriter.(remote.DeferredWriteFlusher); ok {
 			deferred, flushErr := flusher.FlushDeferredWrite(t, ctx, conn, call)
 			call.WriteDeferred = deferred
 			return ctx, flushErr
 		}
-		if flusher, ok := bufWriter.(interface {
-			FlushDeferred(func(error)) (bool, error)
-		}); ok {
+		if flusher, ok := bufWriter.(legacyDeferredWriteFlusher); ok {
 			deferred, flushErr := flusher.FlushDeferred(func(writeErr error) {
 				t.completeDeferredWriteMode(ctx, conn, call, writeErr, false)
 			})
@@ -189,37 +201,37 @@ func (t *svrTransHandler) CompleteDeferredWriteInline(ctx context.Context, conn 
 // messages for this function to complete and recycle.
 func (t *svrTransHandler) completeDeferredWriteMode(ctx context.Context, conn net.Conn, call *remote.UnaryCall, writeErr error, inlineReset bool) {
 	ri := call.Response.RPCInfo()
-	req, resp := call.Request, call.Response
-	var completeErr error
-	defer func() {
-		t.recycleMessage(conn, req)
-		t.recycleMessage(conn, resp)
-		if inlineReset {
-			resetStatsAndRPCInfo(ri, conn.RemoteAddr(), t.opt.InitOrResetRPCInfoFunc)
-		} else {
-			t.resetRequestRPCInfo(conn, ri, conn.RemoteAddr())
-		}
-		t.recycleCall(conn, call)
-		if completeErr != nil && writeErr == nil {
-			// The synchronous path returns this error to the transport.
-			_ = conn.Close()
-		}
-	}()
+	req, resp, reuse := call.Request, call.Response, call.ConnReuse
 	call.WriteEnd = time.Now()
 	if writeErr != nil {
 		call.FailureStage = remote.UnaryFailureSend
 		call.Err = writeErr
 	}
-	completeErr = call.CompleteServer(ctx, writeErr)
+	completeErr := call.CompleteServer(ctx, writeErr)
+	t.recycleMessageWithReuse(reuse, conn, req)
+	t.recycleMessageWithReuse(reuse, conn, resp)
+	if inlineReset {
+		resetStatsAndRPCInfo(ri, conn.RemoteAddr(), t.opt.InitOrResetRPCInfoFunc)
+	} else {
+		t.resetRequestRPCInfo(conn, ri, conn.RemoteAddr())
+	}
+	t.recycleCallWithReuse(reuse, conn, call)
+	if completeErr != nil && writeErr == nil {
+		// The synchronous path returns this error to the transport.
+		_ = conn.Close()
+	}
 }
 
 // newMessage borrows the composite shared-message allocation from a serial
 // connection when the transport supports it. The connection-local slot keeps
 // the header block and its pins across requests instead of round-tripping
 // through the global sync.Pool.
-func (t *svrTransHandler) newMessage(conn net.Conn, data interface{}, ri rpcinfo.RPCInfo, mt remote.MessageType, role remote.RPCRole, shared bool) remote.Message {
+func (t *svrTransHandler) newMessageWithReuse(reuse remote.UnaryConnReuse, conn net.Conn, data interface{}, ri rpcinfo.RPCInfo, mt remote.MessageType, role remote.RPCRole, shared bool) remote.Message {
 	if shared {
-		if reuse, ok := conn.(remote.UnaryConnReuse); ok {
+		if reuse == nil {
+			reuse, _ = conn.(remote.UnaryConnReuse)
+		}
+		if reuse != nil {
 			if msg := reuse.BorrowMessage(data, ri, mt, role, shared); msg != nil {
 				return msg
 			}
@@ -228,29 +240,47 @@ func (t *svrTransHandler) newMessage(conn net.Conn, data interface{}, ri rpcinfo
 	return remote.NewMessageWithSharedHeaders(data, ri, mt, role, shared)
 }
 
+func (t *svrTransHandler) newMessage(conn net.Conn, data interface{}, ri rpcinfo.RPCInfo, mt remote.MessageType, role remote.RPCRole, shared bool) remote.Message {
+	return t.newMessageWithReuse(nil, conn, data, ri, mt, role, shared)
+}
+
 // recycleMessage returns the wrapper to the connection-local slot, falling
 // back to the global pool when the connection cannot take it.
-func (t *svrTransHandler) recycleMessage(conn net.Conn, msg remote.Message) {
+func (t *svrTransHandler) recycleMessageWithReuse(reuse remote.UnaryConnReuse, conn net.Conn, msg remote.Message) {
 	if msg == nil {
 		return
 	}
-	if reuse, ok := conn.(remote.UnaryConnReuse); ok && reuse.ReturnMessage(msg) {
+	if reuse == nil {
+		reuse, _ = conn.(remote.UnaryConnReuse)
+	}
+	if reuse != nil && reuse.ReturnMessage(msg) {
 		return
 	}
 	msg.Recycle()
 }
 
+func (t *svrTransHandler) recycleMessage(conn net.Conn, msg remote.Message) {
+	t.recycleMessageWithReuse(nil, conn, msg)
+}
+
 // recycleCall returns the unary call to the connection-local slot, falling
 // back to the global pool.
-func (t *svrTransHandler) recycleCall(conn net.Conn, call *remote.UnaryCall) {
+func (t *svrTransHandler) recycleCallWithReuse(reuse remote.UnaryConnReuse, conn net.Conn, call *remote.UnaryCall) {
 	if call == nil {
 		return
 	}
-	if reuse, ok := conn.(remote.UnaryConnReuse); ok {
+	if reuse == nil {
+		reuse, _ = conn.(remote.UnaryConnReuse)
+	}
+	if reuse != nil {
 		reuse.ReturnUnaryCall(call)
 		return
 	}
 	call.Recycle()
+}
+
+func (t *svrTransHandler) recycleCall(conn net.Conn, call *remote.UnaryCall) {
+	t.recycleCallWithReuse(nil, conn, call)
 }
 
 // Read implements the remote.ServerTransHandler interface.
@@ -341,15 +371,25 @@ func (t *svrTransHandler) OnRead(ctx context.Context, conn net.Conn) (err error)
 	var recvMsg remote.Message
 	var sendMsg remote.Message
 	var call *remote.UnaryCall
+	var reuse remote.UnaryConnReuse
+	var connIDSource unaryConnIDSource
+	if fast, ok := conn.(unaryConnFast); ok {
+		reuse = fast
+		connIDSource = fast
+	} else {
+		reuse, _ = conn.(remote.UnaryConnReuse)
+		connIDSource, _ = conn.(unaryConnIDSource)
+	}
 	if t.opt.UnaryLifecycle != nil {
-		if reuse, ok := conn.(remote.UnaryConnReuse); ok {
+		if reuse != nil {
 			call = reuse.BorrowUnaryCall(t.opt.UnaryLifecycle)
 		} else {
 			call = remote.NewUnaryCall(t.opt.UnaryLifecycle)
 		}
 		call.Conn = conn
-		if src, ok := conn.(unaryConnIDSource); ok {
-			call.ConnID, call.Reused = src.NextUnaryConn()
+		call.ConnReuse = reuse
+		if connIDSource != nil {
+			call.ConnID, call.Reused = connIDSource.NextUnaryConn()
 		} else if state, ok := ctx.Value(unaryConnKey{}).(*unaryConnState); ok {
 			call.ConnID, call.Reused = state.id, state.used
 			state.used = true
@@ -396,14 +436,14 @@ func (t *svrTransHandler) OnRead(ctx context.Context, conn net.Conn) (err error)
 		if call != nil && call.WriteDeferred {
 			// An exception reply can take over the call's response slot.
 			if sendMsg != call.Response {
-				t.recycleMessage(conn, sendMsg)
+				t.recycleMessageWithReuse(reuse, conn, sendMsg)
 			}
 		} else {
-			t.recycleMessage(conn, recvMsg)
-			t.recycleMessage(conn, sendMsg)
+			t.recycleMessageWithReuse(reuse, conn, recvMsg)
+			t.recycleMessageWithReuse(reuse, conn, sendMsg)
 			t.resetRequestRPCInfo(conn, ri, conn.RemoteAddr())
 			if call != nil {
-				t.recycleCall(conn, call)
+				t.recycleCallWithReuse(reuse, conn, call)
 			}
 		}
 		if err != nil && !closeConnOutsideIfErr {
@@ -414,7 +454,7 @@ func (t *svrTransHandler) OnRead(ctx context.Context, conn net.Conn) (err error)
 	}()
 	ctx = t.startTracer(ctx, ri)
 	ctx = t.startProfiler(ctx)
-	recvMsg = t.newMessage(conn, nil, ri, remote.Call, remote.Server, t.sharedHeaders)
+	recvMsg = t.newMessageWithReuse(reuse, conn, nil, ri, remote.Call, remote.Server, t.sharedHeaders)
 	if call != nil {
 		call.Request = recvMsg
 	}
@@ -435,14 +475,14 @@ func (t *svrTransHandler) OnRead(ctx context.Context, conn net.Conn) (err error)
 	// recvMsg.MessageType would be set to remote.Heartbeat in previous Read procedure
 	// if specified codec support heartbeat
 	if recvMsg.MessageType() == remote.Heartbeat {
-		sendMsg = t.newMessage(conn, nil, ri, remote.Heartbeat, remote.Server, t.sharedHeaders)
+		sendMsg = t.newMessageWithReuse(reuse, conn, nil, ri, remote.Heartbeat, remote.Server, t.sharedHeaders)
 	} else {
 		// reply processing
 		methodInfo := ri.Invocation().MethodInfo()
 		if methodInfo.OneWay() {
-			sendMsg = t.newMessage(conn, nil, ri, remote.Reply, remote.Server, t.sharedHeaders)
+			sendMsg = t.newMessageWithReuse(reuse, conn, nil, ri, remote.Reply, remote.Server, t.sharedHeaders)
 		} else {
-			sendMsg = t.newMessage(conn, methodInfo.NewResult(), ri, remote.Reply, remote.Server, t.sharedHeaders)
+			sendMsg = t.newMessageWithReuse(reuse, conn, methodInfo.NewResult(), ri, remote.Reply, remote.Server, t.sharedHeaders)
 		}
 
 		ctx, err = t.transPipe.OnMessage(ctx, recvMsg, sendMsg)

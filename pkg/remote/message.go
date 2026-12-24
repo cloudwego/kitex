@@ -97,9 +97,13 @@ type ServiceSearcher interface {
 
 type keyServiceSearcher struct{}
 
+type serviceSearcherValueProvider interface {
+	ServiceSearcherValue() ServiceSearcher
+}
+
 // GetServiceSearcher returns the service searcher from context.
 func GetServiceSearcher(ctx context.Context) ServiceSearcher {
-	if fc, ok := ctx.(interface{ ServiceSearcherValue() ServiceSearcher }); ok {
+	if fc, ok := ctx.(serviceSearcherValueProvider); ok {
 		return fc.ServiceSearcherValue()
 	}
 	svcSearcher, _ := ctx.Value(keyServiceSearcher{}).(ServiceSearcher)

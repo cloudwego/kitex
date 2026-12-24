@@ -223,7 +223,8 @@ func (c *defaultCodec) DecodeMeta(ctx context.Context, message remote.Message, i
 				PayloadLen: fb.TotalLen + Size32 - headerLen,
 			}
 			ttHeaderCodec.apply(ctx, message, param)
-			if call := remote.UnaryCallFromContext(ctx); call != nil {
+			call := remote.UnaryCallFromContext(ctx)
+			if call != nil {
 				if !call.SetFusedBegin(fb.Status, fb.ChangedFields, fb.Result, fb.MethodChanged) {
 					return perrors.NewProtocolErrorWithMsg("fused ttheader result is missing")
 				}
@@ -243,12 +244,11 @@ func (c *defaultCodec) DecodeMeta(ctx context.Context, message remote.Message, i
 					return remote.NewTransErrorWithMsg(remote.ProtocolError, "inconsistent TTHeader and Thrift frame lengths")
 				}
 			}
-			call := remote.UnaryCallFromContext(ctx)
 			replaceProtocol := call != nil && message.RPCRole() == remote.Client && call.DeclaredProtocol != 0
 			if err = checkPayload(flagBuf, message, in, true, c.MaxSize, replaceProtocol); err != nil {
 				return err
 			}
-			if call := remote.UnaryCallFromContext(ctx); call != nil {
+			if call != nil {
 				framed := isThriftFramedBinary(flagBuf) || isProtobufKitex(flagBuf)
 				if message.RPCRole() == remote.Server {
 					call.RequestWire.Framed = framed
@@ -287,7 +287,7 @@ func (c *defaultCodec) DecodeMeta(ctx context.Context, message remote.Message, i
 			if err = checkPayload(flagBuf, message, in, true, c.MaxSize, replaceProtocol); err != nil {
 				return err
 			}
-			if call := remote.UnaryCallFromContext(ctx); call != nil {
+			if call != nil {
 				framed := isThriftFramedBinary(flagBuf) || isProtobufKitex(flagBuf)
 				if message.RPCRole() == remote.Server {
 					call.RequestWire.Framed = framed

@@ -201,11 +201,25 @@ type UnaryCall struct {
 	// Only OnMessage can confirm it after applying response metadata.
 	PendingReuse interface{ Finish(reuse bool) }
 	Lifecycle    UnaryLifecycle
-	dialer       Dialer
+	// ConnReuse caches conn.(UnaryConnReuse) captured on OnRead so
+	// deferred completion/recycle avoids re-asserting net.Conn.
+	ConnReuse UnaryConnReuse
+	dialer    Dialer
 	// ctxCarrier backs the context.Context returned by WithUnaryCall. It is a
 	// per-request node so an old context keeps its immutable parent chain
 	// after the pooled call is recycled and reused.
 	ctxCarrier *unaryCallContext
+}
+
+// DeferredWriteFlusher is implemented by write buffers (such as ingressio's)
+// that complete a governed unary call after the transport write finishes
+// without allocating a per-request completion closure.
+type DeferredWriteFlusher interface {
+	FlushDeferredWrite(DeferredWriteCompleter, context.Context, net.Conn, *UnaryCall) (bool, error)
+}
+
+type unaryCallValueProvider interface {
+	UnaryCallValue() *UnaryCall
 }
 
 // unaryCallContext resolves the call in O(1) and delegates everything else to
@@ -240,6 +254,14 @@ func (u *unaryCallContext) Err() error {
 		return nil
 	}
 	return u.parent.Err()
+}
+
+// UnaryCallValue resolves the call in O(1) while the carrier is active.
+func (u *unaryCallContext) UnaryCallValue() *UnaryCall {
+	if u.active.Load() {
+		return u.call
+	}
+	return nil
 }
 
 // Value implements context.Context: the call first, then the parent chain.
@@ -346,7 +368,10 @@ func UnaryCallFromContext(ctx context.Context) *UnaryCall {
 	if ctx == nil {
 		return nil
 	}
-	if fc, ok := ctx.(interface{ UnaryCallValue() *UnaryCall }); ok {
+	if uc, ok := ctx.(*unaryCallContext); ok {
+		return uc.UnaryCallValue()
+	}
+	if fc, ok := ctx.(unaryCallValueProvider); ok {
 		return fc.UnaryCallValue()
 	}
 	c, _ := ctx.Value(internal.UnaryCallKey{}).(*UnaryCall)
