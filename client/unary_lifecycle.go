@@ -161,6 +161,7 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 		}
 	}
 	ringInvoker, hasRingInvoker := kc.opt.RemoteOpt.UnaryLifecycle.(unaryRingInvoker)
+	peerChecker, _ := kc.opt.RemoteOpt.UnaryLifecycle.(remote.UnaryPeerChecker)
 	shortConn := kc.opt.PoolCfg != nil && *kc.opt.PoolCfg == (connpool.IdleConfig{})
 	// Keep the client's short pool when configured. For individual short
 	// requests use the same dialer with no pool, without mutating RemoteOpt.
@@ -331,9 +332,9 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 				actx.SetCancelConn(call.Conn)
 			}
 		}
-		if checker, ok := call.Lifecycle.(remote.UnaryPeerChecker); ok {
+		if peerChecker != nil {
 			stage = remote.UnaryFailurePrepare
-			if err = checker.ClientCheckPeer(ctx, call); err != nil {
+			if err = peerChecker.ClientCheckPeer(ctx, call); err != nil {
 				return err
 			}
 		}
