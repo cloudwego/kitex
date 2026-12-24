@@ -571,17 +571,27 @@ func metaKeyCategory(key string) (uint8, int, bool) {
 	return 0, 0, false
 }
 
-// metaKeyCategoryBytes is metaKeyCategory for a wire key slice. It avoids
-// building a string header and keeps every comparison <= 8 bytes.
+const (
+	metaPrefixRPC     = uint32('R') | uint32('P')<<8 | uint32('C')<<16 | uint32('_')<<24
+	metaPrefixPersist = uint64('P') | uint64('E')<<8 | uint64('R')<<16 | uint64('S')<<24 |
+		uint64('I')<<32 | uint64('S')<<40 | uint64('T')<<48 | uint64('_')<<56
+	metaPrefixTransit = uint64('T') | uint64('R')<<8 | uint64('A')<<16 | uint64('N')<<24 |
+		uint64('S')<<32 | uint64('I')<<40 | uint64('T')<<48 | uint64('_')<<56
+	metaPrefixUpstr = uint64('U') | uint64('P')<<8 | uint64('S')<<16 | uint64('T')<<24 |
+		uint64('R')<<32 | uint64('E')<<40 | uint64('A')<<48 | uint64('M')<<56
+)
+
+// metaKeyCategoryBytes is metaKeyCategory for a wire key slice. It uses word
+// loads so Go 1.21+ compares prefixes without slice-to-string overhead.
 func metaKeyCategoryBytes(k []byte) (uint8, int, bool) {
-	if len(k) < 12 || string(k[:4]) != "RPC_" {
+	if len(k) < 12 || binary.LittleEndian.Uint32(k[:4]) != metaPrefixRPC {
 		return 0, 0, false
 	}
-	if string(k[4:12]) == "PERSIST_" {
+	switch binary.LittleEndian.Uint64(k[4:12]) {
+	case metaPrefixPersist:
 		return metainfo.CategoryPersistent, 12, true
-	}
-	if string(k[4:12]) == "TRANSIT_" {
-		if len(k) >= 21 && string(k[12:20]) == "UPSTREAM" && k[20] == '_' {
+	case metaPrefixTransit:
+		if len(k) >= 21 && binary.LittleEndian.Uint64(k[12:20]) == metaPrefixUpstr && k[20] == '_' {
 			return metainfo.CategoryStale, 21, true
 		}
 		return metainfo.CategoryTransient, 12, true
@@ -850,30 +860,12 @@ func (a HeaderAccess) ReadServerMetaInfo(ctx context.Context) (context.Context, 
 		wireHeaderStats.wireOwnedBytes.Add(uint64(totalBytes))
 	}
 	data := s.block.data
-	pos := 0
-	for i := 0; i < n; i++ {
-		h := &hits[i]
-		keyLen := int(h.keyLen)
-		valLen := int(h.valLen)
-		if h.gap <= 2 {
-			gap := int(h.gap)
-			span := keyLen + gap + valLen
-			copy(buf[pos:pos+span], data[h.keyOff:h.keyOff+uint32(span)])
-			pos += span
-		} else {
-			copy(buf[pos:pos+keyLen], data[h.keyOff:h.keyOff+uint32(keyLen)])
-			pos += keyLen
-			copy(buf[pos:pos+valLen], data[h.valOff:h.valOff+uint32(valLen)])
-			pos += valLen
-		}
-	}
 	arena := unsafe.String(&buf[0], len(buf))
 	if ok {
 		if reserveTail {
 			s.ownedArena = buf[totalBytes : totalBytes : totalBytes+256]
 		}
-		pi, tiIdx, si := 0, 0, 0
-		pos = 0
+		pi, tiIdx, si, pos := 0, 0, 0, 0
 		for i := 0; i < n; i++ {
 			h := &hits[i]
 			keyLen := int(h.keyLen)
@@ -881,10 +873,15 @@ func (a HeaderAccess) ReadServerMetaInfo(ctx context.Context) (context.Context, 
 			keyAt := pos
 			var valAt int
 			if h.gap <= 2 {
-				valAt = pos + keyLen + int(h.gap)
-				pos = valAt + valLen
+				gap := int(h.gap)
+				span := keyLen + gap + valLen
+				copy(buf[pos:pos+span], data[h.keyOff:h.keyOff+uint32(span)])
+				valAt = pos + keyLen + gap
+				pos += span
 			} else {
+				copy(buf[pos:pos+keyLen], data[h.keyOff:h.keyOff+uint32(keyLen)])
 				pos += keyLen
+				copy(buf[pos:pos+valLen], data[h.valOff:h.valOff+uint32(valLen)])
 				valAt = pos
 				pos += valLen
 			}
@@ -905,8 +902,7 @@ func (a HeaderAccess) ReadServerMetaInfo(ctx context.Context) (context.Context, 
 		return outCtx, true
 	}
 	// Slow path: an existing non-empty node or backward store needs the
-	// generic merge. Reuse the copied arena to fill s.metaEntries without
-	// scanning the block again.
+	// generic merge. Copy into the arena and fill s.metaEntries in one pass.
 	if cap(s.metaEntries) < n {
 		s.metaEntries = make([]metainfo.Entry, n)
 	} else {
@@ -918,7 +914,7 @@ func (a HeaderAccess) ReadServerMetaInfo(ctx context.Context) (context.Context, 
 		s.metaEntries = s.metaEntries[:n]
 	}
 	entries := s.metaEntries
-	pos = 0
+	pos := 0
 	for i := 0; i < n; i++ {
 		h := &hits[i]
 		keyLen := int(h.keyLen)
@@ -926,10 +922,15 @@ func (a HeaderAccess) ReadServerMetaInfo(ctx context.Context) (context.Context, 
 		keyAt := pos
 		var valAt int
 		if h.gap <= 2 {
-			valAt = pos + keyLen + int(h.gap)
-			pos = valAt + valLen
+			gap := int(h.gap)
+			span := keyLen + gap + valLen
+			copy(buf[pos:pos+span], data[h.keyOff:h.keyOff+uint32(span)])
+			valAt = pos + keyLen + gap
+			pos += span
 		} else {
+			copy(buf[pos:pos+keyLen], data[h.keyOff:h.keyOff+uint32(keyLen)])
 			pos += keyLen
+			copy(buf[pos:pos+valLen], data[h.valOff:h.valOff+uint32(valLen)])
 			valAt = pos
 			pos += valLen
 		}

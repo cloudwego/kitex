@@ -75,3 +75,63 @@ func TestEmptyEndpointInfo(t *testing.T) {
 	ei2 := rpcinfo.EmptyEndpointInfo()
 	test.Assert(t, ei != ei2)
 }
+
+func TestResetFromBasicInfoFastPath(t *testing.T) {
+	bi1 := &rpcinfo.EndpointBasicInfo{
+		ServiceName: "svc1",
+		Method:      "mtd1",
+		Tags:        map[string]string{"a": "b", "1": "2"},
+	}
+	bi2 := &rpcinfo.EndpointBasicInfo{
+		ServiceName: "svc2",
+		Method:      "mtd2",
+		Tags:        map[string]string{"c": "d"},
+	}
+
+	mei := rpcinfo.NewMutableEndpointInfo("", "", nil, nil)
+	ei := mei.ImmutableView()
+	mei.ResetFromBasicInfo(bi1)
+	test.Assert(t, ei.ServiceName() == "svc1" && ei.Method() == "mtd1" && ei.Address() == nil)
+	test.Assert(t, ei.DefaultTag("a", "-") == "b" && ei.DefaultTag("1", "-") == "2")
+
+	// Repeated clean resets stay exact and allocate nothing.
+	addr := utils.NewNetAddr("tcp", "127.0.0.1:80")
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = mei.SetAddress(addr)
+		_ = mei.SetMethod("other")
+		mei.ResetFromBasicInfo(bi1)
+	})
+	test.Assert(t, allocs == 0, allocs)
+	test.Assert(t, ei.ServiceName() == "svc1" && ei.Method() == "mtd1" && ei.Address() == nil)
+	test.Assert(t, ei.DefaultTag("a", "-") == "b" && ei.DefaultTag("1", "-") == "2")
+
+	// SetTag dirties the cached tags: adding a new key and overriding an existing key must both restore.
+	_ = mei.SetTag("extra", "1")
+	_ = mei.SetTag("a", "mutated")
+	mei.ResetFromBasicInfo(bi1)
+	_, ok := ei.Tag("extra")
+	test.Assert(t, !ok)
+	test.Assert(t, ei.DefaultTag("a", "-") == "b" && ei.DefaultTag("1", "-") == "2")
+
+	// Switching to a different EndpointBasicInfo replaces tags cleanly.
+	mei.ResetFromBasicInfo(bi2)
+	test.Assert(t, ei.ServiceName() == "svc2" && ei.Method() == "mtd2")
+	_, ok = ei.Tag("a")
+	test.Assert(t, !ok)
+	test.Assert(t, ei.DefaultTag("c", "-") == "d")
+
+	// Reset and Recycle clear fast-path state before repopulating.
+	mei.Reset()
+	_, ok = ei.Tag("c")
+	test.Assert(t, !ok)
+	mei.ResetFromBasicInfo(bi1)
+	test.Assert(t, ei.DefaultTag("a", "-") == "b" && ei.DefaultTag("1", "-") == "2")
+
+	mei.(interface{ Recycle() }).Recycle()
+	mei2 := rpcinfo.NewMutableEndpointInfo("x", "y", nil, map[string]string{"tmp": "z"})
+	ei2 := mei2.ImmutableView()
+	mei2.ResetFromBasicInfo(bi1)
+	_, ok = ei2.Tag("tmp")
+	test.Assert(t, !ok)
+	test.Assert(t, ei2.DefaultTag("a", "-") == "b" && ei2.DefaultTag("1", "-") == "2")
+}

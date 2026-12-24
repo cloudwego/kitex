@@ -37,6 +37,9 @@ type endpointInfo struct {
 	method      string
 	address     net.Addr
 	tags        map[string]string
+	baseBi      *EndpointBasicInfo
+	baseTagLen  int
+	tagsDirty   bool
 }
 
 func init() {
@@ -100,6 +103,7 @@ func (ei *endpointInfo) SetTag(key, value string) error {
 		ei.tags = make(map[string]string)
 	}
 	ei.tags[key] = value
+	ei.tagsDirty = true
 	return nil
 }
 
@@ -118,6 +122,9 @@ func (ei *endpointInfo) ResetFromBasicInfo(bi *EndpointBasicInfo) {
 	ei.serviceName = bi.ServiceName
 	ei.method = bi.Method
 	ei.address = nil
+	if !ei.tagsDirty && ei.baseBi == bi && ei.baseTagLen == len(bi.Tags) {
+		return
+	}
 	if len(ei.tags) > 0 {
 		for k := range ei.tags {
 			delete(ei.tags, k)
@@ -129,12 +136,18 @@ func (ei *endpointInfo) ResetFromBasicInfo(bi *EndpointBasicInfo) {
 	for k, v := range bi.Tags {
 		ei.tags[k] = v
 	}
+	ei.baseBi = bi
+	ei.baseTagLen = len(bi.Tags)
+	ei.tagsDirty = false
 }
 
 func (ei *endpointInfo) zero() {
 	ei.serviceName = ""
 	ei.method = ""
 	ei.address = nil
+	ei.baseBi = nil
+	ei.baseTagLen = 0
+	ei.tagsDirty = false
 	if len(ei.tags) > 0 {
 		for k := range ei.tags {
 			delete(ei.tags, k)
@@ -154,6 +167,9 @@ func NewMutableEndpointInfo(serviceName, method string, address net.Addr, tags m
 	ei.serviceName = serviceName
 	ei.method = method
 	ei.address = address
+	ei.baseBi = nil
+	ei.baseTagLen = 0
+	ei.tagsDirty = len(tags) > 0
 	if ei.tags == nil && len(tags) > 0 {
 		ei.tags = make(map[string]string, len(tags))
 	}
