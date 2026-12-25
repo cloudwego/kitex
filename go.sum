@@ -75,12 +75,8 @@ github.com/jhump/protoreflect v1.8.2 h1:k2xE7wcUomeqwY0LDCYA16y4WWfyTcMx5mKhk0d4
 github.com/jhump/protoreflect v1.8.2/go.mod h1:7GcYQDdMU/O/BBrl/cX6PNHpXh6cenjd8pneu5yW7Tg=
 github.com/json-iterator/go v1.1.12 h1:PV8peI4a0ysnczrg+LtxykD8LfKY9ML6u2jnxaEnrnM=
 github.com/json-iterator/go v1.1.12/go.mod h1:e30LSqwooZae/UwlEbR2852Gd8hjQvJoHmT4TnhNGBo=
-github.com/junliurs/bytedance-gopkg v0.0.0-20261223032113-50213b07bc6d h1:5LbqFPMz4Xozr3azVDOQPJrJHD/+W2ZJo8fPFRKeceE=
-github.com/junliurs/bytedance-gopkg v0.0.0-20261223032113-50213b07bc6d/go.mod h1:1UCboPYQORxN+Q6AKHyNjT9Awjk3oqJwuh6svPSF4zc=
-github.com/junliurs/bytedance-gopkg v0.0.0-20261224111846-f0bac86a8fbd h1:F4auvocyiAVZXnCqQMF029tNVzOtnsiR8oRk7f8tu50=
-github.com/junliurs/bytedance-gopkg v0.0.0-20261224111846-f0bac86a8fbd/go.mod h1:1UCboPYQORxN+Q6AKHyNjT9Awjk3oqJwuh6svPSF4zc=
-github.com/junliurs/bytedance-gopkg v0.1.5-0.20261224180423-1688501aedae h1:tf09Qys8KVt/dMc//VnGREVvIBtrwJvWHtjEOTLVl+U=
-github.com/junliurs/bytedance-gopkg v0.1.5-0.20261224180423-1688501aedae/go.mod h1:1UCboPYQORxN+Q6AKHyNjT9Awjk3oqJwuh6svPSF4zc=
+github.com/junliurs/bytedance-gopkg v0.0.0-20261225100355-f4b0a599aa8d h1:+HFqMPVRAXjYEkyUAu+E2DHgD/XnnMVOsNDWK+dpnio=
+github.com/junliurs/bytedance-gopkg v0.0.0-20261225100355-f4b0a599aa8d/go.mod h1:v1zWfPm21Fb+OsyXN2VAHdL6TBb2L88anLQgdyje6R4=
 github.com/junliurs/cloudwego-gopkg v0.0.0-20261221175705-445938ebbf73 h1:OJm0GF5oLiLVZqk+StXEqGU2Pn9JOUMfnILw25KHwHA=
 github.com/junliurs/cloudwego-gopkg v0.0.0-20261221175705-445938ebbf73/go.mod h1:yK8wKouWJR6rbJ12Qb9VLTwbzcrg7c2rMAXHCfZT6h4=
 github.com/kisielk/gotool v1.0.0/go.mod h1:XhKaO+MFFWcvkIS/tQcRk01m1F5IRFswLeQ+oQHNcck=
