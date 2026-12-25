@@ -3,13 +3,13 @@ module github.com/cloudwego/kitex
 go 1.20
 
 require (
-	github.com/bytedance/gopkg v0.1.4
+	github.com/bytedance/gopkg v0.2.0-proxyless.1
 	github.com/bytedance/sonic v1.15.0
 	github.com/cloudwego/configmanager v0.2.3
 	github.com/cloudwego/dynamicgo v0.9.2
 	github.com/cloudwego/fastpb v0.0.6
 	github.com/cloudwego/frugal v0.3.1
-	github.com/cloudwego/gopkg v0.2.1
+	github.com/cloudwego/gopkg v0.3.0-proxyless.1
 	github.com/cloudwego/localsession v0.2.2
 	github.com/cloudwego/netpoll v0.7.2
 	github.com/cloudwego/prutal v0.1.3
@@ -48,7 +48,3 @@ require (
 	golang.org/x/arch v0.14.0 // indirect
 	golang.org/x/text v0.14.0 // indirect
 )
-
-replace github.com/bytedance/gopkg => github.com/junliurs/bytedance-gopkg v0.0.0-20261220154536-c14440332c06
-
-replace github.com/cloudwego/gopkg => github.com/junliurs/cloudwego-gopkg v0.0.0-20261220100816-09d8b813219b
