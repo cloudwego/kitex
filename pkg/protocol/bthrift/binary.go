@@ -25,9 +25,13 @@ import (
 
 var (
 	// Binary protocol for bthrift.
-	Binary binaryProtocol
-	_      BTProtocol = binaryProtocol{}
+	Binary BinaryProtocol
+	_      BTProtocol = BinaryProtocol{}
 )
+
+// BinaryProtocol aliases binaryProtocol so wrapper facades and generated callers
+// can reference it to enable cross-package method inlining without changing Binary's type.
+type BinaryProtocol = binaryProtocol
 
 type binaryProtocol struct{}
 
