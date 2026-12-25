@@ -78,8 +78,9 @@ func (wb *weightedBalancer) GetPicker(e discovery.Result) Picker {
 	if !ok {
 		picker, _, _ = wb.sfg.Do(e.CacheKey, func() (interface{}, error) {
 			p := wb.createPicker(e)
-			wb.pickerCache.Store(e.CacheKey, p)
-			return p, nil
+			// Rebalance may have published a newer picker while we built p.
+			actual, _ := wb.pickerCache.LoadOrStore(e.CacheKey, p)
+			return actual, nil
 		})
 	}
 	return picker.(Picker)

@@ -316,3 +316,47 @@ func genInstList() []discovery.Instance {
 	}
 	return insList
 }
+
+type rebalanceOnWeight struct {
+	discovery.Instance
+	rebalance func()
+}
+
+func (i *rebalanceOnWeight) Weight() int {
+	i.rebalance()
+	return i.Instance.Weight()
+}
+
+func TestWeightedBalancer_RebalanceDuringCacheMiss(t *testing.T) {
+	for _, tc := range balancerTestcases {
+		t.Run(tc.Name, func(t *testing.T) {
+			lb := tc.factory()
+			current := discovery.NewInstance("tcp", "127.0.0.1:9001", 1, nil)
+			next := discovery.Result{
+				Cacheable: true,
+				CacheKey:  "service",
+				Instances: []discovery.Instance{current},
+			}
+			// Publish the new discovery result after the miss but before
+			// the old picker finishes building. No scheduling assumptions.
+			old := &rebalanceOnWeight{
+				Instance: discovery.NewInstance("tcp", "127.0.0.1:9000", 1, nil),
+				rebalance: func() {
+					lb.(Rebalancer).Rebalance(discovery.Change{Result: next})
+				},
+			}
+			initial := discovery.Result{
+				Cacheable: true,
+				CacheKey:  next.CacheKey,
+				Instances: []discovery.Instance{old},
+			}
+			picker := lb.GetPicker(initial)
+			if lb.GetPicker(next).Next(context.Background(), nil) != current {
+				t.Error("cache miss overwrote the rebalanced picker")
+			}
+			if picker.Next(context.Background(), nil) != current {
+				t.Error("cache miss returned the superseded instance")
+			}
+		})
+	}
+}
