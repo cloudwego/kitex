@@ -161,6 +161,12 @@ func (t *clientTransport) loadStream(sid int32) (s *clientStream, ok bool) {
 }
 
 func (t *clientTransport) deleteStream(sid int32) {
+	if list, ok := t.pool.(*muxConnTransList); ok {
+		// Keep the last stream's removal and the idle timestamp visible together.
+		list.L.Lock()
+		defer list.L.Unlock()
+		list.lastUsed = time.Now()
+	}
 	// remove stream from transport
 	t.streams.Delete(sid)
 }

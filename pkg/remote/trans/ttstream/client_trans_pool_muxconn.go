@@ -41,12 +41,18 @@ type MuxConnConfig struct {
 
 var _ transPool = (*muxConnTransPool)(nil)
 
+var errMuxConnListClosed = errors.New("ttstream: mux connection list closed")
+
 type muxConnTransList struct {
 	L          sync.RWMutex
 	size       int
 	cursor     uint32
-	transports []*clientTransport
+	transports []*clientTransport // nil once the list has been retired
 	pool       *muxConnTransPool
+	lastUsed   time.Time // protected by L
+
+	// A checkout can be in progress before its stream is visible in the transport.
+	pendingStreams atomic.Int32
 }
 
 func newMuxConnTransList(size int, pool *muxConnTransPool) *muxConnTransList {
@@ -57,57 +63,82 @@ func newMuxConnTransList(size int, pool *muxConnTransPool) *muxConnTransList {
 	tl.size = size
 	tl.transports = make([]*clientTransport, size)
 	tl.pool = pool
+	tl.lastUsed = time.Now()
 	return tl
 }
 
-func (tl *muxConnTransList) Close() {
+func (tl *muxConnTransList) takeIdleTransports(now time.Time, idleTimeout time.Duration) []*clientTransport {
 	tl.L.Lock()
-	for i, t := range tl.transports {
+	defer tl.L.Unlock()
+	if tl.transports == nil || tl.pendingStreams.Load() != 0 || now.Sub(tl.lastUsed) < idleTimeout {
+		return nil
+	}
+	for _, t := range tl.transports {
 		if t == nil {
 			continue
 		}
-		_ = t.Close(nil)
-		tl.transports[i] = nil
+		var hasStreams bool
+		t.streams.Range(func(_, _ any) bool {
+			hasStreams = true
+			return false
+		})
+		if hasStreams {
+			return nil
+		}
 	}
-	tl.L.Unlock()
+	transports := tl.transports
+	tl.transports = nil
+	return transports
 }
 
 func (tl *muxConnTransList) Get(network, addr string) (*clientTransport, error) {
 	// fast path
 	idx := atomic.AddUint32(&tl.cursor, 1) % uint32(tl.size)
 	tl.L.RLock()
+	if tl.transports == nil {
+		tl.L.RUnlock()
+		return nil, errMuxConnListClosed
+	}
 	trans := tl.transports[idx]
+	if trans != nil && trans.IsActive() {
+		tl.pendingStreams.Add(1)
+		tl.L.RUnlock()
+		return trans, nil
+	}
 	tl.L.RUnlock()
 	if trans != nil {
-		if trans.IsActive() {
-			return trans, nil
-		}
 		_ = trans.Close(nil)
 	}
 
 	// slow path
 	tl.L.Lock()
+	defer tl.L.Unlock()
+	if tl.transports == nil {
+		return nil, errMuxConnListClosed
+	}
 	trans = tl.transports[idx]
 	if trans != nil && trans.IsActive() {
-		// another goroutine already create the new transport
-		tl.L.Unlock()
+		// Another goroutine has already created the transport.
+		tl.pendingStreams.Add(1)
 		return trans, nil
 	}
-	// it may create more than tl.size transport if multi client try to get transport concurrently
 	conn, err := dialer.DialConnection(network, addr, time.Second)
 	if err != nil {
 		return nil, err
 	}
-	trans = newClientTransport(conn, tl.pool)
+	trans = newClientTransport(conn, tl)
 	_ = conn.AddCloseCallback(func(connection netpoll.Connection) error {
 		// peer close
 		_ = trans.Close(errTransport.newBuilder().withCause(errors.New("connection closed by peer")))
 		return nil
 	})
 	tl.transports[idx] = trans
-	tl.L.Unlock()
-
+	tl.pendingStreams.Add(1)
 	return trans, nil
+}
+
+func (tl *muxConnTransList) Put(trans *clientTransport) {
+	tl.pool.Put(trans)
 }
 
 func newMuxConnTransPool(config MuxConnConfig) transPool {
@@ -119,24 +150,28 @@ func newMuxConnTransPool(config MuxConnConfig) transPool {
 type muxConnTransPool struct {
 	config      MuxConnConfig
 	pool        sync.Map // addr:*muxConnTransList
-	activity    sync.Map // addr:lastActive
 	cleanerOnce int32
 }
 
-func (p *muxConnTransPool) Get(network, addr string) (trans *clientTransport, err error) {
-	v, ok := p.pool.Load(addr)
-	if !ok {
-		// multi concurrent Get should get the same TransList object
-		v, _ = p.pool.LoadOrStore(addr, newMuxConnTransList(p.config.PoolSize, p))
+func (p *muxConnTransPool) Get(network, addr string) (*clientTransport, error) {
+	for {
+		v, ok := p.pool.Load(addr)
+		if !ok {
+			v, _ = p.pool.LoadOrStore(addr, newMuxConnTransList(p.config.PoolSize, p))
+		}
+		list := v.(*muxConnTransList)
+		trans, err := list.Get(network, addr)
+		if err != errMuxConnListClosed {
+			return trans, err
+		}
+		// The cleaner may still be closing this list. Leave any replacement intact.
+		p.pool.CompareAndDelete(addr, list)
 	}
-	return v.(*muxConnTransList).Get(network, addr)
 }
 
 func (p *muxConnTransPool) Put(trans *clientTransport) {
-	p.activity.Store(trans.conn.RemoteAddr().String(), time.Now())
-
 	idleTimeout := p.config.MaxIdleTimeout
-	if idleTimeout == 0 {
+	if idleTimeout <= 0 {
 		return
 	}
 	if !atomic.CompareAndSwapInt32(&p.cleanerOnce, 0, 1) {
@@ -145,26 +180,26 @@ func (p *muxConnTransPool) Put(trans *clientTransport) {
 	// start cleaning background goroutine
 	gofunc.RecoverGoFuncWithInfo(context.Background(), func() {
 		for {
-			now := time.Now()
-			count := 0
-			p.activity.Range(func(key, value interface{}) bool {
-				addr := key.(string)
-				count++
-				lastActive := value.(time.Time)
-				idleTime := now.Sub(lastActive)
-				if lastActive.IsZero() || idleTime < 0 || now.Sub(lastActive) < idleTimeout {
-					return true
-				}
-				// clean transport
-				v, _ := p.pool.Load(addr)
-				if v == nil {
-					return true
-				}
-				p.pool.Delete(addr)
-				p.activity.Delete(addr)
-				return true
-			})
+			p.closeIdle(time.Now())
 			time.Sleep(idleTimeout)
 		}
 	}, gofunc.NewBasicInfo("", trans.Addr().String()))
+}
+
+func (p *muxConnTransPool) closeIdle(now time.Time) {
+	p.pool.Range(func(key, value any) bool {
+		list := value.(*muxConnTransList)
+		transports := list.takeIdleTransports(now, p.config.MaxIdleTimeout)
+		if transports == nil {
+			return true
+		}
+		p.pool.CompareAndDelete(key, list)
+		// Closing a transport can run callbacks that need the list lock.
+		for _, trans := range transports {
+			if trans != nil {
+				_ = trans.Close(nil)
+			}
+		}
+		return true
+	})
 }
