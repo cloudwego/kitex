@@ -71,14 +71,17 @@ const (
 	// fastMarshalMaxEstimate bounds the payload size served by the estimate
 	// paths. A larger high-water is clamped to this value instead of
 	// disabling the path: the direct path commits the actual length with
-	// MallocAck, so a small response still avoids the BLength walk. After a
-	// few consecutive small hits the hint is lowered again.
+	// MallocAck, so a small response still avoids the BLength walk.
 	fastMarshalMaxEstimate = 1 << 20
-	// fastMarshalRecoverHits is the number of consecutive small hits that
-	// lower an oversized hint back to the observed payload size.
-	fastMarshalRecoverHits = 4
-	// fastMarshalMinDecaySize is the smallest reservation worth decaying; a
-	// hint at or below this size cannot cause meaningful over-allocation.
+	// fastMarshalBaseRecoverHits is the initial consecutive small-hit streak
+	// required before halving an oversized hint (only when reserving beyond the
+	// writer's free capacity). If a bounds-panic retry occurs after a decay,
+	// the entry's threshold doubles up to fastMarshalMaxRecoverHits so bimodal
+	// workloads auto-stabilize to near-zero retries.
+	fastMarshalBaseRecoverHits = 32
+	fastMarshalMaxRecoverHits  = 4096
+	// fastMarshalMinDecaySize is the smallest non-free reservation worth
+	// decaying on writers without a larger pre-allocated block.
 	fastMarshalMinDecaySize = 8 * 1024
 
 	// The direct path commits the actual written length with MallocAck, so its
@@ -95,12 +98,36 @@ func fastMarshalDirectOn() bool {
 	return fastMarshalDirectEnabled
 }
 
+// fastMarshalDirectCapWriter is an optional structural extension to
+// remote.FastMarshalDirectWriter for writers backed by a pre-allocated
+// reusable block (such as ingressio.writeBuffer). DirectFreeCap returns the
+// contiguous byte capacity already available in the current block without
+// allocating an extra block.
+type fastMarshalDirectCapWriter interface {
+	DirectFreeCap() int
+}
+
 type fastMarshalEntry struct {
 	typ   reflect.Type
 	value int64
 	// smallStreak counts consecutive direct hits whose payload was far below
-	// the reservation. It is only touched by the response encoder.
+	// an allocated (usable > freePayload) reservation.
 	smallStreak int32
+	// streakMax tracks the largest written payload observed during the current
+	// smallStreak window so halving never drops below recently seen payloads.
+	streakMax int64
+	// recoverHits is the current adaptive streak threshold for this type.
+	recoverHits int32
+	// decayedSinceGrow marks that e.value was lowered by noteFastMarshalHit and
+	// has not yet triggered a retry backoff.
+	decayedSinceGrow int32
+}
+
+func newFastMarshalEntry(key reflect.Type) *fastMarshalEntry {
+	return &fastMarshalEntry{
+		typ:         key,
+		recoverHits: fastMarshalBaseRecoverHits,
+	}
 }
 
 func fastMarshalHint(key reflect.Type) (*fastMarshalEntry, int, bool) {
@@ -115,28 +142,107 @@ func fastMarshalHint(key reflect.Type) (*fastMarshalEntry, int, bool) {
 	return nil, 0, false
 }
 
-// storeFastMarshalHint keeps a high-water mark per message type instead of the
-// last payload length. Response sizes for one method vary per request, and a
-// last-size hint makes most large responses miss, paying a discarded encode on
-// every request. The reservation is committed with MallocAck, so an
-// overestimate only widens the output buffer's capacity, not the bytes sent.
-// noteFastMarshalHit lowers an oversized hint after a run of small payloads.
-// The direct reservation was clamped to fastMarshalMaxEstimate, so a response
-// well below it should not keep reserving a megabyte. The streak bounds the
-// lowering: alternating large responses reset it and only pay one fallback.
-func noteFastMarshalHit(e *fastMarshalEntry, usable, written int) {
-	if usable <= fastMarshalMinDecaySize || written <= 0 || written*4 >= usable {
+func loadOrCreateFastMarshalEntry(key reflect.Type) *fastMarshalEntry {
+	if e := fastMarshalRecent.Load(); e != nil && e.typ == key {
+		return e
+	}
+	if v, ok := fastMarshalHints.Load(key); ok {
+		e := v.(*fastMarshalEntry)
+		fastMarshalRecent.Store(e)
+		return e
+	}
+	v, _ := fastMarshalHints.LoadOrStore(key, newFastMarshalEntry(key))
+	e := v.(*fastMarshalEntry)
+	fastMarshalRecent.Store(e)
+	return e
+}
+
+// noteFastMarshalHit smoothly halves an oversized hint after an adaptive run
+// of small payloads. When usable already fits within the writer's zero-cost
+// freePayload (or fastMarshalMinDecaySize), it performs zero atomic writes on
+// steady hits and never decays.
+func noteFastMarshalHit(e *fastMarshalEntry, usable, written, freePayload int) {
+	floor := fastMarshalMinDecaySize
+	if freePayload > floor {
+		floor = freePayload
+	}
+	if usable <= floor || written <= 0 || written*4 >= usable {
 		if atomic.LoadInt32(&e.smallStreak) != 0 {
 			atomic.StoreInt32(&e.smallStreak, 0)
+			atomic.StoreInt64(&e.streakMax, 0)
 		}
 		return
 	}
-	if atomic.AddInt32(&e.smallStreak, 1) < fastMarshalRecoverHits {
+	for {
+		prev := atomic.LoadInt64(&e.streakMax)
+		if int64(written) <= prev {
+			break
+		}
+		if atomic.CompareAndSwapInt64(&e.streakMax, prev, int64(written)) {
+			break
+		}
+	}
+	limit := atomic.LoadInt32(&e.recoverHits)
+	if limit <= 0 {
+		limit = fastMarshalBaseRecoverHits
+	}
+	if atomic.AddInt32(&e.smallStreak, 1) < limit {
 		return
 	}
-	atomic.StoreInt32(&e.smallStreak, 0)
-	atomic.StoreInt64(&e.value, int64(written))
-	fastMarshalRecent.Store(e)
+	if atomic.SwapInt32(&e.smallStreak, 0) < limit {
+		return
+	}
+	winMax := int(atomic.SwapInt64(&e.streakMax, 0))
+	if winMax < written {
+		winMax = written
+	}
+	next := usable / 2
+	if next < winMax {
+		next = winMax
+	}
+	if freePayload > 0 && next < freePayload {
+		next = freePayload
+	}
+	for {
+		old := atomic.LoadInt64(&e.value)
+		if old <= int64(next) {
+			return
+		}
+		if atomic.CompareAndSwapInt64(&e.value, old, int64(next)) {
+			atomic.StoreInt32(&e.decayedSinceGrow, 1)
+			fastMarshalRecent.Store(e)
+			return
+		}
+	}
+}
+
+// noteFastMarshalRetry backs off decay aggressiveness whenever a bounds panic
+// occurs after a previous decay, so bimodal/variable-size payloads converge to
+// near-zero retries automatically without manual per-service thresholds.
+func noteFastMarshalRetry(e *fastMarshalEntry) {
+	if atomic.LoadInt32(&e.smallStreak) != 0 {
+		atomic.StoreInt32(&e.smallStreak, 0)
+		atomic.StoreInt64(&e.streakMax, 0)
+	}
+	if !atomic.CompareAndSwapInt32(&e.decayedSinceGrow, 1, 0) {
+		return
+	}
+	for {
+		cur := atomic.LoadInt32(&e.recoverHits)
+		if cur <= 0 {
+			cur = fastMarshalBaseRecoverHits
+		}
+		if cur >= fastMarshalMaxRecoverHits {
+			return
+		}
+		next := cur * 2
+		if next > fastMarshalMaxRecoverHits {
+			next = fastMarshalMaxRecoverHits
+		}
+		if atomic.CompareAndSwapInt32(&e.recoverHits, cur, next) {
+			return
+		}
+	}
 }
 
 func growFastMarshalHint(e *fastMarshalEntry, payloadLen int) {
@@ -158,40 +264,53 @@ func storeFastMarshalHint(key reflect.Type, payloadLen int) {
 	if payloadLen <= 0 || payloadLen > fastMarshalMaxHint {
 		return
 	}
-	if v, ok := fastMarshalHints.Load(key); ok {
-		e := v.(*fastMarshalEntry)
-		fastMarshalRecent.Store(e)
-		growFastMarshalHint(e, payloadLen)
-		return
-	}
-	v, _ := fastMarshalHints.LoadOrStore(key, &fastMarshalEntry{typ: key})
-	e := v.(*fastMarshalEntry)
-	fastMarshalRecent.Store(e)
+	e := loadOrCreateFastMarshalEntry(key)
 	growFastMarshalHint(e, payloadLen)
 }
 
 // fastMarshalDirect encodes into the output writer's unpublished reservation
-// instead of a scratch buffer. The message begin is reserved and written once;
-// the payload attempt reserves the high-water-mark size and encodes with the
-// nocopy writer, so string bodies are linked into the output rather than copied
-// into the reservation. The committed length is the header bytes plus the
-// linked bytes, read back from the writer's malloc length. A payload that
-// outgrows the mark panics on the reservation slice; the reservation is
-// discarded and the exact-size path runs instead. It reports false only when
-// the estimate does not apply, before touching the output.
+// instead of a scratch buffer. When the writer implements DirectFreeCap() int
+// (fastMarshalDirectCapWriter), it borrows at least the writer's zero-cost free
+// capacity (capped by fastMarshalMaxEstimate), avoiding allocation and bounds
+// panics for all payloads that fit in the existing block (including cold start).
 func fastMarshalDirect(out bufiox.Writer, nw remote.NocopyWrite, key reflect.Type,
 	methodName string, msgType remote.MessageType, seqID int32, msg thrift.FastCodec, beginLen int,
 ) (error, bool) {
+	freePayload := 0
+	if cw, ok := out.(fastMarshalDirectCapWriter); ok {
+		freeCap := cw.DirectFreeCap()
+		if freeCap > beginLen {
+			freePayload = freeCap - beginLen
+			if freePayload > fastMarshalMaxEstimate {
+				freePayload = fastMarshalMaxEstimate
+			}
+		}
+	}
 	e, hint, ok := fastMarshalHint(key)
 	if !ok || hint <= 0 {
-		return nil, false
+		if freePayload <= 0 {
+			return nil, false
+		}
+		e = loadOrCreateFastMarshalEntry(key)
+		hint = int(atomic.LoadInt64(&e.value))
 	}
 	usable := hint
 	if usable > fastMarshalMaxEstimate {
 		usable = fastMarshalMaxEstimate
 	}
+	size := 0
+	if freePayload > 0 && usable <= freePayload {
+		// Already fits inside the writer's zero-cost block: borrow exactly
+		// freePayload so slack never spills over the block boundary into an
+		// extra heap allocation.
+		size = freePayload
+	} else if usable > 0 {
+		size = usable + usable/fastMarshalDirectSlackDiv + fastMarshalDirectSlackMin
+		if freePayload > size {
+			size = freePayload
+		}
+	}
 	prior := out.WrittenLen()
-	size := usable + usable/fastMarshalDirectSlackDiv + fastMarshalDirectSlackMin
 	// One reservation for the message begin and the payload: the begin is
 	// written into the head of the same block, so the direct-TX sender sees
 	// one contiguous segment instead of two allocations.
@@ -229,7 +348,7 @@ func fastMarshalDirect(out bufiox.Writer, nw remote.NocopyWrite, key reflect.Typ
 		if written > hint {
 			growFastMarshalHint(e, written)
 		}
-		noteFastMarshalHit(e, usable, written)
+		noteFastMarshalHit(e, usable, written, freePayload)
 		if fastMarshalStats.Load() {
 			atomic.AddInt64(&fastMarshalHits, 1)
 		}
@@ -239,6 +358,7 @@ func fastMarshalDirect(out bufiox.Writer, nw remote.NocopyWrite, key reflect.Typ
 	// would repeat the whole encode, so keep the message begin and switch
 	// to the exact-size path: one BLength walk plus one zero-copy encode.
 	atomic.AddInt64(&fastMarshalRetries, 1)
+	noteFastMarshalRetry(e)
 	if err := nw.MallocAck(prior + offset); err != nil {
 		return err, true
 	}
@@ -256,7 +376,7 @@ func fastMarshalDirect(out bufiox.Writer, nw remote.NocopyWrite, key reflect.Typ
 		return err, true
 	}
 	if inline > hint {
-		storeFastMarshalHint(key, inline)
+		growFastMarshalHint(e, inline)
 	}
 	atomic.AddInt64(&fastMarshalFallbacks, 1)
 	return nil, true
