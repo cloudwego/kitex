@@ -166,6 +166,7 @@ type Options struct {
 	PoolCfg          *connpool2.IdleConfig
 	ErrHandle        func(context.Context, error) error
 	Targets          string
+	HostPortsResolver *discovery.SynthesizedResolver
 	CBSuite          *circuitbreak.CBSuite
 	Timeouts         rpcinfo.TimeoutProvider
 

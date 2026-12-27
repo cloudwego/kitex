@@ -243,8 +243,20 @@ func (kc *kClient) initConnPool() error {
 	return nil
 }
 
+func (kc *kClient) needsUnaryLifecycleResolve() bool {
+	if kc.opt.Resolver == nil {
+		return false
+	}
+	if kc.opt.HostPortsResolver != nil && kc.opt.Balancer == nil {
+		if sr, ok := kc.opt.Resolver.(*discovery.SynthesizedResolver); ok && sr == kc.opt.HostPortsResolver {
+			return false
+		}
+	}
+	return true
+}
+
 func (kc *kClient) initLBCache() error {
-	if kc.opt.Proxy != nil && kc.opt.Resolver == nil {
+	if (kc.opt.Proxy != nil && kc.opt.Resolver == nil) || (kc.unaryLifecycle() != nil && !kc.needsUnaryLifecycleResolve()) {
 		return nil
 	}
 	onChange := discoveryEventHandler(discovery.ChangeEventName, kc.opt.Bus, kc.opt.Events)
@@ -319,6 +331,8 @@ func (kc *kClient) initMiddlewares(ctx context.Context) (mw middleware) {
 			mw.mws = append(mw.mws, newResolveMWBuilder(kc.lbf)(ctx))
 		}
 		mw.mws = append(mw.mws, newProxyMW(kc.opt.Proxy))
+	} else if kc.needsUnaryLifecycleResolve() {
+		mw.mws = append(mw.mws, newResolveMWBuilder(kc.lbf)(ctx))
 	}
 	mw.mws = append(mw.mws, newIOErrorHandleMW(kc.opt.ErrHandle, kc.unaryLifecycle() != nil))
 

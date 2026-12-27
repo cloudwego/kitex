@@ -161,7 +161,7 @@ func WithHostPorts(hostports ...string) Option {
 		}
 
 		o.Targets = strings.Join(hostports, ",")
-		o.Resolver = &discovery.SynthesizedResolver{
+		r := &discovery.SynthesizedResolver{
 			ResolveFunc: func(ctx context.Context, key string) (discovery.Result, error) {
 				return discovery.Result{
 					Cacheable: true,
@@ -174,6 +174,8 @@ func WithHostPorts(hostports ...string) Option {
 				return o.Targets
 			},
 		}
+		o.Resolver = r
+		o.HostPortsResolver = r
 	}}
 }
 
