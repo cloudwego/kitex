@@ -75,6 +75,7 @@ type kClient struct {
 
 	opt     *client.Options
 	cliSnap *rpcinfo.BasicInfoSnapshot
+	svrSnap *rpcinfo.BasicInfoSnapshot
 	lbf     *lbcache.BalancerFactory
 
 	inited bool
@@ -137,6 +138,7 @@ func (kc *kClient) init() (err error) {
 	kc.initDebugService()
 	kc.richRemoteOption()
 	kc.cliSnap = rpcinfo.NewBasicInfoSnapshot(kc.opt.Cli)
+	kc.svrSnap = rpcinfo.NewBasicInfoSnapshot(kc.opt.Svr)
 	if err = kc.buildInvokeChain(mw); err != nil {
 		return err
 	}
@@ -396,7 +398,7 @@ func (kc *kClient) Call(ctx context.Context, method string, request, response in
 	var ri rpcinfo.RPCInfo
 	var callOpts *callopt.CallOptions
 	var hasReqOp bool
-	ctx, ri, callOpts, hasReqOp = initRPCInfoWithSnap(ctx, method, kc.opt, kc.cliSnap, kc.svcInfo, 0, nil, false)
+	ctx, ri, callOpts, hasReqOp = initRPCInfoWithSnap(ctx, method, kc.opt, kc.cliSnap, kc.svrSnap, kc.svcInfo, 0, nil, false)
 
 	ctx = kc.opt.TracerCtl.DoStart(ctx, ri)
 	var reportErr error
@@ -431,19 +433,21 @@ func (kc *kClient) Call(ctx context.Context, method string, request, response in
 		ctx = retry.PrepareRetryContext(ctx)
 	}
 
+	retryContainer := kc.opt.UnaryOptions.RetryContainer
 	if mi := ri.Invocation().MethodInfo(); mi == nil {
 		err = kerrors.ErrNonExistentMethod(kc.svcInfo.ServiceName, method)
 	} else if mi.StreamingMode() != serviceinfo.StreamingNone && mi.StreamingMode() != serviceinfo.StreamingUnary {
 		err = kerrors.ErrNotUnaryMethod(kc.svcInfo.ServiceName, method)
-	} else if kc.opt.UnaryOptions.RetryContainer == nil {
-		// call without retry policy
+	} else if retryContainer == nil ||
+		((callOptRetry == nil || !callOptRetry.Enable) && !retryContainer.HasRetryerFor(ctx, ri)) {
+		// call without retry policy (or no retryer applies to this method)
 		err = kc.eps(ctx, request, response)
 		if err == nil {
 			recycleRI = true
 		}
 	} else {
 		var lastRI rpcinfo.RPCInfo
-		lastRI, recycleRI, err = kc.opt.UnaryOptions.RetryContainer.WithRetryIfNeeded(ctx, callOptRetry, kc.rpcCallWithRetry(ri, method), ri, request, response)
+		lastRI, recycleRI, err = retryContainer.WithRetryIfNeeded(ctx, callOptRetry, kc.rpcCallWithRetry(ri, method), ri, request, response)
 		if ri != lastRI {
 			// reset ri of ctx to lastRI
 			ctx = rpcinfo.NewCtxWithRPCInfo(ctx, lastRI)
@@ -465,7 +469,7 @@ func (kc *kClient) rpcCallWithRetry(ri rpcinfo.RPCInfo, method string) retry.RPC
 		currCallTimes := int(atomic.AddInt32(&callTimes, 1))
 		cRI := ri
 		if currCallTimes > 1 {
-			ctx, cRI, _, _ = initRPCInfoWithSnap(ctx, method, kc.opt, kc.cliSnap, kc.svcInfo, currCallTimes-1, ri, false)
+			ctx, cRI, _, _ = initRPCInfoWithSnap(ctx, method, kc.opt, kc.cliSnap, kc.svrSnap, kc.svcInfo, currCallTimes-1, ri, false)
 			ctx = metainfo.WithPersistentValue(ctx, retry.TransitKey, strconv.Itoa(currCallTimes-1))
 			if prevRI.Load() == nil {
 				prevRI.Store(ri)
@@ -799,14 +803,19 @@ func purifyProtocol(cfg rpcinfo.MutableRPCConfig, tp transport.Protocol, streamC
 func initRPCInfo(ctx context.Context, method string, opt *client.Options, svcInfo *serviceinfo.ServiceInfo,
 	retryTimes int, firstRI rpcinfo.RPCInfo, streamCall bool,
 ) (context.Context, rpcinfo.RPCInfo, *callopt.CallOptions) {
-	ctx, ri, callOpts, _ := initRPCInfoWithSnap(ctx, method, opt, nil, svcInfo, retryTimes, firstRI, streamCall)
+	ctx, ri, callOpts, _ := initRPCInfoWithSnap(ctx, method, opt, nil, nil, svcInfo, retryTimes, firstRI, streamCall)
 	return ctx, ri, callOpts
 }
 
-func initRPCInfoWithSnap(ctx context.Context, method string, opt *client.Options, cliSnap *rpcinfo.BasicInfoSnapshot,
+func initRPCInfoWithSnap(ctx context.Context, method string, opt *client.Options, cliSnap, svrSnap *rpcinfo.BasicInfoSnapshot,
 	svcInfo *serviceinfo.ServiceInfo, retryTimes int, firstRI rpcinfo.RPCInfo, streamCall bool,
 ) (context.Context, rpcinfo.RPCInfo, *callopt.CallOptions, bool) {
-	rmt := remoteinfo.NewRemoteInfo(opt.Svr, method)
+	var rmt remoteinfo.RemoteInfo
+	if svrSnap != nil {
+		rmt = remoteinfo.NewRemoteInfoWithSnapshot(svrSnap, method)
+	} else {
+		rmt = remoteinfo.NewRemoteInfo(opt.Svr, method)
+	}
 	// Unary attempts inline everything except To(), which stays a RemoteInfo
 	// because discovery and retry mutate it. Streaming keeps the old component
 	// graph. Retry reuses the inline type so atomic.Value sees one concrete type.

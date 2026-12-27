@@ -70,7 +70,7 @@ func getIDLSvcName(ri rpcinfo.RPCInfo) string {
 	idlSvcName := ri.Invocation().ServiceName()
 	// for combine service, idlSvcName may not be the same as server's service name
 	var isCombineService bool
-	if svcInfo != nil {
+	if svcInfo != nil && len(svcInfo.Extra) > 0 {
 		val, exists := svcInfo.Extra["combine_service"]
 		if exists {
 			isCombineService, _ = val.(bool)

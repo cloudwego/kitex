@@ -280,6 +280,10 @@ func (u *unaryCallContext) Err() error {
 	return u.parent.Err()
 }
 
+// Parent returns the context this carrier wraps so lifecycle layers can
+// unwrap back to the caller context without losing UnaryCallFromContext.
+func (u *unaryCallContext) Parent() context.Context { return u.parent }
+
 // UnaryCallValue resolves the call in O(1) while the carrier is active.
 func (u *unaryCallContext) UnaryCallValue() *UnaryCall {
 	if u.active.Load() {

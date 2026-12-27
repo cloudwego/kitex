@@ -1895,3 +1895,99 @@ func TestUnaryLifecycleWorkerHandlerCanceledNotMappedToTimeout(t *testing.T) {
 		t.Fatalf("worker handler context.Canceled mapped to %v, must not look like ErrRPCTimeout", err)
 	}
 }
+
+type ringTestLifecycle struct {
+	*unaryHooks
+	invoke func(context.Context, rpcinfo.RPCInfo, *remote.UnaryCall, remote.Codec,
+		[]remote.MetaHandler, []remote.StreamingMetaHandler, bool, remote.PayloadCodec) (bool, error)
+}
+
+func (r *ringTestLifecycle) InvokeRing(ctx context.Context, ri rpcinfo.RPCInfo, call *remote.UnaryCall,
+	codec remote.Codec, metaHandlers []remote.MetaHandler,
+	streamingMetaHandlers []remote.StreamingMetaHandler, shortConn bool,
+	payloadCodec remote.PayloadCodec) (bool, error) {
+	return r.invoke(ctx, ri, call, codec, metaHandlers, streamingMetaHandlers, shortConn, payloadCodec)
+}
+
+func TestUnaryLifecycleRingSkipsAttemptContextAndPreservesUnaryCallIsolation(t *testing.T) {
+	outer := remote.NewUnaryCall(&unaryHooks{finish: func(context.Context, *remote.UnaryCall) error {
+		return errors.New("outer call was finished by the inner client")
+	}})
+	defer outer.Recycle()
+	outer.Started = true
+	parent := context.WithValue(context.Background(), struct{ name string }{"trace"}, "outer-span")
+	outerCtx := remote.WithUnaryCall(parent, outer)
+
+	var invokes, finishes, prepares atomic.Int32
+	hooks := &unaryHooks{
+		prepare: func(context.Context, *remote.UnaryCall) error {
+			prepares.Add(1)
+			return nil
+		},
+		finish: func(ctx context.Context, call *remote.UnaryCall) error {
+			finishes.Add(1)
+			if call == outer || remote.UnaryCallFromContext(ctx) != call {
+				return errors.New("ClientFinish observed the wrong UnaryCall")
+			}
+			if _, ok := ctx.(*remote.AttemptContext); ok {
+				return errors.New("ring path built an AttemptContext")
+			}
+			if p, ok := ctx.(interface{ Parent() context.Context }); ok {
+				parent := p.Parent()
+				if parent == nil || parent.Value(struct{ name string }{"trace"}) != "outer-span" {
+					return errors.New("ring context parent lost caller values")
+				}
+				if remote.UnaryCallFromContext(parent) == call {
+					return errors.New("ring context parent exposed the inner UnaryCall")
+				}
+			} else {
+				return errors.New("ring context did not expose its parent")
+			}
+			return nil
+		},
+	}
+	lifecycle := &ringTestLifecycle{
+		unaryHooks: hooks,
+		invoke: func(ctx context.Context, ri rpcinfo.RPCInfo, call *remote.UnaryCall, codec remote.Codec,
+			metaHandlers []remote.MetaHandler, streamingMetaHandlers []remote.StreamingMetaHandler,
+			shortConn bool, payloadCodec remote.PayloadCodec) (bool, error) {
+			invokes.Add(1)
+			if call.Attempt != nil {
+				t.Error("ring path allocated AttemptContext")
+			}
+			if _, ok := ctx.(*remote.AttemptContext); ok {
+				t.Error("ring InvokeRing received AttemptContext")
+			}
+			if got := remote.UnaryCallFromContext(ctx); got != call || got == outer {
+				t.Error("ring ctx resolved the outer UnaryCall instead of the inner call")
+			}
+			p, ok := ctx.(interface{ Parent() context.Context })
+			if !ok || p.Parent() == nil || p.Parent().Value(struct{ name string }{"trace"}) != "outer-span" {
+				t.Error("ring ctx parent did not preserve caller values")
+			} else if remote.UnaryCallFromContext(p.Parent()) == call {
+				t.Error("ring ctx parent exposed the inner UnaryCall")
+			}
+			if ctx.Value(struct{ name string }{"trace"}) != "outer-span" {
+				t.Error("ring ctx lost parent values")
+			}
+			call.Started = true
+			return true, nil
+		},
+	}
+	cli, err := testservice.NewClient("meshlib.test",
+		client.WithUnaryLifecycle(lifecycle),
+		client.WithTransportProtocol(transport.TTHeaderFramed),
+		client.WithRPCTimeout(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cli.EchoPingPong(outerCtx, &kt.Request{Message: "ring"}); err != nil {
+		t.Fatalf("ring call failed: %v", err)
+	}
+	if invokes.Load() != 1 || finishes.Load() != 1 || prepares.Load() != 0 {
+		t.Fatalf("callbacks invoke=%d finish=%d prepare=%d", invokes.Load(), finishes.Load(), prepares.Load())
+	}
+	if outer.Finished || outer.Err != nil {
+		t.Fatalf("outer call mutated: finished=%v err=%v", outer.Finished, outer.Err)
+	}
+}

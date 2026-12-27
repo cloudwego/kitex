@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"unsafe"
 
 	"github.com/cloudwego/kitex/pkg/remote"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
@@ -67,6 +68,72 @@ func SetOrCheckMethodName(ctx context.Context, methodName string, message remote
 	// unknown method doesn't set methodName for RPCInfo.To(), or lead inconsistent with old version
 	rpcinfo.AsMutableEndpointInfo(ri.To()).SetMethod(methodName)
 	return nil
+}
+
+// SetOrCheckMethodNameBytes is SetOrCheckMethodName for the framed binary
+// Thrift fast path. The client comparison and the server method lookup avoid
+// allocating a wire method string when it matches.
+func SetOrCheckMethodNameBytes(ctx context.Context, methodName []byte, message remote.Message) (string, error) {
+	if len(methodName) == 0 {
+		return "", fmt.Errorf("method name that receive is empty")
+	}
+	ri := message.RPCInfo()
+	ink := ri.Invocation()
+	callMethodName := ink.MethodName()
+	if message.RPCRole() == remote.Client {
+		if callMethodName == string(methodName) {
+			return callMethodName, nil
+		}
+		return "", fmt.Errorf("wrong method name, expect=%s, actual=%s", callMethodName, string(methodName))
+	}
+	nameView := unsafe.String(unsafe.SliceData(methodName), len(methodName))
+	var svcInfo *serviceinfo.ServiceInfo
+	svcSearcher := remote.GetServiceSearcher(ctx)
+	svcInfo = svcSearcher.SearchService(ink.ServiceName(), nameView, false, ri.Config().PayloadCodec())
+	if svcInfo == nil {
+		return "", remote.NewTransErrorWithMsg(remote.UnknownService, fmt.Sprintf("unknown service %s, method %s", ink.ServiceName(), nameView))
+	}
+	var methodInfo serviceinfo.MethodInfo
+	name, ok := staticMethodName(svcInfo.Methods, methodName)
+	if ok {
+		methodInfo = svcInfo.Methods[name]
+	} else {
+		name = string(methodName)
+		if methodInfo = svcInfo.MethodInfo(context.Background(), name); methodInfo == nil {
+			return "", remote.NewTransErrorWithMsg(remote.UnknownMethod, fmt.Sprintf("unknown method %s (service %s)", name, ink.ServiceName()))
+		}
+	}
+	inkSetter := ink.(rpcinfo.InvocationSetter)
+	inkSetter.SetMethodName(name)
+	inkSetter.SetPackageName(svcInfo.GetPackageName())
+	inkSetter.SetServiceName(svcInfo.ServiceName)
+	inkSetter.SetMethodInfo(methodInfo)
+
+	// unknown method doesn't set methodName for RPCInfo.To(), or lead inconsistent with old version
+	rpcinfo.AsMutableEndpointInfo(ri.To()).SetMethod(name)
+	return name, nil
+}
+
+// staticMethodName returns the interned method-name key from the service
+// method table when it matches the wire bytes, avoiding a per-request string
+// allocation on the normal generated-service path.
+func staticMethodName(methods map[string]serviceinfo.MethodInfo, methodName []byte) (string, bool) {
+	for name := range methods {
+		if len(name) != len(methodName) {
+			continue
+		}
+		match := true
+		for i := 0; i < len(methodName); i++ {
+			if name[i] != methodName[i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return name, true
+		}
+	}
+	return "", false
 }
 
 // SetOrCheckSeqID is used to check the sequence ID.

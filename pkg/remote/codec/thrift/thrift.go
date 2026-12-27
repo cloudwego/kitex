@@ -60,6 +60,12 @@ var (
 		"decode failed, codec msg type not match with thriftCodec")
 )
 
+const (
+	thriftBinaryVersion1    = 0x80010000
+	thriftBinaryVersionMask = 0xffff0000
+	thriftMessageTypeMask   = 0x0000ffff
+)
+
 // NewThriftCodec creates the thrift binary codec.
 func NewThriftCodec() remote.PayloadCodec {
 	return &thriftCodec{FastWrite | FastRead}
@@ -202,6 +208,75 @@ func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in r
 			}
 			if uint64(binary.BigEndian.Uint32(prefix[4:])) > uint64(n-base) {
 				return perrors.NewProtocolErrorWithMsg("Thrift method and sequence exceed response frame")
+			}
+		}
+	}
+
+	payloadLen := message.PayloadLen()
+	if payloadLen > 0 && message.MessageType() != remote.Exception {
+		// Framed binary Thrift: validate the fixed VERSION_1 envelope with one
+		// Peek(8) and one Next, avoiding the BufferReader pool and its three
+		// separate ByteBuffer reads. Any anomaly falls back to BufferReader
+		// below with the original error paths.
+		if prefix, err := in.Peek(8); err == nil {
+			header := binary.BigEndian.Uint32(prefix)
+			nameLen := int(int32(binary.BigEndian.Uint32(prefix[4:])))
+			wireType := thrift.TMessageType(header & thriftMessageTypeMask)
+			if header&thriftBinaryVersionMask == thriftBinaryVersion1 && wireType != thrift.EXCEPTION &&
+				nameLen >= 0 && 12+nameLen <= payloadLen {
+				env, nerr := in.Next(12 + nameLen)
+				if nerr != nil {
+					return perrors.NewProtocolErrorWithErrMsg(nerr,
+						fmt.Sprintf("thrift unmarshal, ReadMessageBegin failed: %s", nerr.Error()))
+				}
+				msgType := wireType
+				seqID := int32(binary.BigEndian.Uint32(env[8+nameLen:]))
+				methodNameBytes := env[8 : 8+nameLen]
+				if proxyless && message.RPCRole() == remote.Client && message.MessageType() == remote.Reply &&
+					remote.MessageType(msgType) == remote.Stream {
+					return remote.NewTransErrorWithMsg(remote.InvalidMessageTypeException,
+						fmt.Sprintf("client side, invalid message type %d", msgType))
+				}
+				if err := codec.UpdateMsgType(uint32(msgType), message); err != nil {
+					return err
+				}
+				dataLen := payloadLen - (12 + nameLen)
+				clientReply := false
+				if proxyless {
+					clientReply = message.RPCRole() == remote.Client && payloadLen > 0 &&
+						(message.MessageType() == remote.Reply || message.MessageType() == remote.Exception)
+					if clientReply && dataLen <= 0 {
+						return remote.NewTransErrorWithMsg(remote.ProtocolError, "missing Thrift response body")
+					}
+				}
+				if err := codec.SetOrCheckSeqID(seqID, message); err != nil {
+					return err
+				}
+				methodName, err := codec.SetOrCheckMethodNameBytes(ctx, methodNameBytes, message)
+				if err != nil {
+					return err
+				}
+				if message.Data() == nil {
+					if err := codec.NewDataIfNeeded(methodName, message); err != nil {
+						return err
+					}
+				}
+				data := message.Data()
+				if dataLen < 0 {
+					dataLen = 0
+				}
+				ri := message.RPCInfo()
+				rpcinfo.Record(ctx, ri, stats.WaitReadStart, nil)
+				if msg, ok := data.(generic.ThriftReader); ok {
+					err = msg.Read(ctx, methodName, dataLen, in)
+					if err != nil {
+						err = remote.NewTransError(remote.ProtocolError, err)
+					}
+				} else {
+					err = c.decodeThriftData(ctx, in, data, dataLen, clientReply)
+				}
+				rpcinfo.Record(ctx, ri, stats.WaitReadFinish, err)
+				return err
 			}
 		}
 	}

@@ -62,6 +62,11 @@ type invocation struct {
 	// bizErr and extra should be protected by lock or atomic operation, because they might be read by the client calling goroutine,
 	// but at the same time, written by the real rpc goroutine which is started by timeout middleware.
 	bizErr atomic.Pointer[kerrors.BizStatusErrorIface]
+	// svcInfo is the dedicated lock-free slot for the common
+	// InvocationServiceInfoKey value (*serviceinfo.ServiceInfo). Other extra
+	// keys fall back to the mutex-protected map below.
+	svcInfo  atomic.Pointer[serviceinfo.ServiceInfo]
+	hasExtra atomic.Bool
 
 	mu    sync.Mutex
 	extra map[string]any
@@ -180,15 +185,37 @@ func (i *invocation) SetBizStatusErr(err kerrors.BizStatusErrorIface) {
 }
 
 func (i *invocation) SetExtra(key string, value interface{}) {
+	if key == InvocationServiceInfoKey {
+		if value == nil {
+			i.svcInfo.Store(nil)
+			return
+		}
+		if svc, ok := value.(*serviceinfo.ServiceInfo); ok {
+			i.svcInfo.Store(svc)
+			return
+		}
+	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.extra == nil {
 		i.extra = map[string]interface{}{}
 	}
 	i.extra[key] = value
+	i.hasExtra.Store(true)
 }
 
 func (i *invocation) Extra(key string) interface{} {
+	if key == InvocationServiceInfoKey {
+		if svc := i.svcInfo.Load(); svc != nil {
+			return svc
+		}
+		if !i.hasExtra.Load() {
+			return nil
+		}
+	}
+	if !i.hasExtra.Load() {
+		return nil
+	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.extra == nil {
@@ -217,9 +244,15 @@ func (i *invocation) zero() {
 	if i.bizErr.Load() != nil {
 		i.bizErr.Store(nil)
 	}
-	i.mu.Lock()
-	for key := range i.extra {
-		delete(i.extra, key)
+	if i.svcInfo.Load() != nil {
+		i.svcInfo.Store(nil)
 	}
-	i.mu.Unlock()
+	if i.hasExtra.Load() {
+		i.mu.Lock()
+		for key := range i.extra {
+			delete(i.extra, key)
+		}
+		i.mu.Unlock()
+		i.hasExtra.Store(false)
+	}
 }

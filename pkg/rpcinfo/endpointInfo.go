@@ -55,6 +55,57 @@ func NewBasicInfoSnapshot(bi *EndpointBasicInfo) *BasicInfoSnapshot {
 	}
 }
 
+// ServiceName returns the snapshot's immutable service name.
+func (s *BasicInfoSnapshot) ServiceName() string {
+	if s == nil {
+		return ""
+	}
+	return s.serviceName
+}
+
+// Method returns the snapshot's immutable method name.
+func (s *BasicInfoSnapshot) Method() string {
+	if s == nil {
+		return ""
+	}
+	return s.method
+}
+
+// Tag looks up a tag in the immutable snapshot.
+func (s *BasicInfoSnapshot) Tag(key string) (string, bool) {
+	if s == nil || len(s.tags) == 0 {
+		return "", false
+	}
+	value, exist := s.tags[key]
+	return value, exist
+}
+
+// DefaultTag returns the snapshot tag or def when absent/empty.
+func (s *BasicInfoSnapshot) DefaultTag(key, def string) string {
+	if value, exist := s.Tag(key); exist && value != "" {
+		return value
+	}
+	return def
+}
+
+// TagCount reports how many immutable tags the snapshot carries.
+func (s *BasicInfoSnapshot) TagCount() int {
+	if s == nil {
+		return 0
+	}
+	return len(s.tags)
+}
+
+// RangeTags visits the snapshot tags without exposing the internal map.
+func (s *BasicInfoSnapshot) RangeTags(fn func(key, value string)) {
+	if s == nil {
+		return
+	}
+	for k, v := range s.tags {
+		fn(k, v)
+	}
+}
+
 type endpointInfo struct {
 	// The ingress ring reuses one RPCInfo per connection. Its completion
 	// dispatcher only hands the reset inputs to the connection worker through

@@ -162,6 +162,14 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 	}
 	ringInvoker, hasRingInvoker := kc.opt.RemoteOpt.UnaryLifecycle.(unaryRingInvoker)
 	peerChecker, _ := kc.opt.RemoteOpt.UnaryLifecycle.(remote.UnaryPeerChecker)
+	usesShared := remote.UsesSharedHeaders(kc.opt.RemoteOpt.UnaryLifecycle)
+	prepareOnCaller := false
+	if p, ok := kc.opt.RemoteOpt.UnaryLifecycle.(remote.UnaryLifecyclePrepareOnCaller); ok {
+		prepareOnCaller = p.PrepareOnCaller()
+	}
+	targetPreparer, _ := kc.opt.RemoteOpt.UnaryLifecycle.(remote.UnaryTargetPreparer)
+	retrier, _ := kc.opt.RemoteOpt.UnaryLifecycle.(remote.UnaryConnectRetrier)
+	attemptErrPref, _ := kc.opt.RemoteOpt.UnaryLifecycle.(remote.UnaryAttemptErrorPreference)
 	shortConn := kc.opt.PoolCfg != nil && *kc.opt.PoolCfg == (connpool.IdleConfig{})
 	// Keep the client's short pool when configured. For individual short
 	// requests use the same dialer with no pool, without mutating RemoteOpt.
@@ -203,8 +211,8 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 		baseCtx := ctx
 		// A lifecycle skips the regular egress proxy, so it must publish the
 		// explicit targets itself before the TTHeader handler writes header 11.
-		if tp, ok := call.Lifecycle.(remote.UnaryTargetPreparer); ok {
-			tp.PrepareUnaryTargets(ctx, call)
+		if targetPreparer != nil {
+			targetPreparer.PrepareUnaryTargets(ctx, call)
 		}
 		streamCtx := ctx
 		for _, h := range kc.opt.RemoteOpt.StreamingMetaHandlers {
@@ -298,7 +306,6 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 				return kerrors.ErrRPCTimeout.WithCause(context.DeadlineExceeded)
 			}
 		}
-		retrier, _ := call.Lifecycle.(remote.UnaryConnectRetrier)
 		for {
 			if retrier != nil {
 				if err = checkUnaryConnect(ctx, call); err != nil {
@@ -384,10 +391,6 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 		// preparation failure to the real parent (123/124) or to the RPC's own
 		// budget (103), never to a derived attempt/WriteMeta deadline.
 		origCtx := ctx
-		actx := remote.NewAttemptContext(ctx, call, 0)
-		defer actx.Close()
-		ctx = actx
-		usesShared := remote.UsesSharedHeaders(kc.opt.RemoteOpt.UnaryLifecycle)
 		call.Request = remote.NewMessageWithSharedHeaders(request, ri, remote.Call, remote.Client, usesShared)
 		call.Response = remote.NewMessageWithSharedHeaders(response, ri, remote.Reply, remote.Client, usesShared)
 		if !usesShared {
@@ -396,6 +399,7 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 		}
 		call.Request.SetPayloadCodec(kc.opt.RemoteOpt.PayloadCodec)
 		handedOff := false
+		var actx *remote.AttemptContext
 		defer func() {
 			if !handedOff {
 				if p := recover(); p != nil {
@@ -409,20 +413,23 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 				remote.RecycleMessage(call.Request)
 				remote.RecycleMessage(call.Response)
 				call.Recycle()
+				if actx != nil {
+					actx.Close()
+				}
 			}
 		}()
-		prepareOnCaller := false
-		if p, ok := kc.opt.RemoteOpt.UnaryLifecycle.(remote.UnaryLifecyclePrepareOnCaller); ok {
-			prepareOnCaller = p.PrepareOnCaller()
-		}
 		if canInvokeRing {
 			call.MetaHandlersKind = metaHandlersKind
-			if handled, rerr := ringInvoker.InvokeRing(ctx, ri, call, kc.opt.RemoteOpt.Codec,
+			ringCtx := remote.WithUnaryCall(origCtx, call)
+			ctx = ringCtx
+			if handled, rerr := ringInvoker.InvokeRing(ringCtx, ri, call, kc.opt.RemoteOpt.Codec,
 				kc.opt.MetaHandlers, kc.opt.RemoteOpt.StreamingMetaHandlers,
 				shortConn, kc.opt.RemoteOpt.PayloadCodec); handled {
 				return rerr
 			}
 		}
+		actx = remote.NewAttemptContext(origCtx, call, 0)
+		ctx = actx
 		cfg := rpcinfo.AsMutableRPCConfig(ri.Config())
 		prepareHere := prepareOnCaller || cfg == nil || !cfg.IsRPCTimeoutLocked()
 
@@ -510,8 +517,7 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 			// keeps it while the caller's parent is still live and not a
 			// business deadline.
 			if err != nil && origCtx.Err() == nil {
-				if pref, ok := kc.opt.RemoteOpt.UnaryLifecycle.(remote.UnaryAttemptErrorPreference); ok &&
-					pref.PreferAttemptError(origCtx, err) {
+				if attemptErrPref != nil && attemptErrPref.PreferAttemptError(origCtx, err) {
 					business := false
 					if ddl, ok := origCtx.Deadline(); ok {
 						business = isBusinessTimeout(callBegin, effectiveTimeout, ddl,

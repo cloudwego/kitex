@@ -245,11 +245,15 @@ func (a *AttemptContext) ClearCancelHook() {
 // Close stops the parent watch and clears the hook. It is called once the
 // attempt has finished.
 func (a *AttemptContext) Close() {
-	a.ClearCancelHook()
 	a.mu.Lock()
+	a.cancelHook, a.cancelConn = nil, nil
+	done := a.hookDone
 	stop := a.parentStop
 	a.parentStop = nil
 	a.mu.Unlock()
+	if done != nil {
+		<-done
+	}
 	if stop != nil {
 		stop()
 	}
@@ -316,6 +320,10 @@ func UnaryMetaValue(values, lifetime context.Context, key any) any {
 	}
 	return nil
 }
+
+// UnaryCallValue resolves the attempt's call without walking the context
+// value chain.
+func (a *AttemptContext) UnaryCallValue() *UnaryCall { return a.call }
 
 // Value implements context.Context: the attempt's UnaryCall first, then the
 // parent chain.
