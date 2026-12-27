@@ -547,7 +547,7 @@ func RefreshUnaryRPCInfo(msg Message, conn net.Conn) {
 			changed = current == nil || current.Network() != "tcp" || current.String() != v
 		}
 		if changed {
-			addr = utils.NewNetAddr("tcp", v)
+			addr = utils.NewNetAddr("tcp", strings.Clone(v))
 		}
 	}
 	if msg.RPCRole() == Server {

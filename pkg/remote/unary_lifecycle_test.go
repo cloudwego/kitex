@@ -342,3 +342,42 @@ func TestCorrectUnaryRPCInfoAddressAllocations(t *testing.T) {
 		t.Fatalf("current-equal rip allocated %v objects per call", n)
 	}
 }
+
+func TestRefreshUnaryRPCInfoClonesBorrowedRemoteAddr(t *testing.T) {
+	for _, role := range []RPCRole{Client, Server} {
+		name := "client"
+		if role == Server {
+			name = "server"
+		}
+		t.Run(name, func(t *testing.T) {
+			initial := utils.NewNetAddr("tcp", "127.0.0.1:8000")
+			peer := utils.NewNetAddr("tcp", "127.0.0.1:9000")
+			conn := &unaryAddressConn{addr: peer}
+			from := rpcinfo.NewEndpointInfo("before", "old-method", initial, nil)
+			to := remoteinfo.NewRemoteInfo(&rpcinfo.EndpointBasicInfo{}, "")
+			to.SetInstance(&unaryAddressInstance{addr: initial})
+			ri := rpcinfo.NewRPCInfo(from, to, rpcinfo.NewInvocation("", ""), rpcinfo.NewRPCConfig(), nil)
+			defer rpcinfo.PutRPCInfo(ri)
+
+			msg := NewMessageWithSharedHeaders(nil, ri, Call, role, true)
+			Headers(msg).SetString(transmeta.HeaderTransRemoteAddr, "10.0.0.11:8888")
+			RefreshUnaryRPCInfo(msg, conn)
+			endpoint := rpcinfo.EndpointInfo(to)
+			if role == Server {
+				endpoint = from
+			}
+			if got := endpoint.Address().String(); got != "10.0.0.11:8888" {
+				RecycleMessage(msg)
+				t.Fatalf("initial refreshed addr = %q, want 10.0.0.11:8888", got)
+			}
+			// Recycle and reuse the shared header block so its backing bytes are overwritten.
+			RecycleMessage(msg)
+			msg2 := NewMessageWithSharedHeaders(nil, ri, Call, role, true)
+			defer RecycleMessage(msg2)
+			Headers(msg2).SetString(transmeta.HeaderTransRemoteAddr, "192.168.99.99:7777")
+			if got := endpoint.Address().String(); got != "10.0.0.11:8888" {
+				t.Fatalf("refreshed addr mutated after recycle/overwrite: got %q, want 10.0.0.11:8888", got)
+			}
+		})
+	}
+}

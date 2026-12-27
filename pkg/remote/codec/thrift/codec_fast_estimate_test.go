@@ -624,6 +624,77 @@ func TestFastMarshalDirectBimodalRetryBackoff(t *testing.T) {
 	}
 }
 
+// TestFastMarshalDirectCapWriterOversizeAnd2MiBNoThrash verifies that:
+// (a) >fastMarshalMaxEstimate (2 MiB) retries never falsely double recoverHits, and
+// (b) on a 256 KiB cap writer, spilling hints (500 KiB / 1 MiB) decay back inside
+// the primary block in <= 16 small hits (ahead of ingressio's writeSmallStreak).
+func TestFastMarshalDirectCapWriterOversizeAnd2MiBNoThrash(t *testing.T) {
+	setFastMarshalMode(t, true)
+	resetFastMarshalHints()
+	w := newCapAckWriter()
+	const (
+		blockCap = 256 << 10
+		small    = 1024
+	)
+	encode := func(msg thrift.FastCodec) {
+		w.wl = 0
+		if err := fastMarshal(w, "size", remote.Reply, 7, msg, true); err != nil {
+			t.Fatalf("fastMarshal: %v", err)
+		}
+		got := append([]byte(nil), w.Bytes()...)
+		if want := exactFastMarshal(t, msg); !bytes.Equal(got, want) {
+			t.Fatalf("output differs for payload %d: got %d bytes, want %d bytes", msg.BLength(), len(got), len(want))
+		}
+	}
+	key := reflect.TypeOf(&sizeFastMsg{})
+	// Repeat 2 MiB + small responses; recoverHits must stay at base (32).
+	for round := 0; round < 6; round++ {
+		encode(&sizeFastMsg{n: 2 << 20})
+		for i := 0; i < 16; i++ {
+			encode(&sizeFastMsg{n: small})
+		}
+	}
+	e, hint, ok := fastMarshalHint(key)
+	if !ok {
+		t.Fatal("hint missing")
+	}
+	if got := atomic.LoadInt32(&e.recoverHits); got != fastMarshalBaseRecoverHits {
+		t.Fatalf("2 MiB retries doubled recoverHits: got %d, want %d", got, fastMarshalBaseRecoverHits)
+	}
+	if hint > blockCap {
+		t.Fatalf("hint after 16 small hits = %d, want <= %d", hint, blockCap)
+	}
+	allocsBefore := w.extraAllocs
+	encode(&sizeFastMsg{n: small})
+	if w.extraAllocs != allocsBefore {
+		t.Fatalf("post-decay extraAllocs = %d -> %d, want 0", allocsBefore, w.extraAllocs)
+	}
+	// Fresh 500 KiB spill decays back within 16 small hits even if recoverHits is maxed.
+	atomic.StoreInt32(&e.recoverHits, fastMarshalMaxRecoverHits)
+	encode(&sizeFastMsg{n: 500 << 10})
+	for i := 0; i < 16; i++ {
+		encode(&sizeFastMsg{n: small})
+	}
+	_, hint, ok = fastMarshalHint(key)
+	if !ok || hint > blockCap {
+		t.Fatalf("500 KiB spill did not decay within 16 hits: hint=%d ok=%v", hint, ok)
+	}
+}
+
+func TestFastMarshalDirectDecayDoesNotClobberConcurrentGrow(t *testing.T) {
+	setFastMarshalMode(t, true)
+	resetFastMarshalHints()
+	e := newFastMarshalEntry(reflect.TypeOf(&sizeFastMsg{}))
+	atomic.StoreInt64(&e.value, 512<<10)
+	atomic.StoreInt32(&e.smallStreak, fastMarshalBaseRecoverHits-1)
+	// Simulate a concurrent grow raising e.value from stale hint (512 KiB) to 900 KiB.
+	atomic.StoreInt64(&e.value, 900<<10)
+	noteFastMarshalHit(e, 512<<10, 512<<10, 1024, 0)
+	if got := atomic.LoadInt64(&e.value); got != 900<<10 {
+		t.Fatalf("stale decay clobbered concurrent grow: got %d, want %d", got, 900<<10)
+	}
+}
+
 type fastMarshalTestWriter interface {
 	Malloc(n int) ([]byte, error)
 	WriteBinary(bs []byte) (int, error)

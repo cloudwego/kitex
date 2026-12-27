@@ -79,7 +79,12 @@ const (
 	// the entry's threshold doubles up to fastMarshalMaxRecoverHits so bimodal
 	// workloads auto-stabilize to near-zero retries.
 	fastMarshalBaseRecoverHits = 32
-	fastMarshalMaxRecoverHits  = 4096
+	fastMarshalMaxRecoverHits  = 512
+	// fastMarshalCapSpillRecoverHits caps the decay streak on pre-allocated
+	// block writers (e.g. ingressio.writeBuffer, writeSmallStreak=16) whenever
+	// usable spills past freePayload, so a >256 KiB hint halves back into the
+	// primary block before the writer recycles the cold overflow block.
+	fastMarshalCapSpillRecoverHits = 8
 	// fastMarshalMinDecaySize is the smallest non-free reservation worth
 	// decaying on writers without a larger pre-allocated block.
 	fastMarshalMinDecaySize = 8 * 1024
@@ -161,7 +166,7 @@ func loadOrCreateFastMarshalEntry(key reflect.Type) *fastMarshalEntry {
 // of small payloads. When usable already fits within the writer's zero-cost
 // freePayload (or fastMarshalMinDecaySize), it performs zero atomic writes on
 // steady hits and never decays.
-func noteFastMarshalHit(e *fastMarshalEntry, usable, written, freePayload int) {
+func noteFastMarshalHit(e *fastMarshalEntry, hint, usable, written, freePayload int) {
 	floor := fastMarshalMinDecaySize
 	if freePayload > floor {
 		floor = freePayload
@@ -186,6 +191,9 @@ func noteFastMarshalHit(e *fastMarshalEntry, usable, written, freePayload int) {
 	if limit <= 0 {
 		limit = fastMarshalBaseRecoverHits
 	}
+	if freePayload > 0 && limit > fastMarshalCapSpillRecoverHits {
+		limit = fastMarshalCapSpillRecoverHits
+	}
 	if atomic.AddInt32(&e.smallStreak, 1) < limit {
 		return
 	}
@@ -200,19 +208,14 @@ func noteFastMarshalHit(e *fastMarshalEntry, usable, written, freePayload int) {
 	if next < winMax {
 		next = winMax
 	}
-	if freePayload > 0 && next < freePayload {
+	if freePayload > 0 && winMax <= freePayload && next <= freePayload+4096 {
 		next = freePayload
 	}
-	for {
-		old := atomic.LoadInt64(&e.value)
-		if old <= int64(next) {
-			return
-		}
-		if atomic.CompareAndSwapInt64(&e.value, old, int64(next)) {
-			atomic.StoreInt32(&e.decayedSinceGrow, 1)
-			fastMarshalRecent.Store(e)
-			return
-		}
+	// Compare against the pre-decay hint so a stale decay cannot overwrite a
+	// fresher concurrent growFastMarshalHint above hint.
+	if hint > next && atomic.CompareAndSwapInt64(&e.value, int64(hint), int64(next)) {
+		atomic.StoreInt32(&e.decayedSinceGrow, 1)
+		fastMarshalRecent.Store(e)
 	}
 }
 
@@ -255,6 +258,7 @@ func growFastMarshalHint(e *fastMarshalEntry, payloadLen int) {
 			return
 		}
 		if atomic.CompareAndSwapInt64(&e.value, old, int64(payloadLen)) {
+			atomic.StoreInt32(&e.decayedSinceGrow, 0)
 			return
 		}
 	}
@@ -306,9 +310,6 @@ func fastMarshalDirect(out bufiox.Writer, nw remote.NocopyWrite, key reflect.Typ
 		size = freePayload
 	} else if usable > 0 {
 		size = usable + usable/fastMarshalDirectSlackDiv + fastMarshalDirectSlackMin
-		if freePayload > size {
-			size = freePayload
-		}
 	}
 	prior := out.WrittenLen()
 	// One reservation for the message begin and the payload: the begin is
@@ -348,7 +349,7 @@ func fastMarshalDirect(out bufiox.Writer, nw remote.NocopyWrite, key reflect.Typ
 		if written > hint {
 			growFastMarshalHint(e, written)
 		}
-		noteFastMarshalHit(e, usable, written, freePayload)
+		noteFastMarshalHit(e, hint, usable, written, freePayload)
 		if fastMarshalStats.Load() {
 			atomic.AddInt64(&fastMarshalHits, 1)
 		}
@@ -358,7 +359,6 @@ func fastMarshalDirect(out bufiox.Writer, nw remote.NocopyWrite, key reflect.Typ
 	// would repeat the whole encode, so keep the message begin and switch
 	// to the exact-size path: one BLength walk plus one zero-copy encode.
 	atomic.AddInt64(&fastMarshalRetries, 1)
-	noteFastMarshalRetry(e)
 	if err := nw.MallocAck(prior + offset); err != nil {
 		return err, true
 	}
@@ -374,6 +374,9 @@ func fastMarshalDirect(out bufiox.Writer, nw remote.NocopyWrite, key reflect.Typ
 	}
 	if err := nw.MallocAck(prior + offset + payloadLen); err != nil {
 		return err, true
+	}
+	if inline <= fastMarshalMaxEstimate {
+		noteFastMarshalRetry(e)
 	}
 	if inline > hint {
 		growFastMarshalHint(e, inline)
