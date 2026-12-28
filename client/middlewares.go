@@ -155,6 +155,14 @@ func newResolveMWBuilder(lbf *lbcache.BalancerFactory) endpoint.MiddlewareBuilde
 					default:
 					}
 					ins := picker.Next(ctx, request)
+					select {
+					case <-ctx.Done():
+						if r, ok := picker.(internal.Reusable); ok {
+							r.Recycle()
+						}
+						return kerrors.ErrRPCTimeout
+					default:
+					}
 					if ins == nil {
 						err = kerrors.ErrNoMoreInstance.WithCause(fmt.Errorf("last error: %w", lastErr))
 					} else {

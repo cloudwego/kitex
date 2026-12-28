@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -490,7 +491,11 @@ func (p *hookPicker) Recycle() {
 func TestUnaryLifecycleLateResolverSkipsPickerNext(t *testing.T) {
 	addr, svr := startUnaryServer(t, &unaryHooks{})
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unlock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unlock)
 	resolveDone := make(chan struct{})
+	var resolveDoneOnce sync.Once
 	var nextCalls atomic.Int32
 	resolver := &discovery.SynthesizedResolver{
 		TargetFunc: func(ctx context.Context, target rpcinfo.EndpointInfo) string {
@@ -498,7 +503,7 @@ func TestUnaryLifecycleLateResolverSkipsPickerNext(t *testing.T) {
 		},
 		ResolveFunc: func(ctx context.Context, desc string) (discovery.Result, error) {
 			<-release
-			close(resolveDone)
+			resolveDoneOnce.Do(func() { close(resolveDone) })
 			return discovery.Result{
 				Cacheable: true,
 				CacheKey:  "late-resolver",
@@ -534,12 +539,16 @@ func TestUnaryLifecycleLateResolverSkipsPickerNext(t *testing.T) {
 	req := &kt.Request{Message: "orig"}
 	_, err = cli.EchoPingPong(context.Background(), req)
 	if !kerrors.IsTimeoutError(err) {
-		close(release)
+		unlock()
 		t.Fatalf("expected timeout error from blocked resolver, got: %v", err)
 	}
 	req.Message = "REUSED-AFTER-RPC"
-	close(release)
-	<-resolveDone
+	unlock()
+	select {
+	case <-resolveDone:
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for late resolver to finish")
+	}
 	time.Sleep(20 * time.Millisecond)
 	if got := nextCalls.Load(); got != 0 {
 		t.Fatalf("Picker.Next called %d times after RPC timeout, want 0", got)
@@ -552,7 +561,11 @@ func TestUnaryLifecycleLateResolverSkipsPickerNext(t *testing.T) {
 func TestUnaryLifecyclePickerEnteredBeforeTimeoutRecycles(t *testing.T) {
 	addr, svr := startUnaryServer(t, &unaryHooks{})
 	entered := make(chan struct{})
+	var enteredOnce sync.Once
 	unblock := make(chan struct{})
+	var unblockOnce sync.Once
+	release := func() { unblockOnce.Do(func() { close(unblock) }) }
+	t.Cleanup(release)
 	var recycled atomic.Int32
 	resolver := &discovery.SynthesizedResolver{
 		TargetFunc: func(ctx context.Context, target rpcinfo.EndpointInfo) string {
@@ -572,7 +585,7 @@ func TestUnaryLifecyclePickerEnteredBeforeTimeoutRecycles(t *testing.T) {
 		getPicker: func(res discovery.Result) loadbalance.Picker {
 			return &hookPicker{
 				next: func(ctx context.Context, req interface{}) discovery.Instance {
-					close(entered)
+					enteredOnce.Do(func() { close(entered) })
 					<-unblock
 					return res.Instances[0]
 				},
@@ -594,16 +607,16 @@ func TestUnaryLifecyclePickerEnteredBeforeTimeoutRecycles(t *testing.T) {
 	}
 	_, err = cli.EchoPingPong(context.Background(), &kt.Request{Message: "slow-picker"})
 	if !kerrors.IsTimeoutError(err) {
-		close(unblock)
+		release()
 		t.Fatalf("expected timeout error from slow picker, got: %v", err)
 	}
 	select {
 	case <-entered:
-	default:
-		close(unblock)
+	case <-time.After(time.Second):
+		release()
 		t.Fatal("expected picker.Next to have been entered before timeout")
 	}
-	close(unblock)
+	release()
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		if recycled.Load() == 1 {
@@ -762,6 +775,110 @@ func TestResolveBlockedGetPickerSkipsNextAndRecyclesOnce(t *testing.T) {
 			}
 			if got := svr.calls.Load(); got != 0 {
 				t.Fatalf("server calls = %d, want 0", got)
+			}
+		})
+	}
+}
+
+func TestLegacyResolveBlockedPickerNextSkipsDownstreamSend(t *testing.T) {
+	for _, withIMW := range []bool{true, false} {
+		name := "without_instance_mw"
+		if withIMW {
+			name = "with_instance_mw"
+		}
+		t.Run(name, func(t *testing.T) {
+			addr, svr := startUnaryServer(t, &unaryHooks{})
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			unlock := func() { releaseOnce.Do(func() { close(release) }) }
+			t.Cleanup(unlock)
+
+			var pickCalls, recycled, imwCalls atomic.Int32
+			resolver := &discovery.SynthesizedResolver{
+				TargetFunc: func(ctx context.Context, target rpcinfo.EndpointInfo) string {
+					return "legacy-blocked-next-" + name
+				},
+				ResolveFunc: func(ctx context.Context, desc string) (discovery.Result, error) {
+					return discovery.Result{
+						Cacheable: true,
+						CacheKey:  "legacy-blocked-next-" + name,
+						Instances: []discovery.Instance{discovery.NewInstance("tcp", addr, 10, nil)},
+					}, nil
+				},
+				NameFunc: func() string { return "legacy_blocked_next_resolver_" + name },
+			}
+			lb := &hookLoadbalancer{
+				name: "legacy_blocked_next_lb_" + name,
+				getPicker: func(res discovery.Result) loadbalance.Picker {
+					return &hookPicker{
+						next: func(ctx context.Context, req interface{}) discovery.Instance {
+							if pickCalls.Add(1) == 2 {
+								<-release
+							}
+							return res.Instances[0]
+						},
+						recycle: func() {
+							if pickCalls.Load() >= 2 {
+								recycled.Add(1)
+							}
+						},
+					}
+				},
+			}
+			opts := []client.Option{
+				client.WithResolver(resolver),
+				client.WithLoadBalancer(lb),
+				client.WithTransportProtocol(transport.TTHeaderFramed),
+				client.WithRPCTimeout(40 * time.Millisecond),
+			}
+			if withIMW {
+				opts = append(opts, client.WithInstanceMW(func(next endpoint.Endpoint) endpoint.Endpoint {
+					return func(ctx context.Context, req, resp interface{}) error {
+						imwCalls.Add(1)
+						return next(ctx, req, resp)
+					}
+				}))
+			}
+			cli, err := testservice.NewClient("legacy-blocked-next-svc-"+name, opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := cli.EchoPingPong(context.Background(), &kt.Request{Message: "first"}); err != nil {
+				t.Fatalf("first call failed: %v", err)
+			}
+			if got := svr.calls.Load(); got != 1 {
+				t.Fatalf("after first call: server calls = %d, want 1", got)
+			}
+			if withIMW && imwCalls.Load() != 1 {
+				t.Fatalf("after first call: instance mw calls = %d, want 1", imwCalls.Load())
+			}
+
+			req := &kt.Request{Message: "orig-2"}
+			_, err = cli.EchoPingPong(context.Background(), req)
+			if !kerrors.IsTimeoutError(err) {
+				unlock()
+				t.Fatalf("expected timeout error from blocked Picker.Next, got: %v", err)
+			}
+			req.Message = "REUSED-AFTER-RPC"
+			unlock()
+
+			deadline := time.Now().Add(500 * time.Millisecond)
+			for time.Now().Before(deadline) {
+				if recycled.Load() >= 1 {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			time.Sleep(30 * time.Millisecond)
+			if got := recycled.Load(); got != 1 {
+				t.Fatalf("blocked picker recycled = %d, want 1", got)
+			}
+			if got := svr.calls.Load(); got != 1 {
+				t.Fatalf("late Picker.Next sent request to server: calls = %d, want 1", got)
+			}
+			if withIMW && imwCalls.Load() != 1 {
+				t.Fatalf("late Picker.Next entered instance middleware: calls = %d, want 1", imwCalls.Load())
 			}
 		})
 	}
