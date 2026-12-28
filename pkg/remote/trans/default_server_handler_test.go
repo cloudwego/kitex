@@ -469,3 +469,99 @@ func TestDefaultSvrTransHandlerUncomparableConn(t *testing.T) {
 	test.Assert(t, gotRI == ri)
 	handler.OnInactive(ctx, valConn)
 }
+
+type dummyUnaryLifecycle struct{ remote.UnaryLifecycle }
+
+func TestDefaultSvrTransHandlerServerConnContextNoConnPin(t *testing.T) {
+	newHandler := func(lc remote.UnaryLifecycle, ri rpcinfo.RPCInfo) (*svrTransHandler, *remote.ServerOption) {
+		opt := &remote.ServerOption{
+			InitOrResetRPCInfoFunc: func(rpcinfo.RPCInfo, net.Addr) rpcinfo.RPCInfo {
+				return ri
+			},
+			SvcSearcher: svcSearcher,
+			Codec: &MockCodec{
+				EncodeFunc: func(context.Context, remote.Message, remote.ByteBuffer) error { return nil },
+				DecodeFunc: func(context.Context, remote.Message, remote.ByteBuffer) error { return nil },
+			},
+		}
+		ext := &MockExtension{
+			NewReadByteBufferFunc:  func(context.Context, net.Conn, remote.Message) remote.ByteBuffer { return remote.NewReaderWriterBuffer(64) },
+			NewWriteByteBufferFunc: func(context.Context, net.Conn, remote.Message) remote.ByteBuffer { return remote.NewReaderWriterBuffer(64) },
+			SetReadTimeoutFunc:     func(context.Context, net.Conn, rpcinfo.RPCConfig, remote.RPCRole) {},
+		}
+		h, err := NewDefaultSvrTransHandler(opt, ext)
+		test.Assert(t, err == nil, err)
+		pl := remote.NewTransPipeline(h)
+		h.SetPipeline(pl)
+		sth := h.(*svrTransHandler)
+		if lc != nil {
+			sth.opt.Option.UnaryLifecycle = lc
+			sth.hasLifecycle = true
+		}
+		return sth, opt
+	}
+
+	newRI := func() rpcinfo.RPCInfo {
+		return rpcinfo.NewRPCInfo(
+			rpcinfo.EmptyEndpointInfo(),
+			rpcinfo.FromBasicInfo(&rpcinfo.EndpointBasicInfo{Method: mocks.MockMethod}),
+			rpcinfo.NewInvocation("", mocks.MockMethod),
+			rpcinfo.NewRPCConfig(),
+			rpcinfo.NewRPCStats(),
+		)
+	}
+
+	t.Run("non_proxyless_never_caches_conn", func(t *testing.T) {
+		ri := newRI()
+		sth, _ := newHandler(nil, ri)
+		conn := &deferredResetConn{Conn: &mocks.Conn{}}
+		ctx, err := sth.OnActive(context.Background(), conn)
+		test.Assert(t, err == nil, err)
+		sc, ok := ctx.(*serverConnContext)
+		test.Assert(t, ok)
+		test.Assert(t, sc.cache.Load() == nil)
+		_, gotRI := sth.newCtxWithRPCInfo(ctx, conn)
+		test.Assert(t, gotRI == ri)
+		sth.OnInactive(ctx, conn)
+		test.Assert(t, sc.cache.Load() == nil)
+	})
+
+	t.Run("proxyless_clears_conn_cache_on_inactive", func(t *testing.T) {
+		ri := newRI()
+		sth, _ := newHandler(&dummyUnaryLifecycle{}, ri)
+		conn := &deferredResetConn{Conn: &mocks.Conn{}}
+		ctx, err := sth.OnActive(context.Background(), conn)
+		test.Assert(t, err == nil, err)
+		sc, ok := ctx.(*serverConnContext)
+		test.Assert(t, ok)
+		test.Assert(t, sc.cache.Load() != nil)
+
+		bgCtx := context.WithValue(ctx, struct{}{}, 1)
+		test.Assert(t, rpcinfo.GetRPCInfo(bgCtx) == ri)
+		test.Assert(t, remote.GetServiceSearcher(bgCtx) == svcSearcher)
+
+		sth.OnInactive(ctx, conn)
+		test.Assert(t, sc.cache.Load() == nil)
+		test.Assert(t, rpcinfo.GetRPCInfo(bgCtx) == ri)
+		test.Assert(t, remote.GetServiceSearcher(bgCtx) == svcSearcher)
+	})
+
+	t.Run("proxyless_uncomparable_conn_and_mismatch", func(t *testing.T) {
+		ri := newRI()
+		sth, _ := newHandler(&dummyUnaryLifecycle{}, ri)
+		valConn := mocks.Conn{}
+		otherConn := &mocks.Conn{}
+		ctx, err := sth.OnActive(context.Background(), valConn)
+		test.Assert(t, err == nil, err)
+		sc, ok := ctx.(*serverConnContext)
+		test.Assert(t, ok)
+		c := sc.cache.Load()
+		test.Assert(t, c != nil)
+		test.Assert(t, sameNetConn(c.conn, c.conn))
+		test.Assert(t, !sameNetConn(c.conn, otherConn))
+		_, gotRI := sth.newCtxWithRPCInfo(ctx, otherConn)
+		test.Assert(t, gotRI == ri)
+		sth.OnInactive(ctx, otherConn)
+		test.Assert(t, sc.cache.Load() == nil)
+	})
+}

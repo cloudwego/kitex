@@ -117,16 +117,20 @@ func sameNetConn(a, b net.Conn) bool {
 	return wa.typ == wb.typ && wa.data == wb.data
 }
 
-type serverConnContext struct {
-	context.Context
-	ri            rpcinfo.RPCInfo
-	svcSearcher   remote.ServiceSearcher
+type serverConnCache struct {
 	conn          net.Conn
 	reuse         remote.UnaryConnReuse
 	inlineReuse   remote.UnaryConnInlineReuse
 	connIDSource  unaryConnIDSource
 	deferredReset remote.DeferredRPCInfoReset
-	unaryState    *unaryConnState
+}
+
+type serverConnContext struct {
+	context.Context
+	ri          rpcinfo.RPCInfo
+	svcSearcher remote.ServiceSearcher
+	unaryState  *unaryConnState
+	cache       atomic.Pointer[serverConnCache]
 }
 
 func (c *serverConnContext) Value(key any) any {
@@ -432,7 +436,7 @@ func (t *svrTransHandler) Read(ctx context.Context, conn net.Conn, recvMsg remot
 func (t *svrTransHandler) newCtxWithRPCInfo(ctx context.Context, conn net.Conn) (context.Context, rpcinfo.RPCInfo) {
 	var ri rpcinfo.RPCInfo
 	if rpcinfo.PoolEnabled() { // reuse per-connection rpcinfo
-		if sc, ok := ctx.(*serverConnContext); ok && sameNetConn(sc.conn, conn) {
+		if sc, ok := ctx.(*serverConnContext); ok {
 			ri = sc.ri
 		} else {
 			ri = rpcinfo.GetRPCInfo(ctx)
@@ -455,9 +459,9 @@ func (t *svrTransHandler) newCtxWithRPCInfo(ctx context.Context, conn net.Conn) 
 // OnRead implements the remote.ServerTransHandler interface.
 // The connection should be closed after returning error.
 func (t *svrTransHandler) OnRead(ctx context.Context, conn net.Conn) (err error) {
-	sc, hasSC := ctx.(*serverConnContext)
-	if hasSC && !sameNetConn(sc.conn, conn) {
-		hasSC = false
+	var sc *serverConnContext
+	if t.hasLifecycle {
+		sc, _ = ctx.(*serverConnContext)
 	}
 	ctx, ri := t.newCtxWithRPCInfo(ctx, conn)
 	t.ext.SetReadTimeout(ctx, conn, ri.Config(), remote.Server)
@@ -468,12 +472,18 @@ func (t *svrTransHandler) OnRead(ctx context.Context, conn net.Conn) (err error)
 	var inlineReuse remote.UnaryConnInlineReuse
 	var deferredReset remote.DeferredRPCInfoReset
 	if t.hasLifecycle {
+		var cache *serverConnCache
+		if sc != nil {
+			if c := sc.cache.Load(); c != nil && sameNetConn(c.conn, conn) {
+				cache = c
+			}
+		}
 		var connIDSource unaryConnIDSource
-		if hasSC {
-			reuse = sc.reuse
-			inlineReuse = sc.inlineReuse
-			deferredReset = sc.deferredReset
-			connIDSource = sc.connIDSource
+		if cache != nil {
+			reuse = cache.reuse
+			inlineReuse = cache.inlineReuse
+			deferredReset = cache.deferredReset
+			connIDSource = cache.connIDSource
 		} else {
 			if fast, ok := conn.(unaryConnFast); ok {
 				reuse = fast
@@ -495,7 +505,7 @@ func (t *svrTransHandler) OnRead(ctx context.Context, conn net.Conn) (err error)
 		call.ConnInlineReuse = inlineReuse
 		if connIDSource != nil {
 			call.ConnID, call.Reused = connIDSource.NextUnaryConn()
-		} else if hasSC && sc.unaryState != nil {
+		} else if cache != nil && sc.unaryState != nil {
 			call.ConnID, call.Reused = sc.unaryState.id, sc.unaryState.used
 			sc.unaryState.used = true
 		} else if state, ok := ctx.Value(unaryConnKey{}).(*unaryConnState); ok {
@@ -640,18 +650,19 @@ func (t *svrTransHandler) OnActive(ctx context.Context, conn net.Conn) (context.
 	sc := &serverConnContext{
 		Context:     ctx,
 		svcSearcher: t.svcSearcher,
-		conn:        conn,
 	}
 	if t.hasLifecycle {
+		cache := &serverConnCache{conn: conn}
 		if fast, ok := conn.(unaryConnFast); ok {
-			sc.reuse = fast
-			sc.connIDSource = fast
+			cache.reuse = fast
+			cache.connIDSource = fast
 		} else {
-			sc.reuse, _ = conn.(remote.UnaryConnReuse)
-			sc.connIDSource, _ = conn.(unaryConnIDSource)
+			cache.reuse, _ = conn.(remote.UnaryConnReuse)
+			cache.connIDSource, _ = conn.(unaryConnIDSource)
 		}
-		sc.inlineReuse, _ = conn.(remote.UnaryConnInlineReuse)
-		sc.deferredReset, _ = conn.(remote.DeferredRPCInfoReset)
+		cache.inlineReuse, _ = conn.(remote.UnaryConnInlineReuse)
+		cache.deferredReset, _ = conn.(remote.DeferredRPCInfoReset)
+		sc.cache.Store(cache)
 		if setter, ok := conn.(unaryConnIDSetter); ok {
 			setter.SetUnaryConnID(remote.NextUnaryConnID())
 		} else {
@@ -666,7 +677,10 @@ func (t *svrTransHandler) OnActive(ctx context.Context, conn net.Conn) (context.
 // OnInactive implements the remote.ServerTransHandler interface.
 func (t *svrTransHandler) OnInactive(ctx context.Context, conn net.Conn) {
 	// recycle rpcinfo
-	if sc, ok := ctx.(*serverConnContext); ok && sameNetConn(sc.conn, conn) {
+	if sc, ok := ctx.(*serverConnContext); ok {
+		if sc.cache.Load() != nil {
+			sc.cache.Store(nil)
+		}
 		rpcinfo.PutRPCInfo(sc.ri)
 		return
 	}
