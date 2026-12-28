@@ -46,6 +46,15 @@ func WithUnaryLifecycle(h remote.UnaryLifecycle) Option {
 	}}
 }
 
+// WithUnaryMiddlewareTimeout enables preemptive timeout wrapping around client
+// middlewares and resolvers when UnaryLifecycle is active.
+func WithUnaryMiddlewareTimeout(enable bool) Option {
+	return Option{F: func(o *client.Options, di *utils.Slice) {
+		di.Push(fmt.Sprintf("WithUnaryMiddlewareTimeout(%v)", enable))
+		o.UnaryOptions.UnaryMiddlewareTimeout = enable
+	}}
+}
+
 // WithHTTPConnection specifies client use RPC over http.
 func WithHTTPConnection() Option {
 	return Option{F: func(o *client.Options, di *utils.Slice) {

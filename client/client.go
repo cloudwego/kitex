@@ -334,7 +334,11 @@ func (kc *kClient) initMiddlewares(ctx context.Context) (mw middleware) {
 		}
 		mw.mws = append(mw.mws, newProxyMW(kc.opt.Proxy))
 	} else if kc.needsUnaryLifecycleResolve() {
-		mw.mws = append(mw.mws, newResolveMWBuilder(kc.lbf)(ctx))
+		if kc.opt.UnaryOptions.UnaryMiddlewareTimeout {
+			mw.mws = append(mw.mws, newResolveMWBuilder(kc.lbf)(ctx))
+		} else {
+			mw.mws = append(mw.mws, newUnaryLifecycleResolveMWBuilder(kc.lbf)(ctx))
+		}
 	}
 	mw.mws = append(mw.mws, newIOErrorHandleMW(kc.opt.ErrHandle, kc.unaryLifecycle() != nil))
 
@@ -346,6 +350,8 @@ func (kc *kClient) initMiddlewares(ctx context.Context) (mw middleware) {
 	}
 	if kc.unaryLifecycle() == nil {
 		mw.uMws = append(mw.uMws, rpcTimeoutMW(ctx))
+	} else {
+		mw.uMws = append(mw.uMws, unaryLifecycleGuardMW(kc.opt.UnaryOptions.UnaryMiddlewareTimeout, ctx))
 	}
 	kc.opt.UnaryOptions.InitMiddlewares(ctx)
 	mw.uMws = append(mw.uMws, kc.opt.UnaryOptions.UnaryMiddlewares...)

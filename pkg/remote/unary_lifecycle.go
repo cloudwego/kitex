@@ -376,9 +376,17 @@ type UnaryConnInlineReuse interface {
 }
 
 func NewUnaryCall(h UnaryLifecycle) *UnaryCall {
+	return NewUnaryCallWithBegin(h, time.Time{})
+}
+
+func NewUnaryCallWithBegin(h UnaryLifecycle, begin time.Time) *UnaryCall {
 	c := unaryCallPool.Get().(*UnaryCall)
 	c.Lifecycle = h
-	c.Begin = time.Now()
+	if !begin.IsZero() {
+		c.Begin = begin
+	} else {
+		c.Begin = time.Now()
+	}
 	return c
 }
 

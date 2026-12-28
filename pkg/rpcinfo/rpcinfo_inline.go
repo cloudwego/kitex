@@ -18,6 +18,7 @@ package rpcinfo
 
 import (
 	"sync"
+	"time"
 
 	"github.com/cloudwego/kitex/internal"
 	"github.com/cloudwego/kitex/pkg/stats"
@@ -36,10 +37,11 @@ func init() {
 // inlineBase holds the fields shared by server and client inline RPCInfo.
 // The client wrapper embeds it without the server-only endpoint slot.
 type inlineBase struct {
-	from       endpointInfo
-	invocation invocation
-	config     rpcConfig
-	stats      rpcStats
+	from         endpointInfo
+	invocation   invocation
+	config       rpcConfig
+	stats        rpcStats
+	attemptBegin time.Time
 }
 
 // From implements the RPCInfo interface.
@@ -59,6 +61,7 @@ func (r *inlineBase) reset() {
 	r.invocation.zero()
 	r.config.initialize()
 	r.stats.Reset()
+	r.attemptBegin = time.Time{}
 }
 
 type inlineRPCInfo struct {

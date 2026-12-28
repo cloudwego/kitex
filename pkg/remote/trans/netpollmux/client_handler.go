@@ -43,6 +43,11 @@ func NewCliTransHandlerFactory() remote.ClientTransHandlerFactory {
 	return &cliTransHandlerFactory{}
 }
 
+// MuxEnabled returns true to mark cliTransHandlerFactory as a mux client factory.
+func (f *cliTransHandlerFactory) MuxEnabled() bool {
+	return true
+}
+
 // NewTransHandler implements the remote.ClientTransHandlerFactory interface.
 func (f *cliTransHandlerFactory) NewTransHandler(opt *remote.ClientOption) (remote.ClientTransHandler, error) {
 	if _, ok := opt.ConnPool.(*MuxPool); !ok {

@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"time"
 
 	"github.com/cloudwego/kitex/pkg/endpoint"
@@ -125,6 +126,7 @@ func rpcTimeoutMW(mwCtx context.Context) endpoint.UnaryMiddleware {
 				return makeTimeoutErr(ctx, time.Now(), tm)
 			}
 			start := time.Now()
+			rpcinfo.SetAttemptBegin(ri, start)
 			ctx, err := workerPool.RunTask(ctx, tm, request, response, backgroundEP)
 			if err != nil && err == ctx.Err() {
 				// err is from ctx.Err()
@@ -132,6 +134,60 @@ func rpcTimeoutMW(mwCtx context.Context) endpoint.UnaryMiddleware {
 				return makeTimeoutErr(ctx, start, tm)
 			}
 			return err
+		}
+	}
+}
+
+// unaryLifecycleGuardMW guards client middlewares and custom resolvers on the
+// UnaryLifecycle path. By default it stays workerless: it short-circuits an
+// already-canceled context, records the pre-middleware start time for budget
+// accounting in UnaryLifecycle, and converts panics into errors so
+// doFallbackIfNeeded still runs. When mwTimeout is true it wraps the chain with
+// rpcTimeoutMW for preemptive interruption while still recovering panics on the
+// no-timeout fast path.
+func unaryLifecycleGuardMW(mwTimeout bool, mwCtx context.Context) endpoint.UnaryMiddleware {
+	if mwTimeout {
+		timeoutMW := rpcTimeoutMW(mwCtx)
+		return func(next endpoint.UnaryEndpoint) endpoint.UnaryEndpoint {
+			wrapped := timeoutMW(next)
+			return func(ctx context.Context, request, response interface{}) (err error) {
+				defer func() {
+					if panicInfo := recover(); panicInfo != nil {
+						ri := rpcinfo.GetRPCInfo(ctx)
+						if ri != nil {
+							err = rpcinfo.ClientPanicToErr(ctx, panicInfo, ri, true)
+						} else {
+							err = fmt.Errorf("KITEX: panic without rpcinfo, error=%v\nstack=%s", panicInfo, debug.Stack())
+						}
+					}
+				}()
+				return wrapped(ctx, request, response)
+			}
+		}
+	}
+	return func(next endpoint.UnaryEndpoint) endpoint.UnaryEndpoint {
+		return func(ctx context.Context, request, response interface{}) (err error) {
+			ri := rpcinfo.GetRPCInfo(ctx)
+			defer func() {
+				if panicInfo := recover(); panicInfo != nil {
+					if ri != nil {
+						err = rpcinfo.ClientPanicToErr(ctx, panicInfo, ri, true)
+					} else {
+						err = fmt.Errorf("KITEX: panic without rpcinfo, error=%v\nstack=%s", panicInfo, debug.Stack())
+					}
+				}
+			}()
+			var tm time.Duration
+			if ri != nil && ri.Config() != nil {
+				tm = ri.Config().RPCTimeout()
+			}
+			if ctx.Err() != nil {
+				return makeTimeoutErr(ctx, time.Now(), tm)
+			}
+			if ri != nil {
+				rpcinfo.SetAttemptBegin(ri, time.Now())
+			}
+			return next(ctx, request, response)
 		}
 	}
 }

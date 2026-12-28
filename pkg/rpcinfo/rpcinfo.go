@@ -20,6 +20,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/cloudwego/kitex/internal"
 )
@@ -58,11 +59,12 @@ func PoolEnabled() bool {
 }
 
 type rpcInfo struct {
-	from       EndpointInfo
-	to         EndpointInfo
-	invocation Invocation
-	config     RPCConfig
-	stats      RPCStats
+	from         EndpointInfo
+	to           EndpointInfo
+	invocation   Invocation
+	config       RPCConfig
+	stats        RPCStats
+	attemptBegin time.Time
 }
 
 // From implements the RPCInfo interface.
@@ -86,6 +88,7 @@ func (r *rpcInfo) zero() {
 	r.invocation = nil
 	r.config = nil
 	r.stats = nil
+	r.attemptBegin = time.Time{}
 }
 
 // Recycle reuses the rpcInfo.
@@ -125,4 +128,32 @@ func NewRPCInfo(from, to EndpointInfo, ink Invocation, config RPCConfig, stats R
 
 func newRPCInfo() interface{} {
 	return &rpcInfo{}
+}
+
+// SetAttemptBegin records the pre-middleware start timestamp for the current
+// attempt without allocating or wrapping context.
+func SetAttemptBegin(ri RPCInfo, t time.Time) {
+	switch r := ri.(type) {
+	case *inlineClientRPCInfo:
+		r.attemptBegin = t
+	case *inlineRPCInfo:
+		r.attemptBegin = t
+	case *rpcInfo:
+		r.attemptBegin = t
+	}
+}
+
+// AttemptBegin returns the pre-middleware start timestamp recorded by
+// SetAttemptBegin, or the zero Time if unset.
+func AttemptBegin(ri RPCInfo) time.Time {
+	switch r := ri.(type) {
+	case *inlineClientRPCInfo:
+		return r.attemptBegin
+	case *inlineRPCInfo:
+		return r.attemptBegin
+	case *rpcInfo:
+		return r.attemptBegin
+	default:
+		return time.Time{}
+	}
 }

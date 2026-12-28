@@ -71,6 +71,7 @@ type UnaryOptions struct {
 	// middlewares
 	UnaryMiddlewares        []endpoint.UnaryMiddleware
 	UnaryMiddlewareBuilders []endpoint.UnaryMiddlewareBuilder
+	UnaryMiddlewareTimeout  bool
 
 	// retry policy
 	RetryMethodPolicies map[string]retry.Policy

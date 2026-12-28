@@ -573,6 +573,11 @@ func doAddBoundHandler(h remote.BoundHandler, opt *remote.ServerOption) {
 
 func (s *server) newSvrTransHandler() (handler remote.ServerTransHandler, err error) {
 	transHdlrFactory := s.opt.RemoteOpt.SvrHandlerFactory
+	if s.opt.RemoteOpt.UnaryLifecycle != nil {
+		if m, ok := transHdlrFactory.(interface{ MuxEnabled() bool }); ok && m.MuxEnabled() {
+			return nil, errors.New("kitex: server.WithMuxTransport is not supported when UnaryLifecycle (Proxyless Ingress) is enabled; remove the deprecated WithMuxTransport option or disable Proxyless Ingress")
+		}
+	}
 	transHdlr, err := transHdlrFactory.NewTransHandler(s.opt.RemoteOpt)
 	if err != nil {
 		return nil, err

@@ -30,6 +30,7 @@ import (
 	"github.com/cloudwego/kitex/pkg/event"
 	"github.com/cloudwego/kitex/pkg/kerrors"
 	"github.com/cloudwego/kitex/pkg/klog"
+	"github.com/cloudwego/kitex/pkg/loadbalance"
 	"github.com/cloudwego/kitex/pkg/loadbalance/lbcache"
 	"github.com/cloudwego/kitex/pkg/proxy"
 	"github.com/cloudwego/kitex/pkg/remote"
@@ -151,6 +152,153 @@ func newResolveMWBuilder(lbf *lbcache.BalancerFactory) endpoint.MiddlewareBuilde
 					} else {
 						remote.SetInstance(ins)
 						// TODO: generalize retry strategy
+						err = next(ctx, request, response)
+					}
+					if r, ok := picker.(internal.Reusable); ok {
+						r.Recycle()
+					}
+					if err == nil {
+						return nil
+					}
+					if retryable(err) {
+						lastErr = err
+						klog.CtxWarnf(ctx, "KITEX: auto retry retryable error, to_service=%s, retry=%d error=%s", dest.ServiceName(), i+1, err.Error())
+						continue
+					}
+					return err
+				}
+				return lastErr
+			}
+		}
+	}
+}
+
+type unaryResolveResult struct {
+	lb     *lbcache.Balancer
+	picker loadbalance.Picker
+	ins    discovery.Instance
+}
+
+// newUnaryLifecycleResolveMWBuilder bounds service discovery and picker
+// selection with the attempt timeout while keeping downstream unary I/O on the
+// caller goroutine (workerless/Ring).
+func newUnaryLifecycleResolveMWBuilder(lbf *lbcache.BalancerFactory) endpoint.MiddlewareBuilder {
+	return func(ctx context.Context) endpoint.Middleware {
+		return func(next endpoint.Endpoint) endpoint.Endpoint {
+			return func(ctx context.Context, request, response interface{}) error {
+				rpcInfo := rpcinfo.GetRPCInfo(ctx)
+
+				dest := rpcInfo.To()
+				if dest == nil {
+					return kerrors.ErrNoDestService
+				}
+
+				remote := remoteinfo.AsRemoteInfo(dest)
+				if remote == nil {
+					err := fmt.Errorf("unsupported target EndpointInfo type: %T", dest)
+					return kerrors.ErrInternalException.WithCause(err)
+				}
+				if remote.GetInstance() != nil {
+					return next(ctx, request, response)
+				}
+				start := rpcinfo.AttemptBegin(rpcInfo)
+				if start.IsZero() {
+					start = time.Now()
+				}
+				tm := rpcInfo.Config().RPCTimeout()
+				useTimeout := tm > 0 || ctx.Done() != nil
+				var lb *lbcache.Balancer
+				var picker loadbalance.Picker
+				var ins discovery.Instance
+				var err error
+				if !useTimeout {
+					lb, err = lbf.Get(ctx, dest)
+					if err != nil {
+						return kerrors.ErrServiceDiscovery.WithCause(err)
+					}
+				} else {
+					if ctx.Err() != nil {
+						return makeTimeoutErr(ctx, start, tm)
+					}
+					rem := time.Duration(0)
+					if tm > 0 {
+						rem = tm - time.Since(start)
+						if rem <= 0 {
+							return makeTimeoutErr(ctx, start, tm)
+						}
+					}
+					var res unaryResolveResult
+					rctx, rerr := workerPool.RunTask(ctx, rem, request, nil, func(tctx context.Context, req, _ interface{}) error {
+						gotLB, gerr := lbf.Get(tctx, dest)
+						if gerr != nil {
+							return kerrors.ErrServiceDiscovery.WithCause(gerr)
+						}
+						p := gotLB.GetPicker()
+						gotIns := p.Next(tctx, req)
+						if tctx.Err() != nil {
+							if r, ok := p.(internal.Reusable); ok {
+								r.Recycle()
+							}
+							return tctx.Err()
+						}
+						res = unaryResolveResult{lb: gotLB, picker: p, ins: gotIns}
+						return nil
+					})
+					if rerr != nil {
+						if rerr == rctx.Err() {
+							return makeTimeoutErr(ctx, start, tm)
+						}
+						return rerr
+					}
+					lb, picker, ins = res.lb, res.picker, res.ins
+				}
+
+				var lastErr error
+				for i := 0; i < maxRetry; i++ {
+					if !useTimeout {
+						select {
+						case <-ctx.Done():
+							return kerrors.ErrRPCTimeout
+						default:
+						}
+						picker = lb.GetPicker()
+						ins = picker.Next(ctx, request)
+					} else if i > 0 {
+						if ctx.Err() != nil {
+							return makeTimeoutErr(ctx, start, tm)
+						}
+						rem := time.Duration(0)
+						if tm > 0 {
+							rem = tm - time.Since(start)
+							if rem <= 0 {
+								return makeTimeoutErr(ctx, start, tm)
+							}
+						}
+						var pickRes unaryResolveResult
+						prctx, perr := workerPool.RunTask(ctx, rem, request, nil, func(tctx context.Context, req, _ interface{}) error {
+							p := lb.GetPicker()
+							gotIns := p.Next(tctx, req)
+							if tctx.Err() != nil {
+								if r, ok := p.(internal.Reusable); ok {
+									r.Recycle()
+								}
+								return tctx.Err()
+							}
+							pickRes = unaryResolveResult{picker: p, ins: gotIns}
+							return nil
+						})
+						if perr != nil {
+							if perr == prctx.Err() {
+								return makeTimeoutErr(ctx, start, tm)
+							}
+							return perr
+						}
+						picker, ins = pickRes.picker, pickRes.ins
+					}
+					if ins == nil {
+						err = kerrors.ErrNoMoreInstance.WithCause(fmt.Errorf("last error: %w", lastErr))
+					} else {
+						remote.SetInstance(ins)
 						err = next(ctx, request, response)
 					}
 					if r, ok := picker.(internal.Reusable); ok {

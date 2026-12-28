@@ -18,6 +18,7 @@ package rpcinfo_test
 
 import (
 	"testing"
+	"time"
 
 	"github.com/cloudwego/kitex/internal"
 	"github.com/cloudwego/kitex/internal/test"
@@ -82,6 +83,41 @@ func TestInlineRPCInfo_PutRPCInfo(t *testing.T) {
 	test.Assert(t, ri.Config().RPCTimeout() == 0)
 	test.Assert(t, ri.Stats().Level() == 0)
 	test.Assert(t, ri.Stats().SendSize() == 0)
+}
+
+func TestAttemptBeginAndRecycle(t *testing.T) {
+	rpcinfo.EnablePool(true)
+	stamp := time.Now()
+
+	// Regular rpcInfo
+	ri := rpcinfo.NewRPCInfo(
+		rpcinfo.NewEndpointInfo("from", "m", nil, nil),
+		rpcinfo.NewMutableEndpointInfo("to", "m", nil, nil).ImmutableView(),
+		rpcinfo.NewInvocation("svc", "m"),
+		rpcinfo.NewRPCConfig(),
+		rpcinfo.NewRPCStats(),
+	)
+	test.Assert(t, rpcinfo.AttemptBegin(ri).IsZero())
+	rpcinfo.SetAttemptBegin(ri, stamp)
+	test.Assert(t, rpcinfo.AttemptBegin(ri).Equal(stamp))
+	rpcinfo.PutRPCInfo(ri)
+	test.Assert(t, rpcinfo.AttemptBegin(ri).IsZero())
+
+	// Inline client rpcInfo
+	to := rpcinfo.NewMutableEndpointInfo("to", "m", nil, nil).ImmutableView()
+	cri := rpcinfo.NewClientRPCInfoWithInlineFields(to)
+	test.Assert(t, rpcinfo.AttemptBegin(cri).IsZero())
+	rpcinfo.SetAttemptBegin(cri, stamp)
+	test.Assert(t, rpcinfo.AttemptBegin(cri).Equal(stamp))
+	rpcinfo.PutRPCInfo(cri)
+	test.Assert(t, rpcinfo.AttemptBegin(cri).IsZero())
+
+	// Inline server rpcInfo
+	sri := rpcinfo.NewRPCInfoWithInlineFields()
+	rpcinfo.SetAttemptBegin(sri, stamp)
+	test.Assert(t, rpcinfo.AttemptBegin(sri).Equal(stamp))
+	rpcinfo.PutRPCInfo(sri)
+	test.Assert(t, rpcinfo.AttemptBegin(sri).IsZero())
 }
 
 func BenchmarkNewRPCInfoWithInlineFields(b *testing.B) {

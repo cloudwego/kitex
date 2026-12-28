@@ -3,12 +3,14 @@ package client
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cloudwego/kitex/internal/backward"
 	"github.com/cloudwego/kitex/pkg/connpool"
 	"github.com/cloudwego/kitex/pkg/endpoint"
 	"github.com/cloudwego/kitex/pkg/kerrors"
+	"github.com/cloudwego/kitex/pkg/klog"
 	"github.com/cloudwego/kitex/pkg/remote"
 	"github.com/cloudwego/kitex/pkg/remote/remotecli"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
@@ -44,6 +46,26 @@ type unaryAttemptAlarm struct {
 func (a *unaryAttemptAlarm) expire() { a.ctx.Cancel(context.DeadlineExceeded) }
 
 var unaryAlarms = sync.Pool{New: func() any { return new(unaryAttemptAlarm) }}
+
+var unaryPreTransportLogNextUnix atomic.Int64
+
+func logUnaryPreTransportTimeout(ctx context.Context, ri rpcinfo.RPCInfo, elapsed, budget time.Duration) {
+	now := time.Now().UnixNano()
+	next := unaryPreTransportLogNextUnix.Load()
+	if now < next {
+		return
+	}
+	if !unaryPreTransportLogNextUnix.CompareAndSwap(next, now+int64(10*time.Second)) {
+		return
+	}
+	var toService, method string
+	if ri != nil && ri.To() != nil {
+		toService = ri.To().ServiceName()
+		method = ri.To().Method()
+	}
+	klog.CtxWarnf(ctx, "KITEX: unary RPC timeout exhausted before transport, to_service=%s method=%s mw_elapsed=%v rpc_timeout=%v; set MESH_LIB_RPC_CLIENT_MW_TIMEOUT=1 if preemptive middleware timeout is required",
+		toService, method, elapsed, budget)
+}
 
 // The timer handle stays on the calling goroutine. A callback never
 // references the handle, a pooled UnaryCall or its connection directly.
@@ -363,6 +385,14 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 		if err = remote.CheckUnaryLifecycleRole(ri, remote.Client); err != nil {
 			return err
 		}
+		attemptBegin := rpcinfo.AttemptBegin(ri)
+		if ctx.Err() != nil {
+			start := attemptBegin
+			if start.IsZero() {
+				start = time.Now()
+			}
+			return makeTimeoutErr(ctx, start, rpcTimeout(ri, nil))
+		}
 		if isolateMeta {
 			ctx = backward.Fork(ctx)
 			defer func(attempt context.Context) {
@@ -371,7 +401,7 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 				}
 			}(ctx)
 		}
-		call := remote.NewUnaryCall(kc.opt.RemoteOpt.UnaryLifecycle)
+		call := remote.NewUnaryCallWithBegin(kc.opt.RemoteOpt.UnaryLifecycle, attemptBegin)
 		call.ShortConnection = shortConn
 		// The attempt epilogue recycles the pooled call, so keep the start
 		// stamp for the terminal timeout attribution below.
@@ -444,6 +474,7 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 				timeout := budget - time.Since(call.Begin)
 				if timeout <= 0 {
 					call.FailureStage = remote.UnaryFailurePrepare
+					logUnaryPreTransportTimeout(origCtx, ri, time.Since(callBegin), budget)
 					return makeTimeoutErr(origCtx, callBegin, budget)
 				}
 				actx.SetDeadline(timeout)
@@ -472,6 +503,7 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 			timeout -= time.Since(call.Begin)
 			if timeout <= 0 {
 				call.FailureStage = remote.UnaryFailurePrepare
+				logUnaryPreTransportTimeout(origCtx, ri, time.Since(callBegin), effectiveTimeout)
 				return makeTimeoutErr(origCtx, callBegin, effectiveTimeout)
 			}
 		}
