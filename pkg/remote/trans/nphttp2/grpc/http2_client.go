@@ -894,6 +894,13 @@ func (t *http2Client) handleData(f *grpcframe.DataFrame) {
 	if s == nil {
 		return
 	}
+	// Informational headers do not permit DATA. Account for connection
+	// flow control above, but never enqueue data before final headers.
+	if atomic.LoadUint32(&s.headerChanClosed) == 0 {
+		st := status.New(codes.Internal, "DATA before response headers")
+		t.closeStream(s, st.Err(), true, http2.ErrCodeProtocol, st, nil)
+		return
+	}
 	if size > 0 {
 		if err := s.fc.onData(size); err != nil {
 			klog.CtxInfof(s.ctx, "KITEX: http2Client.handleData inflow control err: %v, rstCode: %d"+sendRSTStreamFrameSuffix, err, http2.ErrCodeFlowControl)
@@ -1129,6 +1136,22 @@ func (t *http2Client) handleWindowUpdate(f *http2.WindowUpdateFrame) {
 	})
 }
 
+// WithEarlyHints registers a per-stream callback for HTTP 103 response headers.
+// The callback runs on the connection reader and must not block.
+func WithEarlyHints(ctx context.Context, fn func(metadata.MD)) context.Context {
+	return metadata.WithEarlyHints(ctx, fn)
+}
+
+// Isolate application callbacks without changing their ordering on the stream.
+func notifyEarlyHints(ctx context.Context, fn func(metadata.MD), md metadata.MD) {
+	defer func() {
+		if recover() != nil {
+			klog.CtxErrorf(ctx, "KITEX: panic in HTTP 103 callback: %s", debug.Stack())
+		}
+	}()
+	fn(md)
+}
+
 // operateHeaders takes action on the decoded headers.
 func (t *http2Client) operateHeaders(frame *grpcframe.MetaHeadersFrame) {
 	s := t.getStream(frame)
@@ -1138,6 +1161,23 @@ func (t *http2Client) operateHeaders(frame *grpcframe.MetaHeadersFrame) {
 	endStream := frame.StreamEnded()
 	atomic.StoreUint32(&s.bytesReceived, 1)
 	initialHeader := atomic.LoadUint32(&s.headerChanClosed) == 0
+
+	// Early Hints never complete Header() or supply gRPC response metadata.
+	if frame.PseudoValue("status") == "103" {
+		if !initialHeader || endStream || frame.Truncated {
+			st := status.New(codes.Internal, "invalid HTTP 103 response")
+			t.closeStream(s, st.Err(), true, http2.ErrCodeProtocol, st, nil)
+			return
+		}
+		if fn := metadata.EarlyHintsFromContext(s.ctx); fn != nil {
+			md := metadata.MD{}
+			for _, field := range frame.RegularFields() {
+				md[field.Name] = append(md[field.Name], field.Value)
+			}
+			notifyEarlyHints(s.ctx, fn, md)
+		}
+		return
+	}
 
 	if !initialHeader && !endStream {
 		// As specified by gRPC over HTTP2, a HEADERS frame (and associated CONTINUATION frames) can only appear at the start or end of a stream. Therefore, second HEADERS frame must have EOS bit set.
