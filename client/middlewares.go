@@ -232,7 +232,7 @@ func newUnaryLifecycleResolveMWBuilder(lbf *lbcache.BalancerFactory) endpoint.Mi
 						gotLB, gerr := lbf.Get(tctx, dest)
 						if gerr != nil {
 							if tctx.Err() != nil {
-								return tctx.Err()
+								return makeTimeoutErr(tctx, start, tm)
 							}
 							return kerrors.ErrServiceDiscovery.WithCause(gerr)
 						}
@@ -242,13 +242,13 @@ func newUnaryLifecycleResolveMWBuilder(lbf *lbcache.BalancerFactory) endpoint.Mi
 							if r, ok := p.(internal.Reusable); ok {
 								r.Recycle()
 							}
-							return tctx.Err()
+							return makeTimeoutErr(tctx, start, tm)
 						}
 						res = unaryResolveResult{lb: gotLB, picker: p, ins: gotIns}
 						return nil
 					})
 					if rerr != nil {
-						if rerr == rctx.Err() || (rctx.Err() != nil && errors.Is(rerr, rctx.Err())) {
+						if rerr == rctx.Err() {
 							return makeTimeoutErr(rctx, start, tm)
 						}
 						return rerr
@@ -285,13 +285,13 @@ func newUnaryLifecycleResolveMWBuilder(lbf *lbcache.BalancerFactory) endpoint.Mi
 								if r, ok := p.(internal.Reusable); ok {
 									r.Recycle()
 								}
-								return tctx.Err()
+								return makeTimeoutErr(tctx, start, tm)
 							}
 							pickRes = unaryResolveResult{picker: p, ins: gotIns}
 							return nil
 						})
 						if perr != nil {
-							if perr == prctx.Err() || (prctx.Err() != nil && errors.Is(perr, prctx.Err())) {
+							if perr == prctx.Err() {
 								return makeTimeoutErr(prctx, start, tm)
 							}
 							return perr

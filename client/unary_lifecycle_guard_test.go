@@ -3,6 +3,7 @@ package client_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -356,6 +357,100 @@ func TestUnaryLifecycleBusinessDeadlineWithDefaultTimeout(t *testing.T) {
 	_, err = cli.EchoPingPong(ctx, &kt.Request{Message: "biz-deadline"})
 	if !errors.Is(err, kerrors.ErrTimeoutByBusiness) {
 		t.Fatalf("expected ErrTimeoutByBusiness (124), got: %v", err)
+	}
+	if got := svr.calls.Load(); got != 0 {
+		t.Fatalf("server calls = %d, want 0", got)
+	}
+}
+
+func TestUnaryLifecycleResolverInternalCanceledStaysServiceDiscovery(t *testing.T) {
+	startUnaryServer(t, &unaryHooks{})
+	internalErr := fmt.Errorf("internal lookup canceled: %w", context.Canceled)
+	resolver := &discovery.SynthesizedResolver{
+		TargetFunc: func(ctx context.Context, target rpcinfo.EndpointInfo) string {
+			return "internal-canceled-target"
+		},
+		ResolveFunc: func(ctx context.Context, desc string) (discovery.Result, error) {
+			return discovery.Result{}, internalErr
+		},
+		NameFunc: func() string { return "internal_canceled_resolver" },
+	}
+	cli, err := testservice.NewClient("direct",
+		client.WithResolver(resolver),
+		client.WithTransportProtocol(transport.TTHeaderFramed),
+		client.WithRPCTimeout(200*time.Millisecond),
+		client.WithUnaryLifecycle(&unaryHooks{prepareOnCaller: true}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = cli.EchoPingPong(context.Background(), &kt.Request{Message: "internal-cancel"})
+	if !errors.Is(err, kerrors.ErrServiceDiscovery) {
+		t.Fatalf("expected ErrServiceDiscovery, got: %v", err)
+	}
+	if kerrors.IsTimeoutError(err) {
+		t.Fatalf("internal canceled resolver error misclassified as timeout: %v", err)
+	}
+}
+
+func TestUnaryLifecycleResolverParentDeadlineRaceReturnsTimeout(t *testing.T) {
+	rpctimeout.EnableGlobalNeedFineGrainedErrCode()
+	t.Cleanup(rpctimeout.DisableGlobalNeedFineGrainedErrCode)
+
+	startUnaryServer(t, &unaryHooks{})
+	resolver := &discovery.SynthesizedResolver{
+		TargetFunc: func(ctx context.Context, target rpcinfo.EndpointInfo) string {
+			return target.ServiceName()
+		},
+		ResolveFunc: func(ctx context.Context, desc string) (discovery.Result, error) {
+			time.Sleep(25 * time.Millisecond)
+			return discovery.Result{}, ctx.Err()
+		},
+		NameFunc: func() string { return "deadline_race_resolver" },
+	}
+	for i := 0; i < 5; i++ {
+		cli, err := testservice.NewClient(fmt.Sprintf("race-target-%d", i),
+			client.WithResolver(resolver),
+			client.WithTransportProtocol(transport.TTHeaderFramed),
+			client.WithRPCTimeout(200*time.Millisecond),
+			client.WithUnaryLifecycle(&unaryHooks{prepareOnCaller: true}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		_, err = cli.EchoPingPong(ctx, &kt.Request{Message: "deadline-race"})
+		cancel()
+		if !errors.Is(err, kerrors.ErrTimeoutByBusiness) {
+			t.Fatalf("iter %d: expected ErrTimeoutByBusiness (124), got: %v", i, err)
+		}
+	}
+}
+
+func TestUnaryLifecycleMWTimeoutNoTimeoutFastPathRecordsAttemptBegin(t *testing.T) {
+	addr, svr := startUnaryServer(t, &unaryHooks{})
+	cli, err := testservice.NewClient("direct",
+		client.WithHostPorts(addr),
+		client.WithTransportProtocol(transport.TTHeaderFramed),
+		client.WithRPCTimeout(0),
+		client.WithUnaryMiddlewareTimeout(true),
+		client.WithUnaryLifecycle(&defaultTimeoutUnaryHooks{
+			unaryHooks:     unaryHooks{prepareOnCaller: true},
+			defaultTimeout: 20 * time.Millisecond,
+		}),
+		client.WithMiddleware(func(next endpoint.Endpoint) endpoint.Endpoint {
+			return func(ctx context.Context, req, resp interface{}) error {
+				time.Sleep(35 * time.Millisecond)
+				return next(ctx, req, resp)
+			}
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = cli.EchoPingPong(context.Background(), &kt.Request{Message: "mw-fast-path"})
+	if !kerrors.IsTimeoutError(err) {
+		t.Fatalf("expected timeout error from default timeout after slow MW, got: %v", err)
 	}
 	if got := svr.calls.Load(); got != 0 {
 		t.Fatalf("server calls = %d, want 0", got)

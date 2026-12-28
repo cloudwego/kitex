@@ -165,6 +165,9 @@ func unaryLifecycleGuardMW(mwTimeout bool, mwCtx context.Context) endpoint.Unary
 						}
 					}
 				}()
+				if ri := rpcinfo.GetRPCInfo(ctx); ri != nil {
+					rpcinfo.SetAttemptBegin(ri, time.Now())
+				}
 				return wrapped(ctx, request, response)
 			}
 		}
