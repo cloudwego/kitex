@@ -16,6 +16,7 @@ import (
 	"github.com/cloudwego/kitex/pkg/fallback"
 	"github.com/cloudwego/kitex/pkg/kerrors"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
+	"github.com/cloudwego/kitex/pkg/rpctimeout"
 	"github.com/cloudwego/kitex/transport"
 )
 
@@ -206,6 +207,9 @@ func TestUnaryLifecycleSlowMiddlewareTimeout(t *testing.T) {
 		if !kerrors.IsTimeoutError(err) {
 			t.Fatalf("expected timeout error, got: %v", err)
 		}
+		if strings.Contains(err.Error(), "unknown error: context deadline not set?") {
+			t.Fatalf("unexpected missing-deadline message in timeout error: %v", err)
+		}
 		if got := svr.calls.Load(); got != 0 {
 			t.Fatalf("downstream received %d calls after middleware exhausted budget", got)
 		}
@@ -271,8 +275,87 @@ func TestUnaryLifecycleSlowResolverPreemptsInDefaultMode(t *testing.T) {
 	if !kerrors.IsTimeoutError(err) {
 		t.Fatalf("expected ErrRPCTimeout from slow resolver, got: %v", err)
 	}
+	if strings.Contains(err.Error(), "unknown error: context deadline not set?") {
+		t.Fatalf("unexpected missing-deadline message in resolver timeout error: %v", err)
+	}
 	if elapsed >= 70*time.Millisecond {
 		t.Fatalf("expected preemptive resolver timeout around 20ms, took %v", elapsed)
+	}
+	if got := svr.calls.Load(); got != 0 {
+		t.Fatalf("server calls = %d, want 0", got)
+	}
+}
+
+type defaultTimeoutUnaryHooks struct {
+	unaryHooks
+	defaultTimeout time.Duration
+}
+
+func (h *defaultTimeoutUnaryHooks) DefaultUnaryRPCTimeout() time.Duration {
+	return h.defaultTimeout
+}
+
+func TestUnaryLifecycleContextAwareResolverTimeout(t *testing.T) {
+	startUnaryServer(t, &unaryHooks{})
+	ctxAwareResolver := &discovery.SynthesizedResolver{
+		TargetFunc: func(ctx context.Context, target rpcinfo.EndpointInfo) string {
+			return "ctx-aware-target"
+		},
+		ResolveFunc: func(ctx context.Context, desc string) (discovery.Result, error) {
+			<-ctx.Done()
+			return discovery.Result{}, ctx.Err()
+		},
+		NameFunc: func() string { return "ctx_aware_test_resolver" },
+	}
+	cli, err := testservice.NewClient("direct",
+		client.WithResolver(ctxAwareResolver),
+		client.WithTransportProtocol(transport.TTHeaderFramed),
+		client.WithRPCTimeout(20*time.Millisecond),
+		client.WithUnaryLifecycle(&unaryHooks{prepareOnCaller: true}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = cli.EchoPingPong(context.Background(), &kt.Request{Message: "ctx-resolve"})
+	if !kerrors.IsTimeoutError(err) {
+		t.Fatalf("expected timeout error (not ErrServiceDiscovery), got: %v", err)
+	}
+	if errors.Is(err, kerrors.ErrServiceDiscovery) {
+		t.Fatalf("context-aware resolver timeout misclassified as ErrServiceDiscovery: %v", err)
+	}
+	if strings.Contains(err.Error(), "unknown error: context deadline not set?") {
+		t.Fatalf("unexpected missing-deadline message: %v", err)
+	}
+}
+
+func TestUnaryLifecycleBusinessDeadlineWithDefaultTimeout(t *testing.T) {
+	rpctimeout.EnableGlobalNeedFineGrainedErrCode()
+	t.Cleanup(rpctimeout.DisableGlobalNeedFineGrainedErrCode)
+
+	addr, svr := startUnaryServer(t, &unaryHooks{})
+	cli, err := testservice.NewClient("direct",
+		client.WithHostPorts(addr),
+		client.WithTransportProtocol(transport.TTHeaderFramed),
+		client.WithRPCTimeout(0),
+		client.WithUnaryLifecycle(&defaultTimeoutUnaryHooks{
+			unaryHooks:     unaryHooks{prepareOnCaller: true},
+			defaultTimeout: 3 * time.Second,
+		}),
+		client.WithMiddleware(func(next endpoint.Endpoint) endpoint.Endpoint {
+			return func(ctx context.Context, req, resp interface{}) error {
+				time.Sleep(40 * time.Millisecond)
+				return next(ctx, req, resp)
+			}
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+	defer cancel()
+	_, err = cli.EchoPingPong(ctx, &kt.Request{Message: "biz-deadline"})
+	if !errors.Is(err, kerrors.ErrTimeoutByBusiness) {
+		t.Fatalf("expected ErrTimeoutByBusiness (124), got: %v", err)
 	}
 	if got := svr.calls.Load(); got != 0 {
 		t.Fatalf("server calls = %d, want 0", got)

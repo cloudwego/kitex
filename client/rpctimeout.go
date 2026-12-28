@@ -55,7 +55,11 @@ func makeTimeoutErr(ctx context.Context, start time.Time, timeout time.Duration)
 		}
 	}
 	if ddl, ok := ctx.Deadline(); !ok {
-		errMsg = fmt.Sprintf("%s, %s", errMsg, "unknown error: context deadline not set?")
+		if timeout <= 0 {
+			errMsg = fmt.Sprintf("%s, %s", errMsg, "unknown error: context deadline not set?")
+		} else {
+			errMsg = fmt.Sprintf("%s, elapsed=%v", errMsg, time.Since(start))
+		}
 	} else {
 		// Go's timer implementation is not so accurate,
 		// so if we need to check ctx deadline earlier than our timeout, we should consider the accuracy

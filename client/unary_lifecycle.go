@@ -391,7 +391,7 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 			if start.IsZero() {
 				start = time.Now()
 			}
-			return makeTimeoutErr(ctx, start, rpcTimeout(ri, nil))
+			return makeTimeoutErr(ctx, start, ri.Config().RPCTimeout())
 		}
 		if isolateMeta {
 			ctx = backward.Fork(ctx)
