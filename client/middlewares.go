@@ -137,31 +137,25 @@ func newResolveMWBuilder(lbf *lbcache.BalancerFactory) endpoint.MiddlewareBuilde
 
 				var lastErr error
 				for i := 0; i < maxRetry; i++ {
-					select {
-					case <-ctx.Done():
+					if ctx.Err() != nil {
 						return kerrors.ErrRPCTimeout
-					default:
 					}
 
 					// we always need to get a new picker every time, because when downstream update deployment,
 					// we may get an old picker that include all outdated instances which will cause connect always failed.
 					picker := lb.GetPicker()
-					select {
-					case <-ctx.Done():
+					if ctx.Err() != nil {
 						if r, ok := picker.(internal.Reusable); ok {
 							r.Recycle()
 						}
 						return kerrors.ErrRPCTimeout
-					default:
 					}
 					ins := picker.Next(ctx, request)
-					select {
-					case <-ctx.Done():
+					if ctx.Err() != nil {
 						if r, ok := picker.(internal.Reusable); ok {
 							r.Recycle()
 						}
 						return kerrors.ErrRPCTimeout
-					default:
 					}
 					if ins == nil {
 						err = kerrors.ErrNoMoreInstance.WithCause(fmt.Errorf("last error: %w", lastErr))

@@ -883,3 +883,147 @@ func TestLegacyResolveBlockedPickerNextSkipsDownstreamSend(t *testing.T) {
 		})
 	}
 }
+
+func TestLegacyResolveParentCancelInPickerSkipsDownstreamSend(t *testing.T) {
+	cases := []struct {
+		name     string
+		withIMW  bool
+		external bool
+	}{
+		{name: "cancel_in_picker_with_instance_mw", withIMW: true},
+		{name: "cancel_in_picker_without_instance_mw", withIMW: false},
+		{name: "external_goroutine_cancel_during_picker", withIMW: true, external: true},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			addr, svr := startUnaryServer(t, &unaryHooks{})
+			inPicker := make(chan struct{})
+			var inPickerOnce sync.Once
+			parentDone := make(chan struct{})
+			var parentDoneOnce sync.Once
+			markParentDone := func() { parentDoneOnce.Do(func() { close(parentDone) }) }
+			t.Cleanup(markParentDone)
+
+			var pickCalls, recycled, imwCalls atomic.Int32
+			var cancelFn context.CancelFunc
+			var cancelMu sync.Mutex
+			resolver := &discovery.SynthesizedResolver{
+				TargetFunc: func(ctx context.Context, target rpcinfo.EndpointInfo) string {
+					return "legacy-parent-cancel-" + tc.name
+				},
+				ResolveFunc: func(ctx context.Context, desc string) (discovery.Result, error) {
+					return discovery.Result{
+						Cacheable: true,
+						CacheKey:  "legacy-parent-cancel-" + tc.name,
+						Instances: []discovery.Instance{discovery.NewInstance("tcp", addr, 10, nil)},
+					}, nil
+				},
+				NameFunc: func() string { return "legacy_parent_cancel_resolver_" + tc.name },
+			}
+			lb := &hookLoadbalancer{
+				name: "legacy_parent_cancel_lb_" + tc.name,
+				getPicker: func(res discovery.Result) loadbalance.Picker {
+					return &hookPicker{
+						next: func(ctx context.Context, req interface{}) discovery.Instance {
+							if pickCalls.Add(1) == 2 {
+								if tc.external {
+									inPickerOnce.Do(func() { close(inPicker) })
+									<-parentDone
+								} else {
+									cancelMu.Lock()
+									fn := cancelFn
+									cancelMu.Unlock()
+									fn()
+								}
+								if ctx.Err() == nil {
+									t.Errorf("expected ctx.Err() != nil after parent cancel")
+								}
+							}
+							return res.Instances[0]
+						},
+						recycle: func() {
+							if pickCalls.Load() >= 2 {
+								recycled.Add(1)
+							}
+						},
+					}
+				},
+			}
+			opts := []client.Option{
+				client.WithResolver(resolver),
+				client.WithLoadBalancer(lb),
+				client.WithTransportProtocol(transport.TTHeaderFramed),
+				client.WithRPCTimeout(time.Second),
+			}
+			if tc.withIMW {
+				opts = append(opts, client.WithInstanceMW(func(next endpoint.Endpoint) endpoint.Endpoint {
+					return func(ctx context.Context, req, resp interface{}) error {
+						imwCalls.Add(1)
+						return next(ctx, req, resp)
+					}
+				}))
+			}
+			cli, err := testservice.NewClient("legacy-parent-cancel-svc-"+tc.name, opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := cli.EchoPingPong(context.Background(), &kt.Request{Message: "first"}); err != nil {
+				t.Fatalf("first call failed: %v", err)
+			}
+			if got := svr.calls.Load(); got != 1 {
+				t.Fatalf("after first call: server calls = %d, want 1", got)
+			}
+			if tc.withIMW && imwCalls.Load() != 1 {
+				t.Fatalf("after first call: instance mw calls = %d, want 1", imwCalls.Load())
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			cancelMu.Lock()
+			cancelFn = cancel
+			cancelMu.Unlock()
+			defer cancel()
+
+			var extDone chan struct{}
+			if tc.external {
+				extDone = make(chan struct{})
+				go func() {
+					defer close(extDone)
+					select {
+					case <-inPicker:
+						cancel()
+					case <-time.After(time.Second):
+					}
+					markParentDone()
+				}()
+			}
+
+			_, err = cli.EchoPingPong(ctx, &kt.Request{Message: "canceled-2"})
+			if extDone != nil {
+				<-extDone
+			}
+			if !kerrors.IsTimeoutError(err) {
+				t.Fatalf("expected timeout/cancel error, got: %v", err)
+			}
+			deadline := time.Now().Add(500 * time.Millisecond)
+			for time.Now().Before(deadline) {
+				if recycled.Load() >= 1 {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			time.Sleep(20 * time.Millisecond)
+			if got := recycled.Load(); got != 1 {
+				t.Fatalf("canceled picker recycled = %d, want 1", got)
+			}
+			if tc.withIMW && imwCalls.Load() != 1 {
+				t.Fatalf("canceled request entered instance middleware: calls = %d, want 1", imwCalls.Load())
+			}
+			if got := svr.calls.Load(); got != 1 {
+				t.Fatalf("canceled request reached server: calls = %d, want 1", got)
+			}
+		})
+	}
+}
