@@ -188,15 +188,35 @@ func (i *invocation) SetExtra(key string, value interface{}) {
 	if key == InvocationServiceInfoKey {
 		if value == nil {
 			i.svcInfo.Store(nil)
+			if !i.hasExtra.Load() {
+				return
+			}
+			i.mu.Lock()
+			if i.extra != nil {
+				delete(i.extra, key)
+			}
+			i.mu.Unlock()
 			return
 		}
-		if svc, ok := value.(*serviceinfo.ServiceInfo); ok {
+		if svc, ok := value.(*serviceinfo.ServiceInfo); ok && svc != nil {
+			if !i.hasExtra.Load() {
+				i.svcInfo.Store(svc)
+				return
+			}
+			i.mu.Lock()
+			if i.extra != nil {
+				delete(i.extra, key)
+			}
 			i.svcInfo.Store(svc)
+			i.mu.Unlock()
 			return
 		}
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if key == InvocationServiceInfoKey {
+		i.svcInfo.Store(nil)
+	}
 	if i.extra == nil {
 		i.extra = map[string]interface{}{}
 	}
@@ -208,9 +228,6 @@ func (i *invocation) Extra(key string) interface{} {
 	if key == InvocationServiceInfoKey {
 		if svc := i.svcInfo.Load(); svc != nil {
 			return svc
-		}
-		if !i.hasExtra.Load() {
-			return nil
 		}
 	}
 	if !i.hasExtra.Load() {
@@ -252,7 +269,7 @@ func (i *invocation) zero() {
 		for key := range i.extra {
 			delete(i.extra, key)
 		}
-		i.mu.Unlock()
 		i.hasExtra.Store(false)
+		i.mu.Unlock()
 	}
 }

@@ -196,6 +196,7 @@ func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in r
 	// ReadMessageBegin uses a stream reader. Check the fixed fields and
 	// method length against this frame before reading the name or sequence.
 	// PurePayload has no declared size and follows the streaming read below.
+	var peekedPrefix []byte
 	if proxyless {
 		if n := message.PayloadLen(); n > 0 && message.RPCRole() == remote.Client && message.MessageType() == remote.Reply {
 			base := thrift.Binary.MessageBeginLength("")
@@ -209,6 +210,7 @@ func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in r
 			if uint64(binary.BigEndian.Uint32(prefix[4:])) > uint64(n-base) {
 				return perrors.NewProtocolErrorWithMsg("Thrift method and sequence exceed response frame")
 			}
+			peekedPrefix = prefix
 		}
 	}
 
@@ -218,12 +220,17 @@ func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in r
 		// Peek(8) and one Next, avoiding the BufferReader pool and its three
 		// separate ByteBuffer reads. Any anomaly falls back to BufferReader
 		// below with the original error paths.
-		if prefix, err := in.Peek(8); err == nil {
+		prefix := peekedPrefix
+		var err error
+		if len(prefix) < 8 {
+			prefix, err = in.Peek(8)
+		}
+		if err == nil {
 			header := binary.BigEndian.Uint32(prefix)
 			nameLen := int(int32(binary.BigEndian.Uint32(prefix[4:])))
 			wireType := thrift.TMessageType(header & thriftMessageTypeMask)
 			if header&thriftBinaryVersionMask == thriftBinaryVersion1 && wireType != thrift.EXCEPTION &&
-				nameLen >= 0 && 12+nameLen <= payloadLen {
+				payloadLen >= 12 && nameLen >= 0 && nameLen <= payloadLen-12 {
 				env, nerr := in.Next(12 + nameLen)
 				if nerr != nil {
 					return perrors.NewProtocolErrorWithErrMsg(nerr,

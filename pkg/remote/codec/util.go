@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"unsafe"
 
 	"github.com/cloudwego/kitex/pkg/remote"
@@ -87,23 +88,23 @@ func SetOrCheckMethodNameBytes(ctx context.Context, methodName []byte, message r
 		return "", fmt.Errorf("wrong method name, expect=%s, actual=%s", callMethodName, string(methodName))
 	}
 	nameView := unsafe.String(unsafe.SliceData(methodName), len(methodName))
+	inkSetter := ink.(rpcinfo.InvocationSetter)
 	var svcInfo *serviceinfo.ServiceInfo
 	svcSearcher := remote.GetServiceSearcher(ctx)
 	svcInfo = svcSearcher.SearchService(ink.ServiceName(), nameView, false, ri.Config().PayloadCodec())
 	if svcInfo == nil {
-		return "", remote.NewTransErrorWithMsg(remote.UnknownService, fmt.Sprintf("unknown service %s, method %s", ink.ServiceName(), nameView))
+		name := string(methodName)
+		inkSetter.SetMethodName(name)
+		return "", remote.NewTransErrorWithMsg(remote.UnknownService, fmt.Sprintf("unknown service %s, method %s", ink.ServiceName(), name))
 	}
-	var methodInfo serviceinfo.MethodInfo
-	name, ok := staticMethodName(svcInfo.Methods, methodName)
-	if ok {
-		methodInfo = svcInfo.Methods[name]
-	} else {
+	name, methodInfo, ok := lookupStaticMethod(svcInfo, methodName)
+	if !ok {
 		name = string(methodName)
 		if methodInfo = svcInfo.MethodInfo(context.Background(), name); methodInfo == nil {
+			inkSetter.SetMethodName(name)
 			return "", remote.NewTransErrorWithMsg(remote.UnknownMethod, fmt.Sprintf("unknown method %s (service %s)", name, ink.ServiceName()))
 		}
 	}
-	inkSetter := ink.(rpcinfo.InvocationSetter)
 	inkSetter.SetMethodName(name)
 	inkSetter.SetPackageName(svcInfo.GetPackageName())
 	inkSetter.SetServiceName(svcInfo.ServiceName)
@@ -114,26 +115,57 @@ func SetOrCheckMethodNameBytes(ctx context.Context, methodName []byte, message r
 	return name, nil
 }
 
-// staticMethodName returns the interned method-name key from the service
-// method table when it matches the wire bytes, avoiding a per-request string
-// allocation on the normal generated-service path.
-func staticMethodName(methods map[string]serviceinfo.MethodInfo, methodName []byte) (string, bool) {
-	for name := range methods {
-		if len(name) != len(methodName) {
-			continue
-		}
-		match := true
-		for i := 0; i < len(methodName); i++ {
-			if name[i] != methodName[i] {
-				match = false
-				break
+type resolvedMethod struct {
+	name string
+	mi   serviceinfo.MethodInfo
+}
+
+var serviceMethodIndexCache sync.Map // map[*serviceinfo.ServiceInfo]map[string]resolvedMethod
+
+const staticMethodLinearScanLimit = 8
+
+// lookupStaticMethod resolves the interned method-name key and non-nil
+// MethodInfo from svcInfo.Methods without allocating a wire method string.
+func lookupStaticMethod(svcInfo *serviceinfo.ServiceInfo, methodName []byte) (string, serviceinfo.MethodInfo, bool) {
+	methods := svcInfo.Methods
+	if len(methods) == 0 {
+		return "", nil, false
+	}
+	if len(methods) <= staticMethodLinearScanLimit {
+		for name, mi := range methods {
+			if mi == nil || len(name) != len(methodName) {
+				continue
+			}
+			match := true
+			for i := 0; i < len(methodName); i++ {
+				if name[i] != methodName[i] {
+					match = false
+					break
+				}
+			}
+			if match {
+				return name, mi, true
 			}
 		}
-		if match {
-			return name, true
-		}
+		return "", nil, false
 	}
-	return "", false
+	var index map[string]resolvedMethod
+	if cached, ok := serviceMethodIndexCache.Load(svcInfo); ok {
+		index = cached.(map[string]resolvedMethod)
+	} else {
+		index = make(map[string]resolvedMethod, len(methods))
+		for name, mi := range methods {
+			if mi != nil {
+				index[name] = resolvedMethod{name: name, mi: mi}
+			}
+		}
+		actual, _ := serviceMethodIndexCache.LoadOrStore(svcInfo, index)
+		index = actual.(map[string]resolvedMethod)
+	}
+	if rm, ok := index[string(methodName)]; ok {
+		return rm.name, rm.mi, true
+	}
+	return "", nil, false
 }
 
 // SetOrCheckSeqID is used to check the sequence ID.

@@ -1991,3 +1991,35 @@ func TestUnaryLifecycleRingSkipsAttemptContextAndPreservesUnaryCallIsolation(t *
 		t.Fatalf("outer call mutated: finished=%v err=%v", outer.Finished, outer.Err)
 	}
 }
+
+func TestAttemptContextClosedOnHandedOff(t *testing.T) {
+	addr, _ := startUnaryServer(t, nil)
+	var captured *remote.AttemptContext
+	hooks := &unaryHooks{
+		prepareOnCaller: false,
+		prepare: func(ctx context.Context, call *remote.UnaryCall) error {
+			captured = call.Attempt
+			return nil
+		},
+	}
+	cli := unaryClient(t, addr, hooks)
+	parent, cancel := context.WithCancel(context.Background())
+	if _, err := cli.EchoPingPong(parent, &kt.Request{Message: "handoff"}); err != nil {
+		t.Fatalf("call failed: %v", err)
+	}
+	if captured == nil {
+		t.Fatal("expected non-nil AttemptContext on handed-off non-ring call")
+	}
+	done := captured.Done()
+	if done == parent.Done() {
+		t.Fatal("expected AttemptContext to be initialized before return")
+	}
+	cancel()
+	// If actx.Close() ran, parentStop() detached captured from parent, so
+	// canceling parent after return must not cancel captured's own channel.
+	select {
+	case <-done:
+		t.Fatal("AttemptContext was not closed on handed-off return: parent cancel closed Done()")
+	case <-time.After(20 * time.Millisecond):
+	}
+}

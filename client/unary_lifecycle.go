@@ -413,9 +413,9 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 				remote.RecycleMessage(call.Request)
 				remote.RecycleMessage(call.Response)
 				call.Recycle()
-				if actx != nil {
-					actx.Close()
-				}
+			}
+			if actx != nil {
+				actx.Close()
 			}
 		}()
 		if canInvokeRing {
