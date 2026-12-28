@@ -229,12 +229,18 @@ func newUnaryLifecycleResolveMWBuilder(lbf *lbcache.BalancerFactory) endpoint.Mi
 					}
 					var res unaryResolveResult
 					rctx, rerr := workerPool.RunTask(ctx, rem, request, nil, func(tctx context.Context, req, _ interface{}) error {
+						if tctx.Err() != nil {
+							return makeTimeoutErr(tctx, start, tm)
+						}
 						gotLB, gerr := lbf.Get(tctx, dest)
 						if gerr != nil {
 							if tctx.Err() != nil {
 								return makeTimeoutErr(tctx, start, tm)
 							}
 							return kerrors.ErrServiceDiscovery.WithCause(gerr)
+						}
+						if tctx.Err() != nil {
+							return makeTimeoutErr(tctx, start, tm)
 						}
 						p := gotLB.GetPicker()
 						gotIns := p.Next(tctx, req)
@@ -279,6 +285,9 @@ func newUnaryLifecycleResolveMWBuilder(lbf *lbcache.BalancerFactory) endpoint.Mi
 						}
 						var pickRes unaryResolveResult
 						prctx, perr := workerPool.RunTask(ctx, rem, request, nil, func(tctx context.Context, req, _ interface{}) error {
+							if tctx.Err() != nil {
+								return makeTimeoutErr(tctx, start, tm)
+							}
 							p := lb.GetPicker()
 							gotIns := p.Next(tctx, req)
 							if tctx.Err() != nil {

@@ -16,6 +16,7 @@ import (
 	"github.com/cloudwego/kitex/pkg/endpoint"
 	"github.com/cloudwego/kitex/pkg/fallback"
 	"github.com/cloudwego/kitex/pkg/kerrors"
+	"github.com/cloudwego/kitex/pkg/loadbalance"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
 	"github.com/cloudwego/kitex/pkg/rpctimeout"
 	"github.com/cloudwego/kitex/transport"
@@ -451,6 +452,166 @@ func TestUnaryLifecycleMWTimeoutNoTimeoutFastPathRecordsAttemptBegin(t *testing.
 	_, err = cli.EchoPingPong(context.Background(), &kt.Request{Message: "mw-fast-path"})
 	if !kerrors.IsTimeoutError(err) {
 		t.Fatalf("expected timeout error from default timeout after slow MW, got: %v", err)
+	}
+	if got := svr.calls.Load(); got != 0 {
+		t.Fatalf("server calls = %d, want 0", got)
+	}
+}
+
+type hookLoadbalancer struct {
+	name      string
+	getPicker func(discovery.Result) loadbalance.Picker
+}
+
+func (l *hookLoadbalancer) GetPicker(res discovery.Result) loadbalance.Picker {
+	return l.getPicker(res)
+}
+
+func (l *hookLoadbalancer) Name() string {
+	return l.name
+}
+
+type hookPicker struct {
+	next    func(ctx context.Context, req interface{}) discovery.Instance
+	recycle func()
+}
+
+func (p *hookPicker) Next(ctx context.Context, req interface{}) discovery.Instance {
+	return p.next(ctx, req)
+}
+
+func (p *hookPicker) Recycle() {
+	if p.recycle != nil {
+		p.recycle()
+	}
+}
+
+func TestUnaryLifecycleLateResolverSkipsPickerNext(t *testing.T) {
+	addr, svr := startUnaryServer(t, &unaryHooks{})
+	release := make(chan struct{})
+	resolveDone := make(chan struct{})
+	var nextCalls atomic.Int32
+	resolver := &discovery.SynthesizedResolver{
+		TargetFunc: func(ctx context.Context, target rpcinfo.EndpointInfo) string {
+			return "late-resolver-target"
+		},
+		ResolveFunc: func(ctx context.Context, desc string) (discovery.Result, error) {
+			<-release
+			close(resolveDone)
+			return discovery.Result{
+				Cacheable: true,
+				CacheKey:  "late-resolver",
+				Instances: []discovery.Instance{discovery.NewInstance("tcp", addr, 10, nil)},
+			}, nil
+		},
+		NameFunc: func() string { return "late_resolver_skips_picker" },
+	}
+	lb := &hookLoadbalancer{
+		name: "late_resolver_lb",
+		getPicker: func(res discovery.Result) loadbalance.Picker {
+			return &hookPicker{
+				next: func(ctx context.Context, req interface{}) discovery.Instance {
+					nextCalls.Add(1)
+					if len(res.Instances) == 0 {
+						return nil
+					}
+					return res.Instances[0]
+				},
+			}
+		},
+	}
+	cli, err := testservice.NewClient("late-resolver-svc",
+		client.WithResolver(resolver),
+		client.WithLoadBalancer(lb),
+		client.WithTransportProtocol(transport.TTHeaderFramed),
+		client.WithRPCTimeout(30*time.Millisecond),
+		client.WithUnaryLifecycle(&unaryHooks{prepareOnCaller: true}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &kt.Request{Message: "orig"}
+	_, err = cli.EchoPingPong(context.Background(), req)
+	if !kerrors.IsTimeoutError(err) {
+		close(release)
+		t.Fatalf("expected timeout error from blocked resolver, got: %v", err)
+	}
+	req.Message = "REUSED-AFTER-RPC"
+	close(release)
+	<-resolveDone
+	time.Sleep(20 * time.Millisecond)
+	if got := nextCalls.Load(); got != 0 {
+		t.Fatalf("Picker.Next called %d times after RPC timeout, want 0", got)
+	}
+	if got := svr.calls.Load(); got != 0 {
+		t.Fatalf("server calls = %d, want 0", got)
+	}
+}
+
+func TestUnaryLifecyclePickerEnteredBeforeTimeoutRecycles(t *testing.T) {
+	addr, svr := startUnaryServer(t, &unaryHooks{})
+	entered := make(chan struct{})
+	unblock := make(chan struct{})
+	var recycled atomic.Int32
+	resolver := &discovery.SynthesizedResolver{
+		TargetFunc: func(ctx context.Context, target rpcinfo.EndpointInfo) string {
+			return "slow-picker-target"
+		},
+		ResolveFunc: func(ctx context.Context, desc string) (discovery.Result, error) {
+			return discovery.Result{
+				Cacheable: true,
+				CacheKey:  "slow-picker",
+				Instances: []discovery.Instance{discovery.NewInstance("tcp", addr, 10, nil)},
+			}, nil
+		},
+		NameFunc: func() string { return "slow_picker_resolver" },
+	}
+	lb := &hookLoadbalancer{
+		name: "slow_picker_lb",
+		getPicker: func(res discovery.Result) loadbalance.Picker {
+			return &hookPicker{
+				next: func(ctx context.Context, req interface{}) discovery.Instance {
+					close(entered)
+					<-unblock
+					return res.Instances[0]
+				},
+				recycle: func() {
+					recycled.Add(1)
+				},
+			}
+		},
+	}
+	cli, err := testservice.NewClient("slow-picker-svc",
+		client.WithResolver(resolver),
+		client.WithLoadBalancer(lb),
+		client.WithTransportProtocol(transport.TTHeaderFramed),
+		client.WithRPCTimeout(25*time.Millisecond),
+		client.WithUnaryLifecycle(&unaryHooks{prepareOnCaller: true}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = cli.EchoPingPong(context.Background(), &kt.Request{Message: "slow-picker"})
+	if !kerrors.IsTimeoutError(err) {
+		close(unblock)
+		t.Fatalf("expected timeout error from slow picker, got: %v", err)
+	}
+	select {
+	case <-entered:
+	default:
+		close(unblock)
+		t.Fatal("expected picker.Next to have been entered before timeout")
+	}
+	close(unblock)
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if recycled.Load() == 1 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := recycled.Load(); got != 1 {
+		t.Fatalf("picker recycled = %d, want 1", got)
 	}
 	if got := svr.calls.Load(); got != 0 {
 		t.Fatalf("server calls = %d, want 0", got)
