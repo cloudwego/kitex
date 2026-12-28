@@ -96,7 +96,7 @@ func (ch *clientTTHeaderHandler) ReadMeta(ctx context.Context, msg remote.Messag
 		if err != nil {
 			return ctx, err
 		}
-		if setter, ok := ri.Invocation().(rpcinfo.InvocationSetter); ok && bizErr != nil {
+		if setter := rpcinfo.AsInvocationSetter(ri.Invocation()); setter != nil && bizErr != nil {
 			setter.SetBizStatusErr(bizErr)
 		}
 		if val, ok := strInfo[transmeta.HeaderConnectionReadyToReset]; ok {
@@ -120,7 +120,7 @@ func (ch *clientTTHeaderHandler) ReadMeta(ctx context.Context, msg remote.Messag
 		if err != nil {
 			return ctx, err
 		}
-		if setter, ok := ri.Invocation().(rpcinfo.InvocationSetter); ok && bizErr != nil {
+		if setter := rpcinfo.AsInvocationSetter(ri.Invocation()); setter != nil && bizErr != nil {
 			setter.SetBizStatusErr(bizErr)
 		}
 	}
@@ -195,11 +195,15 @@ func (sh *serverTTHeaderHandler) ReadMeta(ctx context.Context, msg remote.Messag
 
 	ci := rpcinfo.AsMutableEndpointInfo(ri.From())
 	if ci != nil {
-		if v := headers.Int(transmeta.FromService); v != "" {
-			ci.SetServiceName(v)
+		if v, ok := headers.IntValueBorrowed(transmeta.FromService); ok && v != "" && ri.From().ServiceName() != v {
+			if owned, ok := headers.IntValue(transmeta.FromService); ok {
+				ci.SetServiceName(owned)
+			}
 		}
-		if v := headers.Int(transmeta.FromMethod); v != "" {
-			ci.SetMethod(v)
+		if v, ok := headers.IntValueBorrowed(transmeta.FromMethod); ok && v != "" && ri.From().Method() != v {
+			if owned, ok := headers.IntValue(transmeta.FromMethod); ok {
+				ci.SetMethod(owned)
+			}
 		}
 	}
 

@@ -57,6 +57,9 @@ type headerBlock struct {
 	// idlServiceEntry caches the entry index + 1 for the "isn" header.
 	// Zero means unknown; the native fused path publishes it directly.
 	idlServiceEntry uint16
+	// idlServiceKnown is true after a full Go scan confirmed "isn" is absent
+	// (when idlServiceEntry == 0) or present (when idlServiceEntry != 0).
+	idlServiceKnown bool
 	// native marks data as a native governance block owned by the ingress
 	// connection slot. Such a block must never be zeroed, pinned or grown in
 	// place; ensure() copies it into Go storage before the first append.
@@ -72,6 +75,7 @@ func (b *headerBlock) recycle() {
 		b.data, b.dataEnd, b.count, b.used, b.grown, b.external, b.shortKeysKnown = nil, 0, 0, false, false, false, false
 		b.metaMask, b.metaMaskExt, b.metaMaskValid, b.metaMaskExtValid, b.metaMaskCount = 0, [3]uint64{}, false, false, 0
 		b.idlServiceEntry = 0
+		b.idlServiceKnown = false
 		b.externalGrow = nil
 		return
 	}
@@ -107,6 +111,7 @@ func (b *headerBlock) reset() {
 	b.metaMaskExtValid = false
 	b.metaMaskCount = 0
 	b.idlServiceEntry = 0
+	b.idlServiceKnown = false
 	b.externalGrow = nil
 	if b.external {
 		b.data, b.dataEnd, b.count, b.used, b.grown, b.external = nil, 0, 0, false, false, false
@@ -302,6 +307,10 @@ func (b *headerBlock) append(kind, id uint16, op uint32, key, value string, slot
 		b.dataEnd += copy(b.data[valueAt:], value)
 	}
 	b.count++
+	if key == idlServiceHeaderKey {
+		b.idlServiceEntry = 0
+		b.idlServiceKnown = false
+	}
 	if b.count > 256 {
 		b.metaMaskValid = false
 		b.metaMaskExtValid = false
@@ -516,6 +525,10 @@ func (a HeaderAccess) BindArenaResponseBlock(buf []byte) bool {
 	s.block.externalGrow = nil
 	s.block.shortKeysKnown = false
 	s.block.shortKeys = 0
+	s.block.idlServiceEntry = 0
+	s.block.idlServiceKnown = false
+	s.block.metaMaskValid = false
+	s.block.metaMaskExtValid = false
 	s.intBatch = false
 	s.intBatchFailed = false
 	s.strIndex = nil
@@ -539,6 +552,10 @@ func (a HeaderAccess) DetachArenaBlock() {
 		s.block.external = false
 		s.block.externalGrow = nil
 		s.block.shortKeysKnown = false
+		s.block.idlServiceEntry = 0
+		s.block.idlServiceKnown = false
+		s.block.metaMaskValid = false
+		s.block.metaMaskExtValid = false
 		s.strIndex = nil
 	}
 }

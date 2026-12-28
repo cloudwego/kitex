@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/cloudwego/kitex/pkg/remote"
@@ -49,7 +50,7 @@ func SetOrCheckMethodName(ctx context.Context, methodName string, message remote
 		// for the server side callMethodName ! = methodName is normal
 		return fmt.Errorf("wrong method name, expect=%s, actual=%s", callMethodName, methodName)
 	}
-	inkSetter := ink.(rpcinfo.InvocationSetter)
+	inkSetter := rpcinfo.AsInvocationSetter(ink)
 	inkSetter.SetMethodName(methodName)
 	var svcInfo *serviceinfo.ServiceInfo
 	var methodInfo serviceinfo.MethodInfo
@@ -88,7 +89,7 @@ func SetOrCheckMethodNameBytes(ctx context.Context, methodName []byte, message r
 		return "", fmt.Errorf("wrong method name, expect=%s, actual=%s", callMethodName, string(methodName))
 	}
 	nameView := unsafe.String(unsafe.SliceData(methodName), len(methodName))
-	inkSetter := ink.(rpcinfo.InvocationSetter)
+	inkSetter := rpcinfo.AsInvocationSetter(ink)
 	var svcInfo *serviceinfo.ServiceInfo
 	svcSearcher := remote.GetServiceSearcher(ctx)
 	svcInfo = svcSearcher.SearchService(ink.ServiceName(), nameView, false, ri.Config().PayloadCodec())
@@ -120,9 +121,43 @@ type resolvedMethod struct {
 	mi   serviceinfo.MethodInfo
 }
 
-var serviceMethodIndexCache sync.Map // map[*serviceinfo.ServiceInfo]map[string]resolvedMethod
+type serviceMethodCache struct {
+	svcInfo *serviceinfo.ServiceInfo
+	count   int
+	list    []resolvedMethod
+	index   map[string]resolvedMethod
+}
+
+var (
+	serviceMethodIndexCache sync.Map // *serviceinfo.ServiceInfo -> *serviceMethodCache
+	serviceMethodRecent     atomic.Pointer[serviceMethodCache]
+)
 
 const staticMethodLinearScanLimit = 8
+
+func buildServiceMethodCache(svcInfo *serviceinfo.ServiceInfo) *serviceMethodCache {
+	methods := svcInfo.Methods
+	c := &serviceMethodCache{
+		svcInfo: svcInfo,
+		count:   len(methods),
+	}
+	if len(methods) <= staticMethodLinearScanLimit {
+		c.list = make([]resolvedMethod, 0, len(methods))
+		for name, mi := range methods {
+			if mi != nil {
+				c.list = append(c.list, resolvedMethod{name: name, mi: mi})
+			}
+		}
+		return c
+	}
+	c.index = make(map[string]resolvedMethod, len(methods))
+	for name, mi := range methods {
+		if mi != nil {
+			c.index[name] = resolvedMethod{name: name, mi: mi}
+		}
+	}
+	return c
+}
 
 // lookupStaticMethod resolves the interned method-name key and non-nil
 // MethodInfo from svcInfo.Methods without allocating a wire method string.
@@ -131,38 +166,29 @@ func lookupStaticMethod(svcInfo *serviceinfo.ServiceInfo, methodName []byte) (st
 	if len(methods) == 0 {
 		return "", nil, false
 	}
-	if len(methods) <= staticMethodLinearScanLimit {
-		for name, mi := range methods {
-			if mi == nil || len(name) != len(methodName) {
-				continue
+	cache := serviceMethodRecent.Load()
+	if cache == nil || cache.svcInfo != svcInfo || cache.count != len(methods) {
+		if v, ok := serviceMethodIndexCache.Load(svcInfo); ok {
+			if c := v.(*serviceMethodCache); c.count == len(methods) {
+				cache = c
 			}
-			match := true
-			for i := 0; i < len(methodName); i++ {
-				if name[i] != methodName[i] {
-					match = false
-					break
-				}
-			}
-			if match {
-				return name, mi, true
+		}
+		if cache == nil || cache.svcInfo != svcInfo || cache.count != len(methods) {
+			cache = buildServiceMethodCache(svcInfo)
+			serviceMethodIndexCache.Store(svcInfo, cache)
+		}
+		serviceMethodRecent.Store(cache)
+	}
+	if cache.index == nil {
+		for i := range cache.list {
+			name := cache.list[i].name
+			if len(name) == len(methodName) && string(methodName) == name {
+				return name, cache.list[i].mi, true
 			}
 		}
 		return "", nil, false
 	}
-	var index map[string]resolvedMethod
-	if cached, ok := serviceMethodIndexCache.Load(svcInfo); ok {
-		index = cached.(map[string]resolvedMethod)
-	} else {
-		index = make(map[string]resolvedMethod, len(methods))
-		for name, mi := range methods {
-			if mi != nil {
-				index[name] = resolvedMethod{name: name, mi: mi}
-			}
-		}
-		actual, _ := serviceMethodIndexCache.LoadOrStore(svcInfo, index)
-		index = actual.(map[string]resolvedMethod)
-	}
-	if rm, ok := index[string(methodName)]; ok {
+	if rm, ok := cache.index[string(methodName)]; ok {
 		return rm.name, rm.mi, true
 	}
 	return "", nil, false

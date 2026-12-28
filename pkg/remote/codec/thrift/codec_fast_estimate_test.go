@@ -54,6 +54,7 @@ func (m *sizeFastMsg) FastRead([]byte) (int, error) { return 0, nil }
 // the direct response path relies on to discard an oversized reservation. The
 // scratch path always mallocs the exact used size, so its ack is a no-op.
 type ackWriter struct {
+	remote.ByteBuffer
 	buf []byte
 	wl  int
 }
@@ -112,7 +113,7 @@ func (w *ackWriter) WriteDirect(buf []byte, remainCap int) error {
 	return nil
 }
 
-func (w *ackWriter) Bytes() []byte { return w.buf[:w.wl] }
+func (w *ackWriter) rawBytes() []byte { return w.buf[:w.wl] }
 
 func (w *ackWriter) FastMarshalDirectSafe() {}
 
@@ -122,7 +123,10 @@ var (
 )
 
 // unmarkedWriter implements NocopyWrite without opting into the direct path.
-type unmarkedWriter struct{ w *ackWriter }
+type unmarkedWriter struct {
+	remote.ByteBuffer
+	w *ackWriter
+}
 
 func (w *unmarkedWriter) Malloc(n int) ([]byte, error) { return w.w.Malloc(n) }
 func (w *unmarkedWriter) WriteBinary(bs []byte) (int, error) {
@@ -143,12 +147,12 @@ func marshalFastMsg(t *testing.T, msg thrift.FastCodec) []byte {
 	if err := fastMarshal(w, "size", remote.Reply, 7, msg, true); err != nil {
 		t.Fatalf("fastMarshal: %v", err)
 	}
-	return append([]byte(nil), w.Bytes()...)
+	return append([]byte(nil), w.rawBytes()...)
 }
 
 func resetFastMarshalHints() {
 	fastMarshalHints = sync.Map{}
-	fastMarshalRecent.Store(nil)
+	fastMarshalTable.Store(nil)
 	atomic.StoreInt64(&fastMarshalHits, 0)
 	atomic.StoreInt64(&fastMarshalFallbacks, 0)
 	atomic.StoreInt64(&fastMarshalRetries, 0)
@@ -230,7 +234,7 @@ func marshalFastMsgErr(msg thrift.FastCodec) ([]byte, error) {
 	if err := fastMarshal(w, "size", remote.Reply, 7, msg, true); err != nil {
 		return nil, err
 	}
-	return append([]byte(nil), w.Bytes()...), nil
+	return append([]byte(nil), w.rawBytes()...), nil
 }
 
 // TestFastMarshalDirectRecoversAfterLarge covers the P2 regression: a
@@ -316,7 +320,7 @@ func TestFastMarshalDirectRequiresVerifiedWriter(t *testing.T) {
 		if err := fastMarshal(w, "size", remote.Reply, 7, msg, true); err != nil {
 			t.Fatalf("fastMarshal: %v", err)
 		}
-		return append([]byte(nil), w.w.Bytes()...)
+		return append([]byte(nil), w.w.rawBytes()...)
 	}
 	first := encode()
 	second := encode()
@@ -432,7 +436,7 @@ func TestFastMarshalDirectCapWriterZeroPanicBimodal(t *testing.T) {
 		if err := fastMarshal(w, "size", remote.Reply, 7, msg, true); err != nil {
 			t.Fatalf("iteration %d: fastMarshal: %v", i, err)
 		}
-		got := append([]byte(nil), w.Bytes()...)
+		got := append([]byte(nil), w.rawBytes()...)
 		want := exactFastMarshal(t, msg)
 		if !bytes.Equal(got, want) {
 			t.Fatalf("iteration %d: output differs: got %d bytes, want %d bytes", i, len(got), len(want))
@@ -475,7 +479,7 @@ func TestFastMarshalDirectCapWriterLargeDecaysToFreeCap(t *testing.T) {
 		if err := fastMarshal(w, "size", remote.Reply, 7, msg, true); err != nil {
 			t.Fatalf("fastMarshal: %v", err)
 		}
-		got := append([]byte(nil), w.Bytes()...)
+		got := append([]byte(nil), w.rawBytes()...)
 		if want := exactFastMarshal(t, msg); !bytes.Equal(got, want) {
 			t.Fatalf("output differs: got %d bytes, want %d bytes", len(got), len(want))
 		}
@@ -525,7 +529,7 @@ func TestFastMarshalDirectCapWriterNearBlockNoSpill(t *testing.T) {
 		if err := fastMarshal(w, "size", remote.Reply, 7, msg, true); err != nil {
 			t.Fatalf("fastMarshal: %v", err)
 		}
-		got := append([]byte(nil), w.Bytes()...)
+		got := append([]byte(nil), w.rawBytes()...)
 		if want := exactFastMarshal(t, msg); !bytes.Equal(got, want) {
 			t.Fatalf("output differs for payload %d: got %d bytes, want %d bytes", msg.BLength(), len(got), len(want))
 		}
@@ -600,7 +604,7 @@ func TestFastMarshalDirectBimodalRetryBackoff(t *testing.T) {
 		if err := fastMarshal(w, "size", remote.Reply, 7, msg, true); err != nil {
 			t.Fatalf("fastMarshal: %v", err)
 		}
-		got := append([]byte(nil), w.Bytes()...)
+		got := append([]byte(nil), w.rawBytes()...)
 		if want := exactFastMarshal(t, msg); !bytes.Equal(got, want) {
 			t.Fatalf("output differs for payload %d: got %d bytes, want %d bytes", msg.BLength(), len(got), len(want))
 		}
@@ -641,7 +645,7 @@ func TestFastMarshalDirectCapWriterOversizeAnd2MiBNoThrash(t *testing.T) {
 		if err := fastMarshal(w, "size", remote.Reply, 7, msg, true); err != nil {
 			t.Fatalf("fastMarshal: %v", err)
 		}
-		got := append([]byte(nil), w.Bytes()...)
+		got := append([]byte(nil), w.rawBytes()...)
 		if want := exactFastMarshal(t, msg); !bytes.Equal(got, want) {
 			t.Fatalf("output differs for payload %d: got %d bytes, want %d bytes", msg.BLength(), len(got), len(want))
 		}
@@ -696,10 +700,7 @@ func TestFastMarshalDirectDecayDoesNotClobberConcurrentGrow(t *testing.T) {
 }
 
 type fastMarshalTestWriter interface {
-	Malloc(n int) ([]byte, error)
-	WriteBinary(bs []byte) (int, error)
-	WrittenLen() int
-	Flush() error
+	remote.ByteBuffer
 }
 
 func BenchmarkFastMarshalDirectBimodal(b *testing.B) {

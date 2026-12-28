@@ -48,6 +48,7 @@ type DuplexBoundHandler interface {
 // TransPipeline contains TransHandlers.
 type TransPipeline struct {
 	netHdlr TransHandler
+	svrHdlr ServerTransHandler
 
 	inboundHdrls            []InboundHandler
 	outboundHdrls           []OutboundHandler
@@ -67,6 +68,9 @@ func newTransPipeline() *TransPipeline {
 func NewTransPipeline(netHdlr TransHandler) *TransPipeline {
 	transPl := newTransPipeline()
 	transPl.netHdlr = netHdlr
+	if svrHdlr, ok := netHdlr.(ServerTransHandler); ok {
+		transPl.svrHdlr = svrHdlr
+	}
 	netHdlr.SetPipeline(transPl)
 	return transPl
 }
@@ -109,8 +113,8 @@ func (p *TransPipeline) OnActive(ctx context.Context, conn net.Conn) (context.Co
 			return ctx, err
 		}
 	}
-	if netHdlr, ok := p.netHdlr.(ServerTransHandler); ok {
-		return netHdlr.OnActive(ctx, conn)
+	if p.svrHdlr != nil {
+		return p.svrHdlr.OnActive(ctx, conn)
 	}
 	return ctx, nil
 }
@@ -132,8 +136,8 @@ func (p *TransPipeline) OnRead(ctx context.Context, conn net.Conn) error {
 			return err
 		}
 	}
-	if netHdlr, ok := p.netHdlr.(ServerTransHandler); ok {
-		return netHdlr.OnRead(ctx, conn)
+	if p.svrHdlr != nil {
+		return p.svrHdlr.OnRead(ctx, conn)
 	}
 	return nil
 }

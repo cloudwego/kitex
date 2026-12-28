@@ -50,10 +50,11 @@ var (
 	// payload length (without the message begin). It is only a hint: an
 	// underestimate triggers a retry with a larger buffer, never a short write.
 	fastMarshalHints sync.Map // reflect.Type -> *fastMarshalEntry
-	// fastMarshalRecent is a single-slot cache in front of the sync.Map. The
-	// steady state repeats one response type, so this removes two map lookups
-	// per request.
-	fastMarshalRecent atomic.Pointer[fastMarshalEntry]
+	// fastMarshalTable is a bounded (<=256 entries) copy-on-write snapshot in
+	// front of fastMarshalHints so multi-method servers perform zero atomic
+	// stores in steady state.
+	fastMarshalTable atomic.Pointer[fastMarshalSnapshot]
+	fastMarshalCOWMu sync.Mutex
 	// counters for tests and diagnostics
 	fastMarshalHits      int64
 	fastMarshalFallbacks int64
@@ -135,31 +136,67 @@ func newFastMarshalEntry(key reflect.Type) *fastMarshalEntry {
 	}
 }
 
+const fastMarshalTableMax = 256
+
+type fastMarshalSnapshot struct {
+	byType map[reflect.Type]*fastMarshalEntry
+}
+
 func fastMarshalHint(key reflect.Type) (*fastMarshalEntry, int, bool) {
-	if e := fastMarshalRecent.Load(); e != nil && e.typ == key {
-		return e, int(atomic.LoadInt64(&e.value)), true
+	if snap := fastMarshalTable.Load(); snap != nil {
+		if e := snap.byType[key]; e != nil {
+			return e, int(atomic.LoadInt64(&e.value)), true
+		}
 	}
 	if v, ok := fastMarshalHints.Load(key); ok {
 		e := v.(*fastMarshalEntry)
-		fastMarshalRecent.Store(e)
+		publishFastMarshalCOW(key, e)
 		return e, int(atomic.LoadInt64(&e.value)), true
 	}
 	return nil, 0, false
 }
 
 func loadOrCreateFastMarshalEntry(key reflect.Type) *fastMarshalEntry {
-	if e := fastMarshalRecent.Load(); e != nil && e.typ == key {
-		return e
+	if snap := fastMarshalTable.Load(); snap != nil {
+		if e := snap.byType[key]; e != nil {
+			return e
+		}
 	}
 	if v, ok := fastMarshalHints.Load(key); ok {
 		e := v.(*fastMarshalEntry)
-		fastMarshalRecent.Store(e)
+		publishFastMarshalCOW(key, e)
 		return e
 	}
 	v, _ := fastMarshalHints.LoadOrStore(key, newFastMarshalEntry(key))
 	e := v.(*fastMarshalEntry)
-	fastMarshalRecent.Store(e)
+	publishFastMarshalCOW(key, e)
 	return e
+}
+
+func publishFastMarshalCOW(key reflect.Type, e *fastMarshalEntry) {
+	if old := fastMarshalTable.Load(); old != nil && len(old.byType) >= fastMarshalTableMax {
+		return
+	}
+	fastMarshalCOWMu.Lock()
+	defer fastMarshalCOWMu.Unlock()
+	old := fastMarshalTable.Load()
+	if old != nil {
+		if old.byType[key] != nil || len(old.byType) >= fastMarshalTableMax {
+			return
+		}
+	}
+	capHint := 1
+	if old != nil {
+		capHint = len(old.byType) + 1
+	}
+	next := make(map[reflect.Type]*fastMarshalEntry, capHint)
+	if old != nil {
+		for k, v := range old.byType {
+			next[k] = v
+		}
+	}
+	next[key] = e
+	fastMarshalTable.Store(&fastMarshalSnapshot{byType: next})
 }
 
 // noteFastMarshalHit smoothly halves an oversized hint after an adaptive run
@@ -215,7 +252,6 @@ func noteFastMarshalHit(e *fastMarshalEntry, hint, usable, written, freePayload 
 	// fresher concurrent growFastMarshalHint above hint.
 	if hint > next && atomic.CompareAndSwapInt64(&e.value, int64(hint), int64(next)) {
 		atomic.StoreInt32(&e.decayedSinceGrow, 1)
-		fastMarshalRecent.Store(e)
 	}
 }
 
@@ -272,17 +308,31 @@ func storeFastMarshalHint(key reflect.Type, payloadLen int) {
 	growFastMarshalHint(e, payloadLen)
 }
 
+type fastDirectCapWriter interface {
+	remote.NocopyWrite
+	remote.FastMarshalDirectWriter
+	DirectFreeCap() int
+}
+
 // fastMarshalDirect encodes into the output writer's unpublished reservation
 // instead of a scratch buffer. When the writer implements DirectFreeCap() int
 // (fastMarshalDirectCapWriter), it borrows at least the writer's zero-cost free
 // capacity (capped by fastMarshalMaxEstimate), avoiding allocation and bounds
 // panics for all payloads that fit in the existing block (including cold start).
-func fastMarshalDirect(out bufiox.Writer, nw remote.NocopyWrite, key reflect.Type,
+func fastMarshalDirect(out remote.ByteBuffer, nw remote.NocopyWrite, cw fastMarshalDirectCapWriter, key reflect.Type,
 	methodName string, msgType remote.MessageType, seqID int32, msg thrift.FastCodec, beginLen int,
 ) (error, bool) {
 	freePayload := 0
-	if cw, ok := out.(fastMarshalDirectCapWriter); ok {
+	if cw != nil {
 		freeCap := cw.DirectFreeCap()
+		if freeCap > beginLen {
+			freePayload = freeCap - beginLen
+			if freePayload > fastMarshalMaxEstimate {
+				freePayload = fastMarshalMaxEstimate
+			}
+		}
+	} else if capW, ok := out.(fastMarshalDirectCapWriter); ok {
+		freeCap := capW.DirectFreeCap()
 		if freeCap > beginLen {
 			freePayload = freeCap - beginLen
 			if freePayload > fastMarshalMaxEstimate {
@@ -386,12 +436,23 @@ func fastMarshalDirect(out bufiox.Writer, nw remote.NocopyWrite, key reflect.Typ
 }
 
 // encodeFastThrift encode with the FastCodec way
-func fastMarshal(out bufiox.Writer, methodName string, msgType remote.MessageType, seqID int32, msg thrift.FastCodec, allowDirect bool) error {
-	nw, _ := out.(remote.NocopyWrite)
+func fastMarshal(out remote.ByteBuffer, methodName string, msgType remote.MessageType, seqID int32, msg thrift.FastCodec, allowDirect bool) error {
+	var nw remote.NocopyWrite
+	var cw fastMarshalDirectCapWriter
 	direct := false
-	if allowDirect && nw != nil {
-		_, directSafe := out.(remote.FastMarshalDirectWriter)
-		direct = nw != nil && directSafe && fastMarshalDirectOn()
+	if allowDirect && msgType != remote.Call {
+		if dcw, ok := out.(fastDirectCapWriter); ok {
+			cw = dcw
+			nw = dcw
+			direct = fastMarshalDirectOn()
+		}
+	}
+	if nw == nil {
+		nw, _ = out.(remote.NocopyWrite)
+		if allowDirect && nw != nil {
+			_, directSafe := out.(remote.FastMarshalDirectWriter)
+			direct = directSafe && fastMarshalDirectOn()
+		}
 	}
 	// nocopy write is a special implementation of linked buffer, only bytebuffer implement NocopyWrite do FastWrite
 	msgBeginLen := thrift.Binary.MessageBeginLength(methodName)
@@ -400,7 +461,7 @@ func fastMarshal(out bufiox.Writer, methodName string, msgType remote.MessageTyp
 	// default for verified writers; KITEX_FAST_MARSHAL_DIRECT=0 selects the
 	// exact BLength path.
 	if direct {
-		if err, done := fastMarshalDirect(out, nw, reflect.TypeOf(msg), methodName, msgType, seqID, msg, msgBeginLen); done {
+		if err, done := fastMarshalDirect(out, nw, cw, reflect.TypeOf(msg), methodName, msgType, seqID, msg, msgBeginLen); done {
 			return err
 		}
 	}
@@ -431,7 +492,10 @@ func fastMarshal(out bufiox.Writer, methodName string, msgType remote.MessageTyp
 }
 
 func fastUnmarshal(trans bufiox.Reader, data interface{}, dataLen int, checkSize bool) error {
-	msg := data.(thrift.FastCodec)
+	return fastUnmarshalCodec(trans, data.(thrift.FastCodec), dataLen, checkSize)
+}
+
+func fastUnmarshalCodec(trans bufiox.Reader, msg thrift.FastCodec, dataLen int, checkSize bool) error {
 	if dataLen > 0 {
 		buf, err := trans.Next(dataLen)
 		if err != nil {

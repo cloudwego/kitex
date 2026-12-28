@@ -436,3 +436,36 @@ func TestDefaultSvrTransHandlerNilStats(t *testing.T) {
 	_, err = handler.Read(ctx, &mocks.Conn{}, msg)
 	test.Assert(t, err == nil, err)
 }
+
+func TestDefaultSvrTransHandlerUncomparableConn(t *testing.T) {
+	ri := rpcinfo.NewRPCInfo(
+		rpcinfo.EmptyEndpointInfo(),
+		rpcinfo.FromBasicInfo(&rpcinfo.EndpointBasicInfo{Method: mocks.MockMethod}),
+		rpcinfo.NewInvocation("", mocks.MockMethod),
+		rpcinfo.NewRPCConfig(),
+		rpcinfo.NewRPCStats(),
+	)
+	opt := &remote.ServerOption{
+		InitOrResetRPCInfoFunc: func(rpcinfo.RPCInfo, net.Addr) rpcinfo.RPCInfo { return ri },
+		SvcSearcher:            svcSearcher,
+		Codec: &MockCodec{
+			EncodeFunc: func(context.Context, remote.Message, remote.ByteBuffer) error { return nil },
+			DecodeFunc: func(context.Context, remote.Message, remote.ByteBuffer) error { return nil },
+		},
+	}
+	ext := &MockExtension{
+		NewReadByteBufferFunc:  func(context.Context, net.Conn, remote.Message) remote.ByteBuffer { return remote.NewReaderWriterBuffer(64) },
+		NewWriteByteBufferFunc: func(context.Context, net.Conn, remote.Message) remote.ByteBuffer { return remote.NewReaderWriterBuffer(64) },
+		SetReadTimeoutFunc:     func(context.Context, net.Conn, rpcinfo.RPCConfig, remote.RPCRole) {},
+	}
+	handler, err := NewDefaultSvrTransHandler(opt, ext)
+	test.Assert(t, err == nil, err)
+
+	valConn := mocks.Conn{}
+	ctx, err := handler.OnActive(context.Background(), valConn)
+	test.Assert(t, err == nil, err)
+	sth := handler.(*svrTransHandler)
+	_, gotRI := sth.newCtxWithRPCInfo(ctx, valConn)
+	test.Assert(t, gotRI == ri)
+	handler.OnInactive(ctx, valConn)
+}

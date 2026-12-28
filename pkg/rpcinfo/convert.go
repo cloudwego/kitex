@@ -23,7 +23,21 @@ type Taggable interface {
 
 // AsTaggable converts an object into a Taggable. Returns nil if impossible.
 func AsTaggable(i interface{}) Taggable {
+	if v, ok := i.(*endpointInfo); ok {
+		return v
+	}
 	if v, ok := i.(Taggable); ok {
+		return v
+	}
+	return nil
+}
+
+// AsInvocationSetter converts an Invocation into an InvocationSetter. Returns nil if impossible.
+func AsInvocationSetter(inv Invocation) InvocationSetter {
+	if v, ok := inv.(*invocation); ok {
+		return v
+	}
+	if v, ok := inv.(InvocationSetter); ok {
 		return v
 	}
 	return nil

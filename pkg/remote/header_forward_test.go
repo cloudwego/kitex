@@ -60,6 +60,42 @@ func TestSharedFieldsForwardSnapshot(t *testing.T) {
 	}
 }
 
+func TestAppendForwardSnapshotTombstoneAndReviveWithMetaMask(t *testing.T) {
+	_, snap := metainfo.SnapshotForward(metainfo.WithPersistentValue(context.Background(), "key-031", "v-new"))
+	if snap == nil {
+		t.Fatal("nil snapshot")
+	}
+	const key = "RPC_PERSIST_key-031"
+	// Case A: delete -> ReadServerMetaInfo (builds metaMask) -> AppendForwardSnapshot must still detect tombstone.
+	ti := newTransInfo().(*transInfo)
+	h := enableShared(ti, false)
+	h.SetString(key, "v1")
+	h.DeleteString(key)
+	if _, ok := h.ReadServerMetaInfo(context.Background()); ok {
+		t.Fatal("ReadServerMetaInfo returned ok for deleted-only entry")
+	}
+	if !ti.shared.block.metaMaskValid {
+		t.Fatal("expected metaMaskValid=true after ReadServerMetaInfo scanned tombstone")
+	}
+	before := bytes.Clone(ti.shared.block.data)
+	if h.AppendForwardSnapshot(snap) || !bytes.Equal(before, ti.shared.block.data) {
+		t.Fatal("tombstone conflict bypassed after metaMask built")
+	}
+	// Case B: revive tombstone in place -> ReadServerMetaInfo must see revived value and AppendForwardSnapshot must fail.
+	h.SetString(key, "v2")
+	ctx2, ok := h.ReadServerMetaInfo(context.Background())
+	if !ok {
+		t.Fatal("ReadServerMetaInfo failed after revive")
+	}
+	if got, exists := metainfo.GetPersistentValue(ctx2, "key-031"); !exists || got != "v2" {
+		t.Fatalf("revived metainfo got=(%q,%v), want=(v2,true)", got, exists)
+	}
+	before = bytes.Clone(ti.shared.block.data)
+	if h.AppendForwardSnapshot(snap) || !bytes.Equal(before, ti.shared.block.data) {
+		t.Fatal("revived key conflict bypassed")
+	}
+}
+
 func BenchmarkSharedForwardSnapshot(b *testing.B) {
 	for _, fixed := range []bool{false, true} {
 		for _, n := range []int{4, 24} {

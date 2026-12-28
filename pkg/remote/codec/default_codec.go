@@ -186,7 +186,7 @@ func (c *defaultCodec) EncodeMetaAndPayload(ctx context.Context, message remote.
 // Encode implements the remote.Codec interface, it does complete message encode include header and payload.
 func (c *defaultCodec) Encode(ctx context.Context, message remote.Message, out remote.ByteBuffer) (err error) {
 	if remote.IsProxylessMessage(message) {
-		if call := remote.UnaryCallFromContext(ctx); call != nil {
+		if call := remote.UnaryCallForMessage(ctx, message); call != nil {
 			if err := c.PrepareUnaryWire(ctx, message, call); err != nil {
 				return err
 			}
@@ -201,7 +201,7 @@ func (c *defaultCodec) DecodeMeta(ctx context.Context, message remote.Message, i
 	proxyless := remote.IsProxylessMessage(message)
 	var call *remote.UnaryCall
 	if proxyless {
-		call = remote.UnaryCallFromContext(ctx)
+		call = remote.UnaryCallForMessage(ctx, message)
 	}
 	// A fused RX+BEGIN transport already parsed the TTHeader key/value
 	// section into a governed native block. Bind that block and advance to
@@ -380,7 +380,7 @@ func (c *defaultCodec) DecodeMeta(ctx context.Context, message remote.Message, i
 func (c *defaultCodec) DecodePayload(ctx context.Context, message remote.Message, in remote.ByteBuffer) error {
 	proxyless := remote.IsProxylessMessage(message)
 	if proxyless {
-		if call := remote.UnaryCallFromContext(ctx); call != nil {
+		if call := remote.UnaryCallForMessage(ctx, message); call != nil {
 			tp := message.RPCInfo().Config().TransportProtocol()
 			if message.RPCRole() == remote.Client && call.DeclaredProtocol != 0 {
 				// The adapter may have changed the effective egress protocol (for

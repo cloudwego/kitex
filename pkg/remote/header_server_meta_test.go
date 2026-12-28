@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/bytedance/gopkg/cloud/metainfo"
@@ -254,5 +255,55 @@ func BenchmarkReadServerMetaInfo_80Headers(b *testing.B) {
 			b.Fatal("ReadServerMetaInfo failed")
 		}
 		benchServerMetaSink = ctx
+	}
+}
+
+func TestReadServerMetaInfoLargeDoesNotPinOwnedArena(t *testing.T) {
+	large := map[string]string{
+		"RPC_PERSIST_big": strings.Repeat("a", 9000),
+		"isn":             "svc.large",
+	}
+	ti, h := decodeMetaWire(t, large)
+	if _, ok := h.ReadServerMetaInfo(context.Background()); !ok {
+		t.Fatal("ReadServerMetaInfo failed")
+	}
+	ti.shared.reset()
+	if ti.shared.ownedArena != nil {
+		t.Fatalf("ownedArena retained after large ReadServerMetaInfo reset: cap=%d", cap(ti.shared.ownedArena))
+	}
+}
+
+func TestRebindClearsIDLServiceKnown(t *testing.T) {
+	ti, h := decodeMetaWire(t, map[string]string{"other": "1"})
+	// Clear shortKeysKnown so the lookup scans the block and caches idlServiceKnown.
+	ti.shared.block.shortKeysKnown = false
+	if got, _ := h.StringValue("isn"); got != "" {
+		t.Fatalf("expected empty isn, got %q", got)
+	}
+	if !ti.shared.block.idlServiceKnown {
+		t.Fatal("expected idlServiceKnown=true after missing lookup")
+	}
+	// Build a second native block that contains "isn" and rebind without reset().
+	ti2, _ := decodeMetaWire(t, map[string]string{"isn": "svc.rebound"})
+	native2 := append([]byte(nil), ti2.shared.block.data...)
+	if !ti.shared.bindNative(native2, len(native2), ti2.shared.block.shortKeys, 0, [3]uint64{}, false, false, -1, false) {
+		t.Fatal("bindNative failed")
+	}
+	if got, ok := h.StringValue("isn"); !ok || got != "svc.rebound" {
+		t.Fatalf("rebound isn got=(%q,%v), want=(svc.rebound,true)", got, ok)
+	}
+	// Also verify BindArenaResponseBlock/DetachArenaBlock clear idlServiceKnown.
+	if !h.BindArenaResponseBlock(native2) {
+		t.Fatal("BindArenaResponseBlock failed")
+	}
+	if ti.shared.block.idlServiceKnown {
+		t.Fatal("BindArenaResponseBlock did not clear idlServiceKnown")
+	}
+	if got, ok := h.StringValue("isn"); !ok || got != "svc.rebound" {
+		t.Fatalf("arena isn got=(%q,%v), want=(svc.rebound,true)", got, ok)
+	}
+	h.DetachArenaBlock()
+	if ti.shared.block.idlServiceKnown || ti.shared.block.metaMaskValid || ti.shared.block.metaMaskExtValid {
+		t.Fatal("DetachArenaBlock did not clear cached flags")
 	}
 }

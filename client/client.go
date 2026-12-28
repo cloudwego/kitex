@@ -860,7 +860,7 @@ func initRPCInfoWithSnap(ctx context.Context, method string, opt *client.Options
 	}
 
 	if inline {
-		ink := ri.Invocation().(rpcinfo.InvocationSetter)
+		ink := rpcinfo.AsInvocationSetter(ri.Invocation())
 		ink.SetSeqID(rpcinfo.NextSeqID())
 		ink.SetServiceName(svcInfo.ServiceName)
 		ink.SetMethodName(method)
@@ -876,7 +876,7 @@ func initRPCInfoWithSnap(ctx context.Context, method string, opt *client.Options
 		)
 	}
 
-	inkSetter := ri.Invocation().(rpcinfo.InvocationSetter)
+	inkSetter := rpcinfo.AsInvocationSetter(ri.Invocation())
 	// set ServiceInfo to judge whether it's combine service in ttheader codec.
 	inkSetter.SetExtra(rpcinfo.InvocationServiceInfoKey, svcInfo)
 	if mi != nil {

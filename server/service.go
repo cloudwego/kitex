@@ -108,6 +108,10 @@ type services struct {
 	// be compatible with server combine service
 	combineSvcInfo *serviceinfo.ServiceInfo
 
+	// singleSvc caches the sole registered service when no unknown service,
+	// generic v1, or combine service is present. Always verify svcName != "".
+	singleSvc *service
+
 	refuseTrafficWithoutServiceName bool
 }
 
@@ -124,6 +128,7 @@ func (s *services) addService(svcInfo *serviceinfo.ServiceInfo, handler interfac
 			return errors.New("multiple unknown services cannot be registered")
 		}
 		s.unknownSvc = &unknownService{svcs: map[string]*service{}, handler: handler}
+		s.singleSvc = nil
 		return nil
 	}
 
@@ -140,6 +145,16 @@ func (s *services) addService(svcInfo *serviceinfo.ServiceInfo, handler interfac
 	s.knownSvcMap[svcInfo.ServiceName] = svc
 	if !registerOpts.IsFallbackService {
 		s.nonFallbackSvcs = append(s.nonFallbackSvcs, svc)
+	}
+	if len(s.knownSvcMap) == 1 && s.unknownSvc == nil &&
+		svcInfo.ServiceName != serviceinfo.GenericService {
+		if isCombine, _ := svcInfo.Extra[serviceinfo.CombineServiceKey].(bool); !isCombine {
+			s.singleSvc = svc
+		} else {
+			s.singleSvc = nil
+		}
+	} else {
+		s.singleSvc = nil
 	}
 	return nil
 }
@@ -215,6 +230,9 @@ func (s *services) check(refuseTrafficWithoutServiceName bool) error {
 }
 
 func (s *services) getService(svcName string) *service {
+	if svc := s.singleSvc; svc != nil && svcName != "" && svc.svcInfo.ServiceName == svcName {
+		return svc
+	}
 	if svc := s.knownSvcMap[svcName]; svc != nil {
 		return svc
 	}
@@ -256,6 +274,9 @@ func (s *services) searchByMethodName(methodName string) *serviceinfo.ServiceInf
 //     2. In Kitex v0.9.0-v0.9.1, there was a bug that caused requests to carry incorrect service names ($GenericService and CombineService),
 //     requiring additional lookup via the method.
 func (s *services) SearchService(svcName, methodName string, strict bool, codecType serviceinfo.PayloadCodec) *serviceinfo.ServiceInfo {
+	if svc := s.singleSvc; svc != nil && svcName != "" && svc.svcInfo.ServiceName == svcName {
+		return svc.svcInfo
+	}
 	if strict || s.refuseTrafficWithoutServiceName {
 		if svc := s.knownSvcMap[svcName]; svc != nil {
 			return svc.svcInfo

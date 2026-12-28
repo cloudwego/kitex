@@ -24,6 +24,7 @@ import (
 	"runtime/debug"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/cloudwego/kitex/pkg/endpoint"
 	"github.com/cloudwego/kitex/pkg/kerrors"
@@ -102,6 +103,45 @@ type unaryConnFast interface {
 	unaryConnIDSource
 }
 
+type ifaceWords struct {
+	typ  unsafe.Pointer
+	data unsafe.Pointer
+}
+
+func sameNetConn(a, b net.Conn) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	wa := *(*ifaceWords)(unsafe.Pointer(&a))
+	wb := *(*ifaceWords)(unsafe.Pointer(&b))
+	return wa.typ == wb.typ && wa.data == wb.data
+}
+
+type serverConnContext struct {
+	context.Context
+	ri            rpcinfo.RPCInfo
+	svcSearcher   remote.ServiceSearcher
+	conn          net.Conn
+	reuse         remote.UnaryConnReuse
+	inlineReuse   remote.UnaryConnInlineReuse
+	connIDSource  unaryConnIDSource
+	deferredReset remote.DeferredRPCInfoReset
+	unaryState    *unaryConnState
+}
+
+func (c *serverConnContext) Value(key any) any {
+	if rpcinfo.IsRPCInfoContextKey(key) {
+		return c.ri
+	}
+	if remote.IsServiceSearcherContextKey(key) {
+		return c.svcSearcher
+	}
+	if _, ok := key.(unaryConnKey); ok && c.unaryState != nil {
+		return c.unaryState
+	}
+	return c.Context.Value(key)
+}
+
 type legacyDeferredWriteFlusher interface {
 	FlushDeferred(func(error)) (bool, error)
 }
@@ -113,7 +153,7 @@ func (t *svrTransHandler) Write(ctx context.Context, conn net.Conn, sendMsg remo
 	ri := sendMsg.RPCInfo()
 	var call *remote.UnaryCall
 	if t.hasLifecycle {
-		call = remote.UnaryCallFromContext(ctx)
+		call = remote.UnaryCallForMessage(ctx, sendMsg)
 	}
 	rpcinfo.Record(ctx, ri, stats.WriteStart, nil)
 	defer func() {
@@ -208,21 +248,24 @@ func (t *svrTransHandler) CompleteDeferredWriteInline(ctx context.Context, conn 
 // messages for this function to complete and recycle.
 func (t *svrTransHandler) completeDeferredWriteMode(ctx context.Context, conn net.Conn, call *remote.UnaryCall, writeErr error, inlineReset bool) {
 	ri := call.Response.RPCInfo()
-	req, resp, reuse := call.Request, call.Response, call.ConnReuse
+	req, resp, reuse, inlineReuse := call.Request, call.Response, call.ConnReuse, call.ConnInlineReuse
 	call.WriteEnd = time.Now()
 	if writeErr != nil {
 		call.FailureStage = remote.UnaryFailureSend
 		call.Err = writeErr
 	}
 	completeErr := call.CompleteServer(ctx, writeErr)
-	t.recycleMessageWithReuse(reuse, conn, req)
-	t.recycleMessageWithReuse(reuse, conn, resp)
 	if inlineReset {
+		t.recycleMessageInline(inlineReuse, reuse, conn, req)
+		t.recycleMessageInline(inlineReuse, reuse, conn, resp)
 		resetStatsAndRPCInfo(ri, conn.RemoteAddr(), t.opt.InitOrResetRPCInfoFunc)
+		t.recycleCallInline(inlineReuse, reuse, conn, call)
 	} else {
+		t.recycleMessageWithReuse(reuse, conn, req)
+		t.recycleMessageWithReuse(reuse, conn, resp)
 		t.resetRequestRPCInfo(conn, ri, conn.RemoteAddr())
+		t.recycleCallWithReuse(reuse, conn, call)
 	}
-	t.recycleCallWithReuse(reuse, conn, call)
 	if completeErr != nil && writeErr == nil {
 		// The synchronous path returns this error to the transport.
 		_ = conn.Close()
@@ -288,6 +331,27 @@ func (t *svrTransHandler) recycleCallWithReuse(reuse remote.UnaryConnReuse, conn
 	call.Recycle()
 }
 
+func (t *svrTransHandler) recycleMessageInline(inlineReuse remote.UnaryConnInlineReuse, reuse remote.UnaryConnReuse, conn net.Conn, msg remote.Message) {
+	if msg == nil {
+		return
+	}
+	if t.hasLifecycle && inlineReuse != nil && inlineReuse.ReturnMessageInline(msg) {
+		return
+	}
+	t.recycleMessageWithReuse(reuse, conn, msg)
+}
+
+func (t *svrTransHandler) recycleCallInline(inlineReuse remote.UnaryConnInlineReuse, reuse remote.UnaryConnReuse, conn net.Conn, call *remote.UnaryCall) {
+	if call == nil {
+		return
+	}
+	if t.hasLifecycle && inlineReuse != nil {
+		inlineReuse.ReturnUnaryCallInline(call)
+		return
+	}
+	t.recycleCallWithReuse(reuse, conn, call)
+}
+
 func (t *svrTransHandler) recycleCall(conn net.Conn, call *remote.UnaryCall) {
 	var reuse remote.UnaryConnReuse
 	if t.hasLifecycle {
@@ -299,6 +363,7 @@ func (t *svrTransHandler) recycleCall(conn net.Conn, call *remote.UnaryCall) {
 // Read implements the remote.ServerTransHandler interface.
 func (t *svrTransHandler) Read(ctx context.Context, conn net.Conn, recvMsg remote.Message) (nctx context.Context, err error) {
 	var bufReader remote.ByteBuffer
+	var readEnd time.Time
 	ri := recvMsg.RPCInfo()
 	defer func() {
 		if r := recover(); r != nil {
@@ -309,7 +374,11 @@ func (t *svrTransHandler) Read(ctx context.Context, conn net.Conn, recvMsg remot
 			nctx = ctx
 		}
 		t.ext.ReleaseBuffer(bufReader, err)
-		rpcinfo.Record(ctx, ri, stats.ReadFinish, err)
+		if !readEnd.IsZero() {
+			rpcinfo.RecordAt(ctx, ri, stats.ReadFinish, err, readEnd)
+		} else {
+			rpcinfo.Record(ctx, ri, stats.ReadFinish, err)
+		}
 	}()
 	rpcinfo.Record(ctx, ri, stats.ReadStart, nil)
 
@@ -331,11 +400,12 @@ func (t *svrTransHandler) Read(ctx context.Context, conn net.Conn, recvMsg remot
 		return ctx, err
 	}
 	if t.hasLifecycle {
-		if call := remote.UnaryCallFromContext(ctx); call != nil {
+		if call := remote.UnaryCallForMessage(ctx, recvMsg); call != nil {
 			if err = remote.CheckUnaryLifecycle(ri); err != nil {
 				return ctx, err
 			}
-			call.ReadEnd = time.Now()
+			readEnd = time.Now()
+			call.ReadEnd = readEnd
 			call.Started = true
 			call.FailureStage = remote.UnaryFailurePrepare
 			call.Err = call.Lifecycle.ServerBegin(ctx, call)
@@ -347,7 +417,7 @@ func (t *svrTransHandler) Read(ctx context.Context, conn net.Conn, recvMsg remot
 			// so the final shared block is the only authority for those early
 			// fields. Raw Thrift ingress keeps the values its Thrift Base filled,
 			// and an error reply or log keeps the pre-begin values.
-			if !remote.UsesSharedHeaders(call.Lifecycle) || ri.Config().TransportProtocol()&transport.TTHeader == 0 {
+			if !t.sharedHeaders || ri.Config().TransportProtocol()&transport.TTHeader == 0 {
 				remote.RefreshUnaryRPCInfo(recvMsg, conn)
 			} else if call.Err == nil && call.FusedBegin == nil {
 				// The fused decoder built RPCInfo from the final governed block,
@@ -362,7 +432,11 @@ func (t *svrTransHandler) Read(ctx context.Context, conn net.Conn, recvMsg remot
 func (t *svrTransHandler) newCtxWithRPCInfo(ctx context.Context, conn net.Conn) (context.Context, rpcinfo.RPCInfo) {
 	var ri rpcinfo.RPCInfo
 	if rpcinfo.PoolEnabled() { // reuse per-connection rpcinfo
-		ri = rpcinfo.GetRPCInfo(ctx)
+		if sc, ok := ctx.(*serverConnContext); ok && sameNetConn(sc.conn, conn) {
+			ri = sc.ri
+		} else {
+			ri = rpcinfo.GetRPCInfo(ctx)
+		}
 		// delayed reinitialize for faster response
 	} else {
 		// new rpcinfo if reuse is disabled
@@ -381,20 +455,35 @@ func (t *svrTransHandler) newCtxWithRPCInfo(ctx context.Context, conn net.Conn) 
 // OnRead implements the remote.ServerTransHandler interface.
 // The connection should be closed after returning error.
 func (t *svrTransHandler) OnRead(ctx context.Context, conn net.Conn) (err error) {
+	sc, hasSC := ctx.(*serverConnContext)
+	if hasSC && !sameNetConn(sc.conn, conn) {
+		hasSC = false
+	}
 	ctx, ri := t.newCtxWithRPCInfo(ctx, conn)
 	t.ext.SetReadTimeout(ctx, conn, ri.Config(), remote.Server)
 	var recvMsg remote.Message
 	var sendMsg remote.Message
 	var call *remote.UnaryCall
 	var reuse remote.UnaryConnReuse
+	var inlineReuse remote.UnaryConnInlineReuse
+	var deferredReset remote.DeferredRPCInfoReset
 	if t.hasLifecycle {
 		var connIDSource unaryConnIDSource
-		if fast, ok := conn.(unaryConnFast); ok {
-			reuse = fast
-			connIDSource = fast
+		if hasSC {
+			reuse = sc.reuse
+			inlineReuse = sc.inlineReuse
+			deferredReset = sc.deferredReset
+			connIDSource = sc.connIDSource
 		} else {
-			reuse, _ = conn.(remote.UnaryConnReuse)
-			connIDSource, _ = conn.(unaryConnIDSource)
+			if fast, ok := conn.(unaryConnFast); ok {
+				reuse = fast
+				connIDSource = fast
+			} else {
+				reuse, _ = conn.(remote.UnaryConnReuse)
+				connIDSource, _ = conn.(unaryConnIDSource)
+			}
+			inlineReuse, _ = conn.(remote.UnaryConnInlineReuse)
+			deferredReset, _ = conn.(remote.DeferredRPCInfoReset)
 		}
 		if reuse != nil {
 			call = reuse.BorrowUnaryCall(t.opt.UnaryLifecycle)
@@ -403,8 +492,12 @@ func (t *svrTransHandler) OnRead(ctx context.Context, conn net.Conn) (err error)
 		}
 		call.Conn = conn
 		call.ConnReuse = reuse
+		call.ConnInlineReuse = inlineReuse
 		if connIDSource != nil {
 			call.ConnID, call.Reused = connIDSource.NextUnaryConn()
+		} else if hasSC && sc.unaryState != nil {
+			call.ConnID, call.Reused = sc.unaryState.id, sc.unaryState.used
+			sc.unaryState.used = true
 		} else if state, ok := ctx.Value(unaryConnKey{}).(*unaryConnState); ok {
 			call.ConnID, call.Reused = state.id, state.used
 			state.used = true
@@ -454,11 +547,11 @@ func (t *svrTransHandler) OnRead(ctx context.Context, conn net.Conn) (err error)
 				t.recycleMessageWithReuse(reuse, conn, sendMsg)
 			}
 		} else {
-			t.recycleMessageWithReuse(reuse, conn, recvMsg)
-			t.recycleMessageWithReuse(reuse, conn, sendMsg)
-			t.resetRequestRPCInfo(conn, ri, conn.RemoteAddr())
+			t.recycleMessageInline(inlineReuse, reuse, conn, recvMsg)
+			t.recycleMessageInline(inlineReuse, reuse, conn, sendMsg)
+			t.resetRequestRPCInfoWith(deferredReset, ri, conn.RemoteAddr())
 			if call != nil {
-				t.recycleCallWithReuse(reuse, conn, call)
+				t.recycleCallInline(inlineReuse, reuse, conn, call)
 			}
 		}
 		if err != nil && !closeConnOutsideIfErr {
@@ -472,6 +565,7 @@ func (t *svrTransHandler) OnRead(ctx context.Context, conn net.Conn) (err error)
 	recvMsg = t.newMessageWithReuse(reuse, conn, nil, ri, remote.Call, remote.Server, t.sharedHeaders)
 	if call != nil {
 		call.Request = recvMsg
+		remote.SetMessageUnaryCall(recvMsg, call)
 	}
 	recvMsg.SetPayloadCodec(t.opt.PayloadCodec)
 	ctx, err = t.transPipe.Read(ctx, conn, recvMsg)
@@ -518,6 +612,9 @@ func (t *svrTransHandler) OnRead(ctx context.Context, conn net.Conn) (err error)
 	}
 
 	sendMsg.SetPayloadCodec(t.opt.PayloadCodec)
+	if call != nil {
+		remote.SetMessageUnaryCall(sendMsg, call)
+	}
 	if ctx, err = t.transPipe.Write(ctx, conn, sendMsg); err != nil {
 		// t.OnError(ctx, err, conn) will be executed at outer function when transServer close the conn
 		return err
@@ -529,7 +626,7 @@ func (t *svrTransHandler) OnRead(ctx context.Context, conn net.Conn) (err error)
 // msg is the decoded instance, such as Arg and Result.
 func (t *svrTransHandler) OnMessage(ctx context.Context, args, result remote.Message) (context.Context, error) {
 	if t.hasLifecycle {
-		if call := remote.UnaryCallFromContext(ctx); call != nil {
+		if call := remote.UnaryCallForMessage(ctx, args); call != nil {
 			call.HandlerStart = time.Now()
 			defer func() { call.HandlerEnd = time.Now() }()
 		}
@@ -540,22 +637,39 @@ func (t *svrTransHandler) OnMessage(ctx context.Context, args, result remote.Mes
 
 // OnActive implements the remote.ServerTransHandler interface.
 func (t *svrTransHandler) OnActive(ctx context.Context, conn net.Conn) (context.Context, error) {
+	sc := &serverConnContext{
+		Context:     ctx,
+		svcSearcher: t.svcSearcher,
+		conn:        conn,
+	}
 	if t.hasLifecycle {
+		if fast, ok := conn.(unaryConnFast); ok {
+			sc.reuse = fast
+			sc.connIDSource = fast
+		} else {
+			sc.reuse, _ = conn.(remote.UnaryConnReuse)
+			sc.connIDSource, _ = conn.(unaryConnIDSource)
+		}
+		sc.inlineReuse, _ = conn.(remote.UnaryConnInlineReuse)
+		sc.deferredReset, _ = conn.(remote.DeferredRPCInfoReset)
 		if setter, ok := conn.(unaryConnIDSetter); ok {
 			setter.SetUnaryConnID(remote.NextUnaryConnID())
 		} else {
-			ctx = context.WithValue(ctx, unaryConnKey{}, &unaryConnState{id: remote.NextUnaryConnID()})
+			sc.unaryState = &unaryConnState{id: remote.NextUnaryConnID()}
 		}
 	}
-	ctx = remote.WithServiceSearcher(ctx, t.svcSearcher)
 	// init rpcinfo
-	ri := t.opt.InitOrResetRPCInfoFunc(nil, conn.RemoteAddr())
-	return rpcinfo.NewCtxWithRPCInfo(ctx, ri), nil
+	sc.ri = t.opt.InitOrResetRPCInfoFunc(nil, conn.RemoteAddr())
+	return sc, nil
 }
 
 // OnInactive implements the remote.ServerTransHandler interface.
 func (t *svrTransHandler) OnInactive(ctx context.Context, conn net.Conn) {
 	// recycle rpcinfo
+	if sc, ok := ctx.(*serverConnContext); ok && sameNetConn(sc.conn, conn) {
+		rpcinfo.PutRPCInfo(sc.ri)
+		return
+	}
 	rpcinfo.PutRPCInfo(rpcinfo.GetRPCInfo(ctx))
 }
 
@@ -608,7 +722,7 @@ func (t *svrTransHandler) writeErrorReplyIfNeeded(
 	if !isTransErr || transErr.TypeID() == remote.ProtocolError {
 		if t.hasLifecycle && doOnMessage {
 			if mapper, ok := t.opt.UnaryLifecycle.(remote.UnaryReadErrorMapper); ok {
-				if call := remote.UnaryCallFromContext(ctx); call != nil {
+				if call := remote.UnaryCallForMessage(ctx, recvMsg); call != nil {
 					if mapped := mapper.MapReadError(ctx, call, err); mapped != nil {
 						transErr = mapped
 					}
@@ -620,6 +734,13 @@ func (t *svrTransHandler) writeErrorReplyIfNeeded(
 		}
 	}
 	errMsg := t.newMessage(conn, transErr, ri, remote.Exception, remote.Server, t.sharedHeaders)
+	var errCall *remote.UnaryCall
+	if t.hasLifecycle {
+		errCall = remote.UnaryCallForMessage(ctx, recvMsg)
+		if errCall != nil {
+			remote.SetMessageUnaryCall(errMsg, errCall)
+		}
+	}
 	if t.hasLifecycle && ri.Invocation().MethodName() == "" {
 		// The request failed before a method name was available. Mark the
 		// reply so the Thrift codec can encode it like the sidecar's default
@@ -627,11 +748,9 @@ func (t *svrTransHandler) writeErrorReplyIfNeeded(
 		errMsg.Tags()[remote.EarlyException] = true
 	}
 	errMsg.SetPayloadCodec(t.opt.PayloadCodec)
-	if t.hasLifecycle {
+	if t.hasLifecycle && errCall != nil {
 		if decorator, ok := t.opt.UnaryLifecycle.(remote.UnaryErrorReplyDecorator); ok {
-			if call := remote.UnaryCallFromContext(ctx); call != nil {
-				decorator.DecorateErrorReply(ctx, call, errMsg, transErr)
-			}
+			decorator.DecorateErrorReply(ctx, errCall, errMsg, transErr)
 		}
 	}
 	if doOnMessage {
@@ -702,6 +821,14 @@ func resetStatsAndRPCInfo(ri rpcinfo.RPCInfo, addr net.Addr, initFn func(rpcinfo
 // inputs and the connection's worker runs them before the next frame.
 // Resetting the per-connection RPCInfo from the dispatcher raced the next
 // request and caused "concurrent map writes" in endpointInfo.
+func (t *svrTransHandler) resetRequestRPCInfoWith(deferred remote.DeferredRPCInfoReset, ri rpcinfo.RPCInfo, addr net.Addr) {
+	if t.hasLifecycle && deferred != nil {
+		deferred.DeferRPCInfoReset(ri, addr, t.opt.InitOrResetRPCInfoFunc)
+		return
+	}
+	resetStatsAndRPCInfo(ri, addr, t.opt.InitOrResetRPCInfoFunc)
+}
+
 func (t *svrTransHandler) resetRequestRPCInfo(conn net.Conn, ri rpcinfo.RPCInfo, addr net.Addr) {
 	if t.hasLifecycle {
 		if deferred, ok := conn.(remote.DeferredRPCInfoReset); ok {

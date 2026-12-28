@@ -209,7 +209,8 @@ func initSharedMessage(owner *sharedMessage, data interface{}, ri rpcinfo.RPCInf
 // swaps it to nil, Put publishes with a nil CAS, and a lost race leaves the
 // allocation to the caller's global-pool recycle.
 type MessageReuseSlot struct {
-	owner atomic.Pointer[sharedMessage]
+	owner      atomic.Pointer[sharedMessage]
+	localOwner *sharedMessage
 }
 
 // Take re-initializes the cached allocation, or returns nil when empty.
@@ -258,6 +259,46 @@ func (s *MessageReuseSlot) Release() {
 	m.Recycle()
 }
 
+// TakeLocal re-initializes the cached allocation without atomic ops. It is
+// strictly for single-owner worker-local slots (never shared across goroutines).
+func (s *MessageReuseSlot) TakeLocal(data interface{}, ri rpcinfo.RPCInfo, msgType MessageType, rpcRole RPCRole) Message {
+	owner := s.localOwner
+	if owner == nil {
+		return nil
+	}
+	s.localOwner = nil
+	return initSharedMessage(owner, data, ri, msgType, rpcRole)
+}
+
+// PutLocal caches the composite allocation without atomic ops. It is strictly
+// for single-owner worker-local slots.
+func (s *MessageReuseSlot) PutLocal(msg Message) bool {
+	if msg == nil || s.localOwner != nil {
+		return false
+	}
+	m, ok := msg.(*message)
+	if !ok || m.sharedOwner == nil {
+		return false
+	}
+	owner := m.sharedOwner
+	m.zero()
+	m.sharedOwner = nil
+	s.localOwner = owner
+	return true
+}
+
+// ReleaseLocal returns a worker-local cached allocation to the global pool.
+func (s *MessageReuseSlot) ReleaseLocal() {
+	owner := s.localOwner
+	if owner == nil {
+		return
+	}
+	s.localOwner = nil
+	m := &owner.msg
+	m.sharedOwner = owner
+	m.Recycle()
+}
+
 // RecycleMessage is used to recycle message.
 func RecycleMessage(msg Message) {
 	if msg != nil {
@@ -286,6 +327,9 @@ type message struct {
 	baseCache any
 	// sharedOwner points at the composite allocation on the shared path.
 	sharedOwner *sharedMessage
+	// unaryCall caches the active UnaryCall on the message so handlers avoid
+	// repeated context walks and interface assertions.
+	unaryCall *UnaryCall
 }
 
 func (m *message) zero() {
@@ -297,6 +341,7 @@ func (m *message) zero() {
 	m.compressType = NoCompress
 	m.payloadSize = 0
 	m.baseCache = nil
+	m.unaryCall = nil
 	if m.transInfo != nil {
 		if m.sharedOwner == nil {
 			m.transInfo.Recycle()
@@ -371,6 +416,22 @@ func (m *message) Tags() map[string]interface{} {
 		m.tags = make(map[string]interface{})
 	}
 	return m.tags
+}
+
+// PeekMessageTag looks up key in msg's tags without lazily allocating the map.
+func PeekMessageTag(msg Message, key string) (interface{}, bool) {
+	if m, ok := msg.(*message); ok {
+		if len(m.tags) == 0 {
+			return nil, false
+		}
+		v, ok := m.tags[key]
+		return v, ok
+	}
+	if msg == nil {
+		return nil, false
+	}
+	v, ok := msg.Tags()[key]
+	return v, ok
 }
 
 // ProtocolInfo implements the Message interface.

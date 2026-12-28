@@ -142,26 +142,33 @@ func NewRPCStats() RPCStats {
 // Record implements the RPCStats interface.
 // It only record once for each event, it will ignore follow events with the same Index()
 func (r *rpcStats) Record(ctx context.Context, e stats.Event, status stats.Status, info string) {
-	if e.Level() > r.level {
+	idx, level := stats.EventInfo(e)
+	if level > r.level {
 		return
 	}
-	r.RecordAt(ctx, e, status, info, time.Now())
+	r.recordAt(idx, e, status, info, time.Now())
 }
 
 // RecordAt is Record with a caller-supplied boundary time. It lets a handler
 // share one time.Now() between the UnaryCall timestamp and the stats event.
 func (r *rpcStats) RecordAt(ctx context.Context, e stats.Event, status stats.Status, info string, now time.Time) {
-	if e.Level() > r.level {
+	idx, level := stats.EventInfo(e)
+	if level > r.level {
 		return
 	}
-	idx := e.Index()
-	p := &r.eventMap[idx].state
+	r.recordAt(idx, e, status, info, now)
+}
+
+func (r *rpcStats) recordAt(idx stats.EventIndex, e stats.Event, status stats.Status, info string, now time.Time) {
+	ev := &r.eventMap[idx]
+	p := &ev.state
 	if atomic.CompareAndSwapUint32(p, eventUnset, eventUpdating) ||
 		(r.copied && atomic.CompareAndSwapUint32(p, eventStale, eventUpdating)) {
-		ev := &r.eventMap[idx]
 		ev.event = e
 		ev.status = status
-		ev.info = info
+		if info != "" || ev.info != "" {
+			ev.info = info
+		}
 		ev.time = now.UnixNano()
 		atomic.StoreUint32(p, eventRecorded) // done, make it visible to GetEvent
 		r.markDirty()

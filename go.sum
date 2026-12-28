@@ -77,8 +77,12 @@ github.com/json-iterator/go v1.1.12 h1:PV8peI4a0ysnczrg+LtxykD8LfKY9ML6u2jnxaEnr
 github.com/json-iterator/go v1.1.12/go.mod h1:e30LSqwooZae/UwlEbR2852Gd8hjQvJoHmT4TnhNGBo=
 github.com/junliurs/bytedance-gopkg v0.0.0-20261225100355-f4b0a599aa8d h1:+HFqMPVRAXjYEkyUAu+E2DHgD/XnnMVOsNDWK+dpnio=
 github.com/junliurs/bytedance-gopkg v0.0.0-20261225100355-f4b0a599aa8d/go.mod h1:v1zWfPm21Fb+OsyXN2VAHdL6TBb2L88anLQgdyje6R4=
+github.com/junliurs/bytedance-gopkg v0.0.0-20261228082153-225a27118141 h1:y4EuIrp42C643xMfmyVcPY5GbMlIU1qgilnDX3heyNk=
+github.com/junliurs/bytedance-gopkg v0.0.0-20261228082153-225a27118141/go.mod h1:v1zWfPm21Fb+OsyXN2VAHdL6TBb2L88anLQgdyje6R4=
 github.com/junliurs/cloudwego-gopkg v0.0.0-20261221175705-445938ebbf73 h1:OJm0GF5oLiLVZqk+StXEqGU2Pn9JOUMfnILw25KHwHA=
 github.com/junliurs/cloudwego-gopkg v0.0.0-20261221175705-445938ebbf73/go.mod h1:yK8wKouWJR6rbJ12Qb9VLTwbzcrg7c2rMAXHCfZT6h4=
+github.com/junliurs/cloudwego-gopkg v0.0.0-20261228082157-592fa0080c5f h1:NnyGWEFedZGBursESCyp9YQFCm3ORnQ5JZQmadUiDHY=
+github.com/junliurs/cloudwego-gopkg v0.0.0-20261228082157-592fa0080c5f/go.mod h1:yK8wKouWJR6rbJ12Qb9VLTwbzcrg7c2rMAXHCfZT6h4=
 github.com/kisielk/gotool v1.0.0/go.mod h1:XhKaO+MFFWcvkIS/tQcRk01m1F5IRFswLeQ+oQHNcck=
 github.com/klauspost/cpuid/v2 v2.2.9 h1:66ze0taIn2H33fBvCkXuv9BmCwDfafmiIVpKV9kKGuY=
 github.com/klauspost/cpuid/v2 v2.2.9/go.mod h1:rqkxqrZ1EhYM9G+hXH7YdowN5R5RGN6NK4QwQ3WMXF8=

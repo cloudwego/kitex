@@ -86,7 +86,21 @@ func IsRPCInfoContextKey(key any) bool {
 // GetRPCInfo gets RPCInfo from ctx.
 // Returns nil if not found.
 func GetRPCInfo(ctx context.Context) RPCInfo {
-	if ri, ok := ctx.Value(ctxRPCInfoKey).(RPCInfo); ok {
+	if c, ok := ctx.(*clientRPCInfoContext); ok {
+		return c.ri
+	}
+	v := ctx.Value(ctxRPCInfoKey)
+	if v == nil {
+		return nil
+	}
+	switch ri := v.(type) {
+	case *inlineRPCInfo:
+		return ri
+	case *inlineClientRPCInfo:
+		return ri
+	case *rpcInfo:
+		return ri
+	case RPCInfo:
 		return ri
 	}
 	return nil
@@ -94,7 +108,14 @@ func GetRPCInfo(ctx context.Context) RPCInfo {
 
 // PutRPCInfo recycles the RPCInfo. This function is for internal use only.
 func PutRPCInfo(ri RPCInfo) {
-	if v, ok := ri.(internal.Reusable); ok {
+	switch v := ri.(type) {
+	case *inlineClientRPCInfo:
+		v.Recycle()
+	case *inlineRPCInfo:
+		v.Recycle()
+	case *rpcInfo:
+		v.Recycle()
+	case internal.Reusable:
 		v.Recycle()
 	}
 }

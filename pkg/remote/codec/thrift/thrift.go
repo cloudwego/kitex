@@ -119,7 +119,7 @@ func (c thriftCodec) Marshal(ctx context.Context, message remote.Message, out re
 		// An early protocol failure can map to an exception before the method
 		// name is known; the sidecar writes it as an unframed binary exception
 		// with an empty method name. Normal RPC messages still require one.
-		_, earlyException := message.Tags()[remote.EarlyException]
+		_, earlyException := remote.PeekMessageTag(message, remote.EarlyException)
 		if message.MessageType() != remote.Exception || !earlyException {
 			return errors.New("empty methodName in thrift Marshal")
 		}
@@ -143,6 +143,15 @@ func (c thriftCodec) Marshal(ctx context.Context, message remote.Message, out re
 			return fastMarshal(out, methodName, msgType, seqID, ex, allowDirect)
 		} else {
 			return fmt.Errorf("got %T for remote.Exception", data)
+		}
+	}
+
+	// Strict priority: Frugal > FastMode > Normal.
+	// Fast-path FastCodec assertion avoids getTypeCodec (reflect.TypeOf + sync.Map.Load)
+	// whenever FrugalWrite is disabled and FastWrite is enabled.
+	if !c.IsSet(FrugalWrite) && c.IsSet(FastWrite) {
+		if fc, ok := data.(thrift.FastCodec); ok {
+			return fastMarshal(out, methodName, msgType, seqID, fc, allowDirect)
 		}
 	}
 
@@ -274,6 +283,13 @@ func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in r
 				}
 				ri := message.RPCInfo()
 				rpcinfo.Record(ctx, ri, stats.WaitReadStart, nil)
+				if !c.IsSet(FrugalRead) && c.IsSet(FastRead) && c.IsDataLenDeterministic(dataLen) {
+					if fc, ok := data.(thrift.FastCodec); ok {
+						err = fastUnmarshalCodec(in, fc, dataLen, clientReply)
+						rpcinfo.Record(ctx, ri, stats.WaitReadFinish, err)
+						return err
+					}
+				}
 				if msg, ok := data.(generic.ThriftReader); ok {
 					err = msg.Read(ctx, methodName, dataLen, in)
 					if err != nil {

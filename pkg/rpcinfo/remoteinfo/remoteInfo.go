@@ -288,6 +288,9 @@ func NewRemoteInfoWithSnapshot(snap *rpcinfo.BasicInfoSnapshot, method string) R
 
 // AsRemoteInfo converts an rpcinfo.EndpointInfo into a RemoteInfo. Returns nil if impossible.
 func AsRemoteInfo(r rpcinfo.EndpointInfo) RemoteInfo {
+	if v, ok := r.(*remoteInfo); ok {
+		return v
+	}
 	if v, ok := r.(RemoteInfo); ok {
 		return v
 	}

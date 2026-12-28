@@ -35,11 +35,19 @@ func Record(ctx context.Context, ri RPCInfo, event stats.Event, err error) {
 	if st == nil {
 		return
 	}
+	status, info := stats.StatusInfo, ""
 	if err != nil {
-		st.Record(ctx, event, stats.StatusError, err.Error())
-	} else {
-		st.Record(ctx, event, stats.StatusInfo, "")
+		status, info = stats.StatusError, err.Error()
 	}
+	if rs, ok := st.(*rpcStats); ok {
+		idx, level := stats.EventInfo(event)
+		if level > rs.level {
+			return
+		}
+		rs.recordAt(idx, event, status, info, time.Now())
+		return
+	}
+	st.Record(ctx, event, status, info)
 }
 
 // RecordAt records the event with a caller-supplied boundary time, so a
@@ -55,6 +63,14 @@ func RecordAt(ctx context.Context, ri RPCInfo, event stats.Event, err error, now
 	status, info := stats.StatusInfo, ""
 	if err != nil {
 		status, info = stats.StatusError, err.Error()
+	}
+	if rs, ok := st.(*rpcStats); ok {
+		idx, level := stats.EventInfo(event)
+		if level > rs.level {
+			return
+		}
+		rs.recordAt(idx, event, status, info, now)
+		return
 	}
 	if at, ok := st.(interface {
 		RecordAt(context.Context, stats.Event, stats.Status, string, time.Time)

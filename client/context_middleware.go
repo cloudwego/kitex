@@ -18,11 +18,14 @@ package client
 
 import (
 	"context"
+	"sync/atomic"
 
 	"github.com/cloudwego/kitex/pkg/endpoint"
 )
 
 type ctxMWChainKey struct{}
+
+var hasContextMiddleware atomic.Bool
 
 // WithContextMiddlewares add middlewares into current ctx
 // Every client receive this ctx will execute the middlewares.
@@ -31,6 +34,7 @@ func WithContextMiddlewares(ctx context.Context, mws ...endpoint.Middleware) con
 	if len(mws) == 0 {
 		return ctx
 	}
+	hasContextMiddleware.Store(true)
 	mw := getContextMiddleware(ctx)
 	if mw != nil {
 		mws = append([]endpoint.Middleware{mw}, mws...)
@@ -40,6 +44,9 @@ func WithContextMiddlewares(ctx context.Context, mws ...endpoint.Middleware) con
 }
 
 func getContextMiddleware(ctx context.Context) endpoint.Middleware {
+	if !hasContextMiddleware.Load() {
+		return nil
+	}
 	mws, _ := ctx.Value(ctxMWChainKey{}).(endpoint.Middleware)
 	return mws
 }

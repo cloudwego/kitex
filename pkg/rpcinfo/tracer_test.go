@@ -192,3 +192,13 @@ func Test_buildStreamingEvent(t *testing.T) {
 		test.Assert(t, evt.Info() == err.Error())
 	})
 }
+
+func TestTraceControllerNoTracerNilGuards(t *testing.T) {
+	ctl := &TraceController{}
+	ctx := context.Background()
+	test.Assert(t, ctl.DoStart(ctx, nil) == ctx)
+	ctl.DoFinish(ctx, nil, errors.New("boom"))
+	frozen := NewRPCInfo(nil, nil, nil, NewRPCConfig(), nil)
+	test.Assert(t, ctl.DoStart(ctx, frozen) == ctx)
+	ctl.DoFinish(ctx, frozen, errors.New("boom"))
+}

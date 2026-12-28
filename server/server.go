@@ -114,7 +114,7 @@ func (s *server) initOrResetRPCInfoFunc() func(rpcinfo.RPCInfo, net.Addr) rpcinf
 			fi.Reset()
 			fi.SetAddress(rAddr)
 			rpcinfo.ResetEndpointFromSnapshot(rpcinfo.AsMutableEndpointInfo(ri.To()), svrSnap)
-			if setter, ok := ri.Invocation().(rpcinfo.InvocationSetter); ok {
+			if setter := rpcinfo.AsInvocationSetter(ri.Invocation()); setter != nil {
 				setter.Reset()
 			}
 			rpcinfo.AsMutableRPCConfig(ri.Config()).CopyFrom(s.opt.Configs)

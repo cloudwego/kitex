@@ -7,9 +7,9 @@ import (
 
 func TestMessageProxylessFlagUsesPadding(t *testing.T) {
 	// msgType is int32 and data is pointer-aligned; proxyless must occupy the
-	// existing 4-byte hole without growing message.
-	if got := unsafe.Sizeof(message{}); got != 120 {
-		t.Fatalf("message size = %d, want 120", got)
+	// existing 4-byte hole (120B before unaryCall pointer, 128B with unaryCall).
+	if got := unsafe.Sizeof(message{}); got != 128 {
+		t.Fatalf("message size = %d, want 128", got)
 	}
 	if got := unsafe.Offsetof(message{}.data); got != 8 {
 		t.Fatalf("data offset = %d, want 8", got)
