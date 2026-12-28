@@ -26,12 +26,13 @@ var fixedWindowTime = time.Second
 
 // qpsLimiter implements the RateLimiter interface.
 type qpsLimiter struct {
-	limit      int32
-	tokens     int32
-	interval   time.Duration
-	once       int32
-	ticker     *time.Ticker
-	tickerDone chan bool
+	fractionalRemainder int64
+	limit               int32
+	tokens              int32
+	interval            time.Duration
+	once                int32
+	ticker              *time.Ticker
+	tickerDone          chan bool
 }
 
 // NewQPSLimiter creates qpsLimiter.
@@ -52,6 +53,7 @@ func (l *qpsLimiter) UpdateLimit(limit int) {
 	once := calcOnce(l.interval, limit)
 	atomic.StoreInt32(&l.limit, int32(limit))
 	atomic.StoreInt32(&l.once, once)
+	atomic.StoreInt64(&l.fractionalRemainder, 0)
 	l.resetTokens(once)
 }
 
@@ -60,6 +62,7 @@ func (l *qpsLimiter) UpdateQPSLimit(interval time.Duration, limit int) {
 	once := calcOnce(interval, limit)
 	atomic.StoreInt32(&l.limit, int32(limit))
 	atomic.StoreInt32(&l.once, once)
+	atomic.StoreInt64(&l.fractionalRemainder, 0)
 	l.resetTokens(once)
 	if interval != l.interval {
 		l.interval = interval
@@ -120,6 +123,11 @@ func (l *qpsLimiter) updateToken() {
 		return
 	}
 
+	if step := calcFractionalStep(l.interval, int(atomic.LoadInt32(&l.limit))); step > 0 {
+		l.updateFractionalToken(step)
+		return
+	}
+
 	once := atomic.LoadInt32(&l.once)
 
 	delta := atomic.LoadInt32(&l.limit) - atomic.LoadInt32(&l.tokens)
@@ -134,6 +142,56 @@ func (l *qpsLimiter) updateToken() {
 	}
 }
 
+func (l *qpsLimiter) updateFractionalToken(step int64) {
+	window := int64(fixedWindowTime)
+	if step <= 0 || window <= 0 {
+		return
+	}
+	limit := atomic.LoadInt32(&l.limit)
+	if limit <= 0 || atomic.LoadInt32(&l.tokens) >= limit {
+		return
+	}
+
+	for {
+		remainder := atomic.LoadInt64(&l.fractionalRemainder)
+		next := remainder + step
+		if next < window {
+			if atomic.CompareAndSwapInt64(&l.fractionalRemainder, remainder, next) {
+				return
+			}
+			continue
+		}
+		if !atomic.CompareAndSwapInt64(&l.fractionalRemainder, remainder, next-window) {
+			continue
+		}
+		l.addFractionalToken()
+		return
+	}
+}
+
+func (l *qpsLimiter) addFractionalToken() {
+	for {
+		limit := atomic.LoadInt32(&l.limit)
+		if limit <= 0 {
+			return
+		}
+		tokens := atomic.LoadInt32(&l.tokens)
+		if tokens >= limit {
+			return
+		}
+		next := tokens + 1
+		if next < 1 {
+			next = 1
+		}
+		if next > limit {
+			next = limit
+		}
+		if atomic.CompareAndSwapInt32(&l.tokens, tokens, next) {
+			return
+		}
+	}
+}
+
 func calcOnce(interval time.Duration, limit int) int32 {
 	if interval > time.Second {
 		interval = time.Second
@@ -142,7 +200,27 @@ func calcOnce(interval time.Duration, limit int) int32 {
 	if once < 0 {
 		once = 0
 	}
+	if once == 0 && limit > 0 {
+		once = 1
+	}
 	return once
+}
+
+// calcFractionalStep returns the per-tick refill numerator when the integer
+// tokens-per-tick calculation truncates to zero. One token is added each time
+// the accumulated numerator reaches fixedWindowTime.
+func calcFractionalStep(interval time.Duration, limit int) int64 {
+	if limit <= 0 || interval <= 0 {
+		return 0
+	}
+	if interval > time.Second {
+		interval = time.Second
+	}
+	step := int64(limit) * int64(interval)
+	if step >= int64(fixedWindowTime) {
+		return 0
+	}
+	return step
 }
 
 func (l *qpsLimiter) resetTokens(once int32) {
