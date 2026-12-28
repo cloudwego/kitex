@@ -59,6 +59,7 @@ func (s *server) constructServerRPCInfo(svrCtx context.Context, cliRPCInfo rpcin
 	svrRPCInfo = rpcinfo.NewRPCInfoWithInlineFields()
 	rpcinfo.AsMutableEndpointInfo(svrRPCInfo.To()).ResetFromBasicInfo(s.opt.Svr)
 	rpcinfo.AsMutableRPCConfig(svrRPCInfo.Config()).CopyFrom(s.opt.Configs)
+	rpcinfo.AsMutableRPCConfig(svrRPCInfo.Config()).SetPayloadCodec(cliRPCInfo.Config().PayloadCodec())
 	rpcStats := rpcinfo.AsMutableRPCStats(svrRPCInfo.Stats())
 	if s.opt.StatsLevel != nil {
 		rpcStats.SetLevel(*s.opt.StatsLevel)
@@ -72,7 +73,7 @@ func (s *server) constructServerRPCInfo(svrCtx context.Context, cliRPCInfo rpcin
 		ink.SetMethodName(method)
 		serviceName := cliRPCInfo.Invocation().Extra(consts.SERVICE_INLINE_SERVICE_NAME).(string)
 		ink.SetServiceName(serviceName)
-		svc := s.svcs.getService(serviceName)
+		svc := s.svcs.getService(serviceName, svrRPCInfo.Config().PayloadCodec())
 		svcInfo := svc.svcInfo
 		ink.SetMethodInfo(svcInfo.MethodInfo(context.Background(), method))
 	}

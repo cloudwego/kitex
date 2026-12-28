@@ -50,29 +50,40 @@ func (s *service) getHandler(methodName string) interface{} {
 	return s.unknownMethodHandler
 }
 
+type unknownServiceKey struct {
+	svcName   string
+	codecType serviceinfo.PayloadCodec
+}
+
 type unknownService struct {
 	mutex   sync.RWMutex
-	svcs    map[string]*service
+	svcs    map[unknownServiceKey]*service
 	handler interface{}
 }
 
-func (u *unknownService) getSvc(svcName string) *service {
+// The existing service-name-only callers use Thrift by default.
+func (u *unknownService) getSvc(svcName string, codecs ...serviceinfo.PayloadCodec) *service {
+	key := unknownServiceKey{svcName: svcName, codecType: serviceinfo.Thrift}
+	if len(codecs) > 0 {
+		key.codecType = codecs[0]
+	}
 	u.mutex.RLock()
-	svc := u.svcs[svcName]
+	svc := u.svcs[key]
 	u.mutex.RUnlock()
 	return svc
 }
 
 func (u *unknownService) getOrStoreSvc(svcName string, codecType serviceinfo.PayloadCodec) *service {
+	key := unknownServiceKey{svcName: svcName, codecType: codecType}
 	u.mutex.RLock()
-	svc, ok := u.svcs[svcName]
+	svc, ok := u.svcs[key]
 	u.mutex.RUnlock()
 	if ok {
 		return svc
 	}
 	u.mutex.Lock()
 	defer u.mutex.Unlock()
-	svc, ok = u.svcs[svcName]
+	svc, ok = u.svcs[key]
 	if ok {
 		return svc
 	}
@@ -89,7 +100,7 @@ func (u *unknownService) getOrStoreSvc(svcName string, codecType serviceinfo.Pay
 		svcInfo: generic.ServiceInfoWithGeneric(g),
 		handler: u.handler,
 	}
-	u.svcs[svcName] = svc
+	u.svcs[key] = svc
 	return svc
 }
 
@@ -123,7 +134,7 @@ func (s *services) addService(svcInfo *serviceinfo.ServiceInfo, handler interfac
 		if s.unknownSvc != nil {
 			return errors.New("multiple unknown services cannot be registered")
 		}
-		s.unknownSvc = &unknownService{svcs: map[string]*service{}, handler: handler}
+		s.unknownSvc = &unknownService{svcs: map[unknownServiceKey]*service{}, handler: handler}
 		return nil
 	}
 
@@ -214,12 +225,12 @@ func (s *services) check(refuseTrafficWithoutServiceName bool) error {
 	return nil
 }
 
-func (s *services) getService(svcName string) *service {
+func (s *services) getService(svcName string, codecs ...serviceinfo.PayloadCodec) *service {
 	if svc := s.knownSvcMap[svcName]; svc != nil {
 		return svc
 	}
 	if s.unknownSvc != nil {
-		return s.unknownSvc.getSvc(svcName)
+		return s.unknownSvc.getSvc(svcName, codecs...)
 	}
 	return nil
 }

@@ -663,7 +663,9 @@ func TestRegisterBinaryGenericMethodFunc(t *testing.T) {
 }
 
 func BenchmarkUnknownService(b *testing.B) {
-	us := &unknownService{svcs: make(map[string]*service)}
+	svcs := newServices()
+	test.Assert(b, svcs.addService(nil, nil, &RegisterOptions{IsUnknownService: true}) == nil)
+	us := svcs.unknownSvc
 	svc := us.getSvc("xxxxxx")
 	test.Assert(b, svc == nil)
 
