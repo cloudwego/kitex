@@ -146,6 +146,14 @@ func newResolveMWBuilder(lbf *lbcache.BalancerFactory) endpoint.MiddlewareBuilde
 					// we always need to get a new picker every time, because when downstream update deployment,
 					// we may get an old picker that include all outdated instances which will cause connect always failed.
 					picker := lb.GetPicker()
+					select {
+					case <-ctx.Done():
+						if r, ok := picker.(internal.Reusable); ok {
+							r.Recycle()
+						}
+						return kerrors.ErrRPCTimeout
+					default:
+					}
 					ins := picker.Next(ctx, request)
 					if ins == nil {
 						err = kerrors.ErrNoMoreInstance.WithCause(fmt.Errorf("last error: %w", lastErr))
@@ -243,6 +251,12 @@ func newUnaryLifecycleResolveMWBuilder(lbf *lbcache.BalancerFactory) endpoint.Mi
 							return makeTimeoutErr(tctx, start, tm)
 						}
 						p := gotLB.GetPicker()
+						if tctx.Err() != nil {
+							if r, ok := p.(internal.Reusable); ok {
+								r.Recycle()
+							}
+							return makeTimeoutErr(tctx, start, tm)
+						}
 						gotIns := p.Next(tctx, req)
 						if tctx.Err() != nil {
 							if r, ok := p.(internal.Reusable); ok {
@@ -289,6 +303,12 @@ func newUnaryLifecycleResolveMWBuilder(lbf *lbcache.BalancerFactory) endpoint.Mi
 								return makeTimeoutErr(tctx, start, tm)
 							}
 							p := lb.GetPicker()
+							if tctx.Err() != nil {
+								if r, ok := p.(internal.Reusable); ok {
+									r.Recycle()
+								}
+								return makeTimeoutErr(tctx, start, tm)
+							}
 							gotIns := p.Next(tctx, req)
 							if tctx.Err() != nil {
 								if r, ok := p.(internal.Reusable); ok {

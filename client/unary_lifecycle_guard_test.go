@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -615,5 +616,153 @@ func TestUnaryLifecyclePickerEnteredBeforeTimeoutRecycles(t *testing.T) {
 	}
 	if got := svr.calls.Load(); got != 0 {
 		t.Fatalf("server calls = %d, want 0", got)
+	}
+}
+
+func TestResolveBlockedGetPickerSkipsNextAndRecyclesOnce(t *testing.T) {
+	cases := []struct {
+		name      string
+		opts      func(addr string) []client.Option
+		retryOnce bool
+	}{
+		{
+			name: "proxyless_default",
+			opts: func(_ string) []client.Option {
+				return []client.Option{
+					client.WithUnaryLifecycle(&unaryHooks{prepareOnCaller: true}),
+					client.WithRPCTimeout(40 * time.Millisecond),
+				}
+			},
+		},
+		{
+			name: "proxyless_mw_timeout",
+			opts: func(_ string) []client.Option {
+				return []client.Option{
+					client.WithUnaryLifecycle(&unaryHooks{prepareOnCaller: true}),
+					client.WithUnaryMiddlewareTimeout(true),
+					client.WithRPCTimeout(40 * time.Millisecond),
+				}
+			},
+		},
+		{
+			name: "legacy_kitex",
+			opts: func(_ string) []client.Option {
+				return []client.Option{
+					client.WithRPCTimeout(40 * time.Millisecond),
+				}
+			},
+		},
+		{
+			name: "proxyless_retry_reselect",
+			opts: func(_ string) []client.Option {
+				return []client.Option{
+					client.WithUnaryLifecycle(&unaryHooks{prepareOnCaller: true}),
+					client.WithConnectTimeout(10 * time.Millisecond),
+					client.WithRPCTimeout(40 * time.Millisecond),
+				}
+			},
+			retryOnce: true,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			addr, svr := startUnaryServer(t, &unaryHooks{})
+			deadAddr := addr
+			if tc.retryOnce {
+				ln, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					t.Fatal(err)
+				}
+				deadAddr = ln.Addr().String()
+				_ = ln.Close()
+			}
+			release := make(chan struct{})
+			var releaseOnce atomic.Bool
+			unlock := func() {
+				if releaseOnce.CompareAndSwap(false, true) {
+					close(release)
+				}
+			}
+			t.Cleanup(unlock)
+
+			var getCalls, lateNextCalls, recycled atomic.Int32
+			resolver := &discovery.SynthesizedResolver{
+				TargetFunc: func(ctx context.Context, target rpcinfo.EndpointInfo) string {
+					return "blocked-getpicker-" + tc.name
+				},
+				ResolveFunc: func(ctx context.Context, desc string) (discovery.Result, error) {
+					instAddr := addr
+					if tc.retryOnce {
+						instAddr = deadAddr
+					}
+					return discovery.Result{
+						Cacheable: true,
+						CacheKey:  "blocked-getpicker-" + tc.name,
+						Instances: []discovery.Instance{discovery.NewInstance("tcp", instAddr, 10, nil)},
+					}, nil
+				},
+				NameFunc: func() string { return "blocked_getpicker_resolver_" + tc.name },
+			}
+			lb := &hookLoadbalancer{
+				name: "blocked_getpicker_lb_" + tc.name,
+				getPicker: func(res discovery.Result) loadbalance.Picker {
+					n := getCalls.Add(1)
+					if tc.retryOnce && n == 1 {
+						return &hookPicker{
+							next: func(ctx context.Context, req interface{}) discovery.Instance {
+								return res.Instances[0]
+							},
+						}
+					}
+					<-release
+					return &hookPicker{
+						next: func(ctx context.Context, req interface{}) discovery.Instance {
+							lateNextCalls.Add(1)
+							return res.Instances[0]
+						},
+						recycle: func() {
+							recycled.Add(1)
+						},
+					}
+				},
+			}
+			opts := []client.Option{
+				client.WithResolver(resolver),
+				client.WithLoadBalancer(lb),
+				client.WithTransportProtocol(transport.TTHeaderFramed),
+			}
+			opts = append(opts, tc.opts(addr)...)
+			cli, err := testservice.NewClient("blocked-getpicker-svc-"+tc.name, opts...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := &kt.Request{Message: "orig"}
+			_, err = cli.EchoPingPong(context.Background(), req)
+			if !kerrors.IsTimeoutError(err) {
+				t.Fatalf("expected timeout error from blocked GetPicker, got: %v", err)
+			}
+			req.Message = "REUSED-AFTER-RPC"
+			unlock()
+
+			deadline := time.Now().Add(500 * time.Millisecond)
+			for time.Now().Before(deadline) {
+				if recycled.Load() >= 1 {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+			time.Sleep(20 * time.Millisecond)
+			if got := lateNextCalls.Load(); got != 0 {
+				t.Fatalf("blocked picker Next called %d times after timeout, want 0", got)
+			}
+			if got := recycled.Load(); got != 1 {
+				t.Fatalf("blocked picker recycled = %d, want 1", got)
+			}
+			if got := svr.calls.Load(); got != 0 {
+				t.Fatalf("server calls = %d, want 0", got)
+			}
+		})
 	}
 }
