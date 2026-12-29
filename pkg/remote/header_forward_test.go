@@ -3,6 +3,7 @@ package remote
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"fmt"
 	"github.com/bytedance/gopkg/cloud/metainfo"
 	"testing"
@@ -126,5 +127,88 @@ func BenchmarkSharedForwardSnapshot(b *testing.B) {
 				})
 			}
 		}
+	}
+}
+
+func TestAppendForwardSnapshotHasForwardMetaFastPath(t *testing.T) {
+	ti := newTransInfo().(*transInfo)
+	h := enableShared(ti, false)
+	arena := make([]byte, 4096)
+	if !h.BindArenaRequestBlock(arena) {
+		t.Fatal("BindArenaRequestBlock failed")
+	}
+	h.SetIntPairs([]IntHeaderPair{
+		{ID: 3, Value: "caller-svc"},
+		{ID: 9, Value: "callee-svc"},
+	})
+	h.SetString(idlServiceHeaderKey, "MyIDLService")
+	if ti.shared.block.hasForwardMeta {
+		t.Fatal("expected hasForwardMeta=false before any RPC_PERSIST_/RPC_TRANSIT_ entry")
+	}
+
+	snap := forwardSnapshot(3, false)
+	if !h.AppendForwardSnapshot(snap) {
+		t.Fatal("AppendForwardSnapshot failed on block without forward metadata")
+	}
+	if !ti.shared.block.hasForwardMeta {
+		t.Fatal("expected hasForwardMeta=true after AppendForwardSnapshot")
+	}
+	// Duplicate snapshot must still fail via conflict scan.
+	if h.AppendForwardSnapshot(snap) {
+		t.Fatal("expected conflict after AppendForwardSnapshot")
+	}
+
+	// Deleting a forward meta entry leaves a tombstone; hasForwardMeta must stay true
+	// so R3 conflict detection still prevents duplicate re-insertion.
+	conflictKey := snap.Entries()[0].Key
+	h.DeleteString(conflictKey)
+	if !ti.shared.block.hasForwardMeta {
+		t.Fatal("expected hasForwardMeta to remain true after DeleteString tombstone")
+	}
+	if h.AppendForwardSnapshot(snap) {
+		t.Fatal("expected conflict on tombstoned forward meta key")
+	}
+
+	// Native append published into header counts must flip hasForwardMeta via sync().
+	ti2 := newTransInfo().(*transInfo)
+	h2 := enableShared(ti2, false)
+	arena2 := make([]byte, 4096)
+	if !h2.BindArenaRequestBlock(arena2) {
+		t.Fatal("BindArenaRequestBlock 2 failed")
+	}
+	h2.SetInt(3, "caller-svc")
+	_, _ = h2.SealArenaRequestBlock()
+	b := &ti2.shared.block
+	nativeKey, nativeVal := "RPC_PERSIST_native_probe", "v1"
+	keyAt := b.dataEnd
+	copy(arena2[keyAt:], nativeKey)
+	valAt := keyAt + len(nativeKey)
+	copy(arena2[valAt:], nativeVal)
+	newEnd := valAt + len(nativeVal)
+	newCount := b.count + 1
+	entryAt := len(arena2) - newCount*headerBlockEntrySize
+	ep := arena2[entryAt : entryAt+headerBlockEntrySize]
+	binary.LittleEndian.PutUint16(ep[0:], 2)
+	binary.LittleEndian.PutUint32(ep[4:], 0)
+	binary.LittleEndian.PutUint32(ep[8:], uint32(keyAt))
+	binary.LittleEndian.PutUint32(ep[12:], uint32(len(nativeKey)))
+	binary.LittleEndian.PutUint32(ep[16:], uint32(valAt))
+	binary.LittleEndian.PutUint32(ep[20:], uint32(len(nativeVal)))
+	binary.LittleEndian.PutUint32(arena2[8:], uint32(newEnd))
+	binary.LittleEndian.PutUint32(arena2[12:], uint32(newCount))
+
+	ctxConflict := metainfo.WithPersistentValue(context.Background(), "native_probe", "conflict")
+	_, snapConflict := metainfo.SnapshotForward(ctxConflict)
+	if h2.AppendForwardSnapshot(snapConflict) {
+		t.Fatal("expected conflict against native-appended forward metadata")
+	}
+	if !b.hasForwardMeta {
+		t.Fatal("expected sync() on count growth to set hasForwardMeta=true")
+	}
+
+	ctxDisjoint := metainfo.WithPersistentValue(context.Background(), "other_key", "ok")
+	_, snapDisjoint := metainfo.SnapshotForward(ctxDisjoint)
+	if !h2.AppendForwardSnapshot(snapDisjoint) {
+		t.Fatal("expected disjoint snapshot append after sync() to succeed")
 	}
 }

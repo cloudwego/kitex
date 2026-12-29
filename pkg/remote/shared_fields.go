@@ -91,6 +91,8 @@ func (s *sharedFields) bindNative(data []byte, infoSize int, shortKeys, metaMask
 	}
 	b.data = data
 	b.native = true
+	b.extSlotsUnreliable = true
+	b.hasForwardMeta = count > 0
 	b.used = true
 	b.grown = false
 	b.dataEnd = dataEnd
@@ -129,6 +131,8 @@ func (s *sharedFields) sync() {
 	if b.count != oldCount {
 		b.idlServiceEntry = 0
 		b.idlServiceKnown = false
+		b.hasForwardMeta = true
+		b.extSlotsUnreliable = true
 	}
 	if b.metaMaskValid || b.metaMaskExtValid {
 		// The native writer appends entries; fold the new indices into the
@@ -304,13 +308,14 @@ func (s *sharedFields) findString(key string) []byte {
 	// Fixed string keys keep a slot in the block head; hit it before the
 	// linear scan. The slot table stores the latest entry per key.
 	if slot := headerBlockStringSlot(key); slot >= headerBlockIntSlots {
-		if at := int(binary.LittleEndian.Uint16(b.data[headerBlockSlots+2*slot:])); at == 0 {
-			return nil
-		} else {
+		if at := int(binary.LittleEndian.Uint16(b.data[headerBlockSlots+2*slot:])); at != 0 {
 			e := s.entry(at - 1)
 			if binary.LittleEndian.Uint16(e) == strKind && s.span(e[8:]) == key {
 				return e
 			}
+			return nil
+		}
+		if slot < headerBlockBaseSlotLimit || !b.extSlotsUnreliable {
 			return nil
 		}
 	}
@@ -494,7 +499,7 @@ func (s *sharedFields) setStringPairs(kvs []string) bool {
 				key, value := kvs[i], kvs[i+1]
 				slot := headerBlockStringSlot(key)
 				var e []byte
-				if slot >= headerBlockIntSlots {
+				if slot >= headerBlockIntSlots && (slot < headerBlockBaseSlotLimit || !b.extSlotsUnreliable) {
 					if at := int(binary.LittleEndian.Uint16(data[headerBlockSlots+2*slot:])); at != 0 {
 						cand := s.entry(at - 1)
 						if binary.LittleEndian.Uint16(cand) == strKind && s.span(cand[8:]) == key {

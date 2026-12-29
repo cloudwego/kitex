@@ -1458,7 +1458,7 @@ func (a HeaderAccess) AppendForwardSnapshot(snap *metainfo.ForwardMetaSnapshot) 
 	kind, _ := s.kinds()
 	// Native may have changed the block since the previous access. Only
 	// forward-prefixed strings can overlap this snapshot.
-	skipConflict := b.count == 0
+	skipConflict := b.count == 0 || !b.hasForwardMeta
 	if !skipConflict {
 		for i := 0; i < b.count; i++ {
 			e := s.entry(i)
@@ -1541,6 +1541,7 @@ func (a HeaderAccess) AppendForwardSnapshot(snap *metainfo.ForwardMetaSnapshot) 
 	}
 	b.dataEnd = dataEnd
 	b.count = count
+	b.hasForwardMeta = true
 	if trackMeta {
 		b.metaMaskCount = count
 	}

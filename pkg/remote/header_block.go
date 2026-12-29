@@ -1,6 +1,11 @@
 package remote
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"strings"
+
+	"github.com/bytedance/gopkg/cloud/metainfo"
+)
 
 const idlServiceHeaderKey = "isn"
 
@@ -13,6 +18,7 @@ const (
 	headerBlockMetadataSize   = headerBlockMetadataFields + 1
 	headerBlockSlots          = 168
 	headerBlockIntSlots       = 32
+	headerBlockBaseSlotLimit  = 50
 	headerBlockSlotCount      = 76
 	headerBlockInitialSize    = 1024
 	// A request header block usually carries ~45 entries plus metadata and
@@ -64,10 +70,23 @@ type headerBlock struct {
 	// connection slot. Such a block must never be zeroed, pinned or grown in
 	// place; ensure() copies it into Go storage before the first append.
 	native bool
+	// extSlotsUnreliable is true when an externally/natively populated block may
+	// omit extended slots 50..53 (older SOs), so misses on slots >= 50 must
+	// fall back to linear/index lookup. Go-owned blocks and capability-gated SOs
+	// leave this false.
+	extSlotsUnreliable bool
+	// hasForwardMeta is monotonic per block lifecycle: true once any RPC_PERSIST_/
+	// RPC_TRANSIT_ entry or native-side entry may exist (including tombstones).
+	hasForwardMeta bool
 	// externalGrow optionally upgrades an externally bound request block
 	// (e.g. an egress ring inline buffer -> dynamic mmap chunk) in place so
 	// header overflow avoids Go heap allocation and a second copy.
 	externalGrow func(minCap int, copyInto func(dst []byte)) []byte
+}
+
+func isForwardMetaKey(key string) bool {
+	return len(key) >= 12 && key[:4] == "RPC_" &&
+		(strings.HasPrefix(key, metainfo.PrefixPersistent) || strings.HasPrefix(key, metainfo.PrefixTransient))
 }
 
 func (b *headerBlock) recycle() {
@@ -76,6 +95,8 @@ func (b *headerBlock) recycle() {
 		b.metaMask, b.metaMaskExt, b.metaMaskValid, b.metaMaskExtValid, b.metaMaskCount = 0, [3]uint64{}, false, false, 0
 		b.idlServiceEntry = 0
 		b.idlServiceKnown = false
+		b.extSlotsUnreliable = false
+		b.hasForwardMeta = false
 		b.externalGrow = nil
 		return
 	}
@@ -112,6 +133,8 @@ func (b *headerBlock) reset() {
 	b.metaMaskCount = 0
 	b.idlServiceEntry = 0
 	b.idlServiceKnown = false
+	b.extSlotsUnreliable = false
+	b.hasForwardMeta = false
 	b.externalGrow = nil
 	if b.external {
 		b.data, b.dataEnd, b.count, b.used, b.grown, b.external = nil, 0, 0, false, false, false
@@ -222,13 +245,20 @@ func (b *headerBlock) put(value string) uint32 {
 func headerBlockStringSlot(key string) int {
 	switch len(key) {
 	case 2:
-		if key == "sc" {
+		switch key {
+		case "sc":
 			return headerBlockIntSlots + 6
+		case "tc":
+			return headerBlockIntSlots + 18
+		case "ti":
+			return headerBlockIntSlots + 19
 		}
 	case 3:
 		switch key {
 		case "rip":
 			return headerBlockIntSlots + 10
+		case "tvr":
+			return headerBlockIntSlots + 20
 		case "mct":
 			return headerBlockIntSlots + 15
 		case "mtt":
@@ -245,8 +275,11 @@ func headerBlockStringSlot(key string) int {
 			return headerBlockIntSlots + 7
 		}
 	case 6:
-		if key == "s_scpu" {
+		switch key {
+		case "s_scpu":
 			return headerBlockIntSlots + 14
+		case "to_env":
+			return headerBlockIntSlots + 21
 		}
 	case 10:
 		if key == "serv_level" {
@@ -295,6 +328,9 @@ func (b *headerBlock) append(kind, id uint16, op uint32, key, value string, slot
 		return 0, false
 	}
 	b.used = true
+	if isForwardMetaKey(key) {
+		b.hasForwardMeta = true
+	}
 	if b.shortKeysKnown && len(key) > 0 && len(key) <= 8 {
 		b.shortKeys |= shortKeyBit(key)
 	}
@@ -458,6 +494,8 @@ func (a HeaderAccess) BindArenaRequestBlock(buf []byte) bool {
 	s.block.grown = false
 	s.block.external = true
 	s.block.externalGrow = nil
+	s.block.extSlotsUnreliable = false
+	s.block.hasForwardMeta = false
 	s.block.shortKeysKnown = false
 	s.block.shortKeys = 0
 	return true
@@ -496,8 +534,16 @@ func (a HeaderAccess) SealArenaRequestBlock() ([]byte, bool) {
 }
 
 // BindArenaResponseBlock binds a C++-populated external header block for
-// zero-copy ReadMeta access without decoding TTHeader in Go.
+// zero-copy ReadMeta access without decoding TTHeader in Go. Extended target
+// slots (50..53) default to untrusted fallback for legacy callers / older SOs.
 func (a HeaderAccess) BindArenaResponseBlock(buf []byte) bool {
+	return a.BindArenaResponseBlockWithExtSlots(buf, false)
+}
+
+// BindArenaResponseBlockWithExtSlots binds a C++-populated external header
+// block. When extSlotsAuthoritative is true, native guarantees slots 50..53
+// (tc, ti, tvr, to_env) are authoritative so zero slots short-circuit misses.
+func (a HeaderAccess) BindArenaResponseBlockWithExtSlots(buf []byte, extSlotsAuthoritative bool) bool {
 	ti, ok := a.info.(*transInfo)
 	if !ok || ti.shared == nil || len(buf) < headerBlockHeadSize {
 		return false
@@ -523,6 +569,8 @@ func (a HeaderAccess) BindArenaResponseBlock(buf []byte) bool {
 	s.block.grown = false
 	s.block.external = true
 	s.block.externalGrow = nil
+	s.block.extSlotsUnreliable = !extSlotsAuthoritative
+	s.block.hasForwardMeta = count > 0
 	s.block.shortKeysKnown = false
 	s.block.shortKeys = 0
 	s.block.idlServiceEntry = 0
@@ -551,6 +599,8 @@ func (a HeaderAccess) DetachArenaBlock() {
 		s.block.grown = false
 		s.block.external = false
 		s.block.externalGrow = nil
+		s.block.extSlotsUnreliable = false
+		s.block.hasForwardMeta = false
 		s.block.shortKeysKnown = false
 		s.block.idlServiceEntry = 0
 		s.block.idlServiceKnown = false
