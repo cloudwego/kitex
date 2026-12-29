@@ -114,3 +114,38 @@ func TestAppendMD(t *testing.T) {
 		test.Assert(t, md.Get("k2")[0] == "v3")
 	})
 }
+
+func TestEarlyHintsOutgoingContext(t *testing.T) {
+	ctx := context.Background()
+	test.Assert(t, EarlyHintsFromContext(ctx) == nil)
+
+	parentMD := Pairs("request-id", "parent")
+	childMD := Pairs("request-id", "child")
+	var got string
+	parent := parentMD.NewOutgoingContextWithEarlyHints(ctx, func(MD) { got = "parent" })
+
+	// A new stream can opt out without changing the parent stream.
+	child := childMD.NewOutgoingContextWithEarlyHints(parent, nil)
+	test.Assert(t, EarlyHintsFromContext(child) == nil)
+	md, ok := FromOutgoingContext(child)
+	test.Assert(t, ok)
+	test.DeepEqual(t, md, childMD)
+	EarlyHintsFromContext(parent)(nil)
+	test.Assert(t, got == "parent")
+
+	// Preserve the caller's callback when installing outgoing metadata.
+	explicit := WithEarlyHints(parent, func(MD) { got = "caller" })
+	md, ok = FromOutgoingContext(explicit)
+	test.Assert(t, ok)
+	test.DeepEqual(t, md, parentMD)
+	child = childMD.NewOutgoingContextWithEarlyHints(explicit, nil)
+	EarlyHintsFromContext(child)(nil)
+	test.Assert(t, got == "caller")
+
+	// An installed stream callback takes precedence for this stream only.
+	subscribed := childMD.NewOutgoingContextWithEarlyHints(explicit, func(MD) { got = "child" })
+	EarlyHintsFromContext(subscribed)(nil)
+	test.Assert(t, got == "child")
+	EarlyHintsFromContext(explicit)(nil)
+	test.Assert(t, got == "caller")
+}
