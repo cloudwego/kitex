@@ -59,6 +59,19 @@ type UnaryLifecycle interface {
 	ServerComplete(context.Context, *UnaryCall) error
 }
 
+type UnaryIngressPreDecode interface {
+	HasPreDecode(call *UnaryCall) bool
+	ServerPreDecode(ctx context.Context, call *UnaryCall) (replaceBody []byte, skipDecode bool, err error)
+}
+
+type PayloadReplacer interface {
+	ReplacePayload(body []byte)
+}
+
+type UnaryPayloadHeaderPeeker interface {
+	PeekUnaryRequestHeader(ctx context.Context, msg Message, in ByteBuffer) (ok bool, err error)
+}
+
 // UnaryLifecyclePrepareOnCaller is an optional extension for lifecycles whose
 // ClientPrepare is safe to run on the calling goroutine even when the RPC
 // timeout is locked. Implementations must keep ClientPrepare context-aware:
@@ -206,6 +219,7 @@ type UnaryCall struct {
 	ResponseWireProtocol transport.Protocol
 	Started              bool
 	Finished             bool
+	RequestBodyReplaced  bool
 	// WriteDeferred means the transport owns the write result and completes
 	// the lifecycle after the send resolves. The request epilogue must not
 	// complete, recycle or reset this call.

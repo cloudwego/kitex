@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"fmt"
 
+	"github.com/cloudwego/gopkg/protocol/thrift"
 	"github.com/cloudwego/gopkg/protocol/ttheader"
 	"github.com/cloudwego/netpoll"
 
@@ -374,6 +375,56 @@ func (c *defaultCodec) DecodeMeta(ctx context.Context, message remote.Message, i
 		}
 	}
 	return nil
+}
+
+// PeekUnaryRequestHeader peeks the leading binary Thrift CALL header without
+// advancing in so a pre-decode ingress lifecycle can inspect/rewrite the raw
+// request before DecodePayload unmarshals it.
+func (c *defaultCodec) PeekUnaryRequestHeader(ctx context.Context, message remote.Message, in remote.ByteBuffer) (bool, error) {
+	if message == nil || message.RPCRole() != remote.Server {
+		return false, nil
+	}
+	ri := message.RPCInfo()
+	if ri == nil || ri.Config() == nil ||
+		ri.Config().PayloadCodec() != serviceinfo.Thrift ||
+		ri.Config().TransportProtocol()&transport.TTHeader == 0 {
+		return false, nil
+	}
+	payloadLen := message.PayloadLen()
+	if payloadLen < 12 {
+		return false, nil
+	}
+	prefix, err := in.Peek(2 * Size32)
+	if err != nil {
+		return false, nil
+	}
+	header := binary.BigEndian.Uint32(prefix)
+	msgType := thrift.TMessageType(header & 0xff)
+	if header&MagicMask != ThriftV1Magic || msgType != thrift.CALL {
+		return false, nil
+	}
+	nameLen := int(int32(binary.BigEndian.Uint32(prefix[Size32:])))
+	if nameLen <= 0 || nameLen > payloadLen-12 {
+		return false, nil
+	}
+	env, err := in.Peek(12 + nameLen)
+	if err != nil {
+		return false, nil
+	}
+	seqID := int32(binary.BigEndian.Uint32(env[8+nameLen:]))
+	if err := UpdateMsgType(uint32(msgType), message); err != nil {
+		return false, err
+	}
+	if err := SetOrCheckSeqID(seqID, message); err != nil {
+		return false, err
+	}
+	if _, err := SetOrCheckMethodNameBytes(ctx, env[8:8+nameLen], message); err != nil {
+		return false, err
+	}
+	if call := remote.UnaryCallForMessage(ctx, message); call != nil {
+		call.RequestWire.MessageType = uint32(message.MessageType())
+	}
+	return true, nil
 }
 
 // DecodePayload decode payload

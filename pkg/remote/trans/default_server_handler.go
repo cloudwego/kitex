@@ -54,6 +54,8 @@ func NewDefaultSvrTransHandler(opt *remote.ServerOption, ext Extension) (remote.
 		ext:           ext,
 	}
 	svrHdlr.metaDecoder, _ = opt.Codec.(remote.MetaDecoder)
+	svrHdlr.headerPeeker, _ = opt.Codec.(remote.UnaryPayloadHeaderPeeker)
+	svrHdlr.preDecoder, _ = opt.UnaryLifecycle.(remote.UnaryIngressPreDecode)
 	svrHdlr.wirePreparer, _ = opt.Codec.(interface {
 		PrepareUnaryWire(context.Context, remote.Message, *remote.UnaryCall) error
 	})
@@ -72,6 +74,8 @@ type svrTransHandler struct {
 	inkHdlFunc    endpoint.Endpoint
 	codec         remote.Codec
 	metaDecoder   remote.MetaDecoder
+	headerPeeker  remote.UnaryPayloadHeaderPeeker
+	preDecoder    remote.UnaryIngressPreDecode
 	wirePreparer  interface {
 		PrepareUnaryWire(context.Context, remote.Message, *remote.UnaryCall) error
 	}
@@ -386,6 +390,7 @@ func (t *svrTransHandler) Read(ctx context.Context, conn net.Conn, recvMsg remot
 	}()
 	rpcinfo.Record(ctx, ri, stats.ReadStart, nil)
 
+	var preDecoded bool
 	bufReader = t.ext.NewReadByteBuffer(ctx, conn, recvMsg)
 	if codec := t.metaDecoder; codec != nil {
 		if err = codec.DecodeMeta(ctx, recvMsg, bufReader); err == nil {
@@ -394,16 +399,64 @@ func (t *svrTransHandler) Read(ctx context.Context, conn net.Conn, recvMsg remot
 				ctx, tags = t.opt.ProfilerTransInfoTagging(ctx, recvMsg)
 				ctx = t.opt.Profiler.Tag(ctx, tags...)
 			}
-			err = codec.DecodePayload(ctx, recvMsg, bufReader)
+			if t.preDecoder != nil && t.headerPeeker != nil {
+				if call := remote.UnaryCallForMessage(ctx, recvMsg); call != nil && t.preDecoder.HasPreDecode(call) {
+					if replacer, ok := bufReader.(remote.PayloadReplacer); ok {
+						var peeked bool
+						peeked, err = t.headerPeeker.PeekUnaryRequestHeader(ctx, recvMsg, bufReader)
+						if err == nil && peeked {
+							if err = remote.CheckUnaryLifecycle(ri); err == nil {
+								readEnd = time.Now()
+								call.ReadEnd = readEnd
+								call.Started = true
+								call.FailureStage = remote.UnaryFailurePrepare
+								var replaceBody []byte
+								var skipDecode bool
+								var berr error
+								replaceBody, skipDecode, berr = t.preDecoder.ServerPreDecode(ctx, call)
+								preDecoded = true
+								if berr != nil {
+									call.Err = berr
+									return ctx, nil
+								}
+								call.FailureStage = remote.UnaryFailureNone
+								if !t.sharedHeaders || ri.Config().TransportProtocol()&transport.TTHeader == 0 {
+									remote.RefreshUnaryRPCInfo(recvMsg, conn)
+								} else if call.FusedBegin == nil {
+									remote.CorrectUnaryRPCInfo(recvMsg, conn, call.ChangedFields, call.ChangedFieldsKnown)
+								}
+								if replaceBody != nil {
+									replacer.ReplacePayload(replaceBody)
+									recvMsg.SetPayloadLen(len(replaceBody))
+									call.RequestBodyReplaced = true
+								}
+								if skipDecode {
+									return ctx, nil
+								}
+							}
+						}
+					}
+				}
+			}
+			if err == nil {
+				err = codec.DecodePayload(ctx, recvMsg, bufReader)
+			}
 		}
 	} else {
 		err = t.codec.Decode(ctx, recvMsg, bufReader)
 	}
 	if err != nil {
+		if preDecoded {
+			if call := remote.UnaryCallForMessage(ctx, recvMsg); call != nil && call.RequestBodyReplaced {
+				call.FailureStage = remote.UnaryFailurePrepare
+				call.Err = err
+				return ctx, nil
+			}
+		}
 		recvMsg.Tags()[remote.ReadFailed] = true
 		return ctx, err
 	}
-	if t.hasLifecycle {
+	if t.hasLifecycle && !preDecoded {
 		if call := remote.UnaryCallForMessage(ctx, recvMsg); call != nil {
 			if err = remote.CheckUnaryLifecycle(ri); err != nil {
 				return ctx, err

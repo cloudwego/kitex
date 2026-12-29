@@ -281,11 +281,17 @@ func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in r
 				if dataLen < 0 {
 					dataLen = 0
 				}
+				checkSize := clientReply
+				if !checkSize && proxyless {
+					if call := remote.UnaryCallForMessage(ctx, message); call != nil && call.RequestBodyReplaced {
+						checkSize = true
+					}
+				}
 				ri := message.RPCInfo()
 				rpcinfo.Record(ctx, ri, stats.WaitReadStart, nil)
 				if !c.IsSet(FrugalRead) && c.IsSet(FastRead) && c.IsDataLenDeterministic(dataLen) {
 					if fc, ok := data.(thrift.FastCodec); ok {
-						err = fastUnmarshalCodec(in, fc, dataLen, clientReply)
+						err = fastUnmarshalCodec(in, fc, dataLen, checkSize)
 						rpcinfo.Record(ctx, ri, stats.WaitReadFinish, err)
 						return err
 					}
@@ -296,7 +302,7 @@ func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in r
 						err = remote.NewTransError(remote.ProtocolError, err)
 					}
 				} else {
-					err = c.decodeThriftData(ctx, in, data, dataLen, clientReply)
+					err = c.decodeThriftData(ctx, in, data, dataLen, checkSize)
 				}
 				rpcinfo.Record(ctx, ri, stats.WaitReadFinish, err)
 				return err
@@ -362,6 +368,12 @@ func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in r
 		dataLen = 0
 	}
 
+	checkSize := clientReply
+	if !checkSize && proxyless {
+		if call := remote.UnaryCallForMessage(ctx, message); call != nil && call.RequestBodyReplaced {
+			checkSize = true
+		}
+	}
 	ri := message.RPCInfo()
 	rpcinfo.Record(ctx, ri, stats.WaitReadStart, nil)
 	if msg, ok := data.(generic.ThriftReader); ok {
@@ -370,7 +382,7 @@ func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in r
 			err = remote.NewTransError(remote.ProtocolError, err)
 		}
 	} else {
-		err = c.decodeThriftData(ctx, in, data, dataLen, clientReply)
+		err = c.decodeThriftData(ctx, in, data, dataLen, checkSize)
 	}
 	rpcinfo.Record(ctx, ri, stats.WaitReadFinish, err)
 	if err != nil {
