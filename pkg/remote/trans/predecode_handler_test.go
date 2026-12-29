@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/cloudwego/kitex/internal/mocks"
 	"github.com/cloudwego/kitex/pkg/remote"
@@ -90,8 +91,14 @@ func TestServerHandlerPreDecodeLifecycle(t *testing.T) {
 		rb := &preDecodeByteBuf{ByteBuffer: remote.NewReaderWriterBuffer(64), data: []byte("orig")}
 		lc := &preDecodeLifecycle{hasPre: true, preDecodeFn: lcFn}
 		c := &preDecodeMockCodec{
-			decodeMetaFn: func(context.Context, remote.Message, remote.ByteBuffer) error { return nil },
-			peekFn:       func(context.Context, remote.Message, remote.ByteBuffer) (bool, error) { return peekOK, nil },
+			decodeMetaFn: func(_ context.Context, msg remote.Message, in remote.ByteBuffer) error {
+				_, _ = in.WriteBinary([]byte("0123456789abcdef"))
+				_ = in.Flush()
+				_, _ = in.Next(12)
+				msg.SetPayloadLen(20)
+				return nil
+			},
+			peekFn: func(context.Context, remote.Message, remote.ByteBuffer) (bool, error) { return peekOK, nil },
 			decodePayloadFn: func(_ context.Context, _ remote.Message, in remote.ByteBuffer) error {
 				decodeCalls++
 				return decodeFn(in.(*preDecodeByteBuf))
@@ -148,6 +155,39 @@ func TestServerHandlerPreDecodeLifecycle(t *testing.T) {
 		}
 	})
 
+	t.Run("forward_decode_error_sets_call_err_and_read_failed", func(t *testing.T) {
+		badErr := io.ErrUnexpectedEOF
+		call, msg, decC, sbC, err := runCase(t, true,
+			func(context.Context, *remote.UnaryCall) ([]byte, bool, error) { return nil, false, nil },
+			func(*preDecodeByteBuf) error { return badErr },
+		)
+		if !errors.Is(err, badErr) || !errors.Is(call.Err, badErr) || call.FailureStage != remote.UnaryFailurePrepare || decC != 1 || sbC != 0 || call.RequestBodyReplaced || msg.Tags()[remote.ReadFailed] != true {
+			t.Fatalf("unexpected forward decode error result: err=%v callErr=%v stage=%v dec=%d sb=%d replaced=%v rf=%v",
+				err, call.Err, call.FailureStage, decC, sbC, call.RequestBodyReplaced, msg.Tags()[remote.ReadFailed])
+		}
+	})
+
+	t.Run("modify_preserves_wire_recv_size_and_updates_read_end", func(t *testing.T) {
+		var tDuring time.Time
+		call, msg, decC, sbC, err := runCase(t, true,
+			func(context.Context, *remote.UnaryCall) ([]byte, bool, error) { return []byte("modified"), false, nil },
+			func(*preDecodeByteBuf) error {
+				time.Sleep(2 * time.Millisecond)
+				tDuring = time.Now()
+				return nil
+			},
+		)
+		if err != nil || call.Err != nil || decC != 1 || sbC != 0 || !call.RequestBodyReplaced {
+			t.Fatalf("unexpected modify result: err=%v callErr=%v dec=%d sb=%d replaced=%v", err, call.Err, decC, sbC, call.RequestBodyReplaced)
+		}
+		if gotSize := msg.RPCInfo().Stats().RecvSize(); gotSize != 32 {
+			t.Fatalf("RecvSize=%d, want 32 (original wire size)", gotSize)
+		}
+		if call.ReadEnd.Before(tDuring) {
+			t.Fatalf("ReadEnd=%v occurred before DecodePayload finished at %v", call.ReadEnd, tDuring)
+		}
+	})
+
 	t.Run("reject_skips_decode_payload", func(t *testing.T) {
 		rejErr := remote.NewTransErrorWithMsg(6, "policy")
 		call, msg, decC, sbC, err := runCase(t, true,
@@ -159,6 +199,9 @@ func TestServerHandlerPreDecodeLifecycle(t *testing.T) {
 		)
 		if err != nil || call.Err != rejErr || call.FailureStage != remote.UnaryFailureBusiness || decC != 0 || sbC != 0 || msg.Tags()[remote.ReadFailed] != nil {
 			t.Fatalf("unexpected reject result: err=%v callErr=%v stage=%v dec=%d sb=%d", err, call.Err, call.FailureStage, decC, sbC)
+		}
+		if gotSize := msg.RPCInfo().Stats().RecvSize(); gotSize != 32 {
+			t.Fatalf("RecvSize=%d on Reject, want 32", gotSize)
 		}
 	})
 

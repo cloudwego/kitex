@@ -423,6 +423,7 @@ func (c *defaultCodec) PeekUnaryRequestHeader(ctx context.Context, message remot
 	}
 	if call := remote.UnaryCallForMessage(ctx, message); call != nil {
 		call.RequestWire.MessageType = uint32(message.MessageType())
+		call.RequestHeaderPeeked = true
 	}
 	return true, nil
 }
@@ -430,8 +431,10 @@ func (c *defaultCodec) PeekUnaryRequestHeader(ctx context.Context, message remot
 // DecodePayload decode payload
 func (c *defaultCodec) DecodePayload(ctx context.Context, message remote.Message, in remote.ByteBuffer) error {
 	proxyless := remote.IsProxylessMessage(message)
+	var bodyReplaced bool
 	if proxyless {
 		if call := remote.UnaryCallForMessage(ctx, message); call != nil {
+			bodyReplaced = call.RequestBodyReplaced
 			tp := message.RPCInfo().Config().TransportProtocol()
 			if message.RPCRole() == remote.Client && call.DeclaredProtocol != 0 {
 				// The adapter may have changed the effective egress protocol (for
@@ -453,8 +456,12 @@ func (c *defaultCodec) DecodePayload(ctx context.Context, message remote.Message
 	}
 	defer func() {
 		if ri := message.RPCInfo(); ri != nil {
-			if ms := rpcinfo.AsMutableRPCStats(ri.Stats()); ms != nil {
-				ms.SetRecvSize(uint64(in.ReadLen()))
+			if st := ri.Stats(); st != nil {
+				if !bodyReplaced || st.RecvSize() == 0 {
+					if ms := rpcinfo.AsMutableRPCStats(st); ms != nil {
+						ms.SetRecvSize(uint64(in.ReadLen()))
+					}
+				}
 			}
 		}
 	}()

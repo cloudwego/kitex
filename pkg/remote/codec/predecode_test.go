@@ -94,28 +94,69 @@ func TestPeekUnaryRequestHeaderAndFallback(t *testing.T) {
 			readBefore, buf.ReadLen(), readableBefore, buf.ReadableLen())
 	}
 	inv := msg.RPCInfo().Invocation()
-	if inv.MethodName() != "Mock" || inv.SeqID() != 77 || inv.MethodInfo() == nil || call.RequestWire.MessageType != uint32(remote.Call) {
-		t.Fatalf("unexpected peeked invocation: method=%q seq=%d mi=%v wt=%d",
-			inv.MethodName(), inv.SeqID(), inv.MethodInfo(), call.RequestWire.MessageType)
+	if !call.RequestHeaderPeeked || inv.MethodName() != "Mock" || inv.SeqID() != 77 || inv.MethodInfo() == nil || call.RequestWire.MessageType != uint32(remote.Call) {
+		t.Fatalf("unexpected peeked invocation: peeked=%v method=%q seq=%d mi=%v wt=%d",
+			call.RequestHeaderPeeked, inv.MethodName(), inv.SeqID(), inv.MethodInfo(), call.RequestWire.MessageType)
 	}
 
 	// Oneway must decline pre-decode peek so it follows normal path.
 	onewayWire := makeTTHeaderFramedThriftReq(t, thrift.ONEWAY, "Mock", 78, []byte{0x00})
-	owMsg, _, owBuf := newMsg(transport.TTHeaderFramed, onewayWire)
+	owMsg, owCall, owBuf := newMsg(transport.TTHeaderFramed, onewayWire)
 	if err := dc.DecodeMeta(ctx, owMsg, owBuf); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := dc.PeekUnaryRequestHeader(ctx, owMsg, owBuf); ok || err != nil {
-		t.Fatalf("expected Oneway peek=(false,nil), got (%v,%v)", ok, err)
+	if ok, err := dc.PeekUnaryRequestHeader(ctx, owMsg, owBuf); ok || err != nil || owCall.RequestHeaderPeeked {
+		t.Fatalf("expected Oneway peek=(false,nil,peeked=false), got (%v,%v,%v)", ok, err, owCall.RequestHeaderPeeked)
 	}
 
 	// Bare Framed (without TTHeader) must also decline pre-decode peek.
 	framedBody := wire[len(wire)-(4+12+4+1):]
-	rawMsg, _, rawBuf := newMsg(transport.Framed, framedBody)
+	rawMsg, rawCall, rawBuf := newMsg(transport.Framed, framedBody)
 	if err := dc.DecodeMeta(ctx, rawMsg, rawBuf); err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := dc.PeekUnaryRequestHeader(ctx, rawMsg, rawBuf); ok || err != nil {
-		t.Fatalf("expected bare Framed peek=(false,nil), got (%v,%v)", ok, err)
+	if ok, err := dc.PeekUnaryRequestHeader(ctx, rawMsg, rawBuf); ok || err != nil || rawCall.RequestHeaderPeeked {
+		t.Fatalf("expected bare Framed peek=(false,nil,peeked=false), got (%v,%v,%v)", ok, err, rawCall.RequestHeaderPeeked)
+	}
+}
+
+func TestDecodePayloadPreservesPreDecodeRecvSize(t *testing.T) {
+	dc := NewDefaultCodec().(*defaultCodec)
+	newCallMsg := func(preSetSize uint64) (remote.Message, remote.ByteBuffer) {
+		cfg := rpcinfo.NewRPCConfig()
+		cfg.(rpcinfo.MutableRPCConfig).SetPayloadCodec(serviceinfo.Thrift)
+		_ = cfg.(rpcinfo.MutableRPCConfig).SetTransportProtocol(transport.TTHeaderFramed)
+		ri := rpcinfo.NewRPCInfo(nil, rpcinfo.NewEndpointInfo("", "", nil, nil), rpcinfo.NewServerInvocation(), cfg, rpcinfo.NewRPCStats())
+		if preSetSize > 0 {
+			rpcinfo.AsMutableRPCStats(ri.Stats()).SetRecvSize(preSetSize)
+		}
+		msg := remote.NewMessage(nil, ri, remote.Call, remote.Server)
+		remote.MarkProxylessMessage(msg)
+		call := &remote.UnaryCall{Request: msg, RequestBodyReplaced: true}
+		remote.SetMessageUnaryCall(msg, call)
+		msg.SetPayloadCodec(testPreDecodePayloadCodec{
+			unmarshalFn: func(_ context.Context, _ remote.Message, in remote.ByteBuffer) error {
+				_, err := in.Next(8)
+				return err
+			},
+		})
+		buf := remote.NewReaderBuffer([]byte("12345678"))
+		return msg, buf
+	}
+
+	msgPreset, bufPreset := newCallMsg(50)
+	if err := dc.DecodePayload(context.Background(), msgPreset, bufPreset); err != nil {
+		t.Fatal(err)
+	}
+	if got := msgPreset.RPCInfo().Stats().RecvSize(); got != 50 {
+		t.Fatalf("RecvSize=%d, want preserved 50", got)
+	}
+
+	msgUnset, bufUnset := newCallMsg(0)
+	if err := dc.DecodePayload(context.Background(), msgUnset, bufUnset); err != nil {
+		t.Fatal(err)
+	}
+	if got := msgUnset.RPCInfo().Stats().RecvSize(); got != 8 {
+		t.Fatalf("RecvSize=%d, want 8 when unset", got)
 	}
 }

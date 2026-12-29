@@ -219,6 +219,7 @@ type UnaryCall struct {
 	ResponseWireProtocol transport.Protocol
 	Started              bool
 	Finished             bool
+	RequestHeaderPeeked  bool
 	RequestBodyReplaced  bool
 	// WriteDeferred means the transport owns the write result and completes
 	// the lifecycle after the send resolves. The request epilogue must not

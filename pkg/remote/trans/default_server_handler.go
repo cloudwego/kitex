@@ -406,6 +406,9 @@ func (t *svrTransHandler) Read(ctx context.Context, conn net.Conn, recvMsg remot
 						peeked, err = t.headerPeeker.PeekUnaryRequestHeader(ctx, recvMsg, bufReader)
 						if err == nil && peeked {
 							if err = remote.CheckUnaryLifecycle(ri); err == nil {
+								if ms := rpcinfo.AsMutableRPCStats(ri.Stats()); ms != nil {
+									ms.SetRecvSize(uint64(bufReader.ReadLen() + recvMsg.PayloadLen()))
+								}
 								readEnd = time.Now()
 								call.ReadEnd = readEnd
 								call.Started = true
@@ -440,6 +443,12 @@ func (t *svrTransHandler) Read(ctx context.Context, conn net.Conn, recvMsg remot
 			}
 			if err == nil {
 				err = codec.DecodePayload(ctx, recvMsg, bufReader)
+				if preDecoded {
+					readEnd = time.Now()
+					if call := remote.UnaryCallForMessage(ctx, recvMsg); call != nil {
+						call.ReadEnd = readEnd
+					}
+				}
 			}
 		}
 	} else {
@@ -447,10 +456,12 @@ func (t *svrTransHandler) Read(ctx context.Context, conn net.Conn, recvMsg remot
 	}
 	if err != nil {
 		if preDecoded {
-			if call := remote.UnaryCallForMessage(ctx, recvMsg); call != nil && call.RequestBodyReplaced {
+			if call := remote.UnaryCallForMessage(ctx, recvMsg); call != nil {
 				call.FailureStage = remote.UnaryFailurePrepare
 				call.Err = err
-				return ctx, nil
+				if call.RequestBodyReplaced {
+					return ctx, nil
+				}
 			}
 		}
 		recvMsg.Tags()[remote.ReadFailed] = true

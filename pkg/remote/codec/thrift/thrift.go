@@ -253,8 +253,32 @@ func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in r
 					return remote.NewTransErrorWithMsg(remote.InvalidMessageTypeException,
 						fmt.Sprintf("client side, invalid message type %d", msgType))
 				}
-				if err := codec.UpdateMsgType(uint32(msgType), message); err != nil {
-					return err
+				var call *remote.UnaryCall
+				if proxyless {
+					call = remote.UnaryCallForMessage(ctx, message)
+				}
+				var methodName string
+				peekedMatch := false
+				if call != nil && call.RequestHeaderPeeked && message.RPCRole() == remote.Server {
+					if inv := message.RPCInfo().Invocation(); inv != nil && inv.MethodInfo() != nil &&
+						remote.MessageType(msgType) == message.MessageType() &&
+						seqID == inv.SeqID() &&
+						string(methodNameBytes) == inv.MethodName() {
+						methodName = inv.MethodName()
+						peekedMatch = true
+					}
+				}
+				if !peekedMatch {
+					if err := codec.UpdateMsgType(uint32(msgType), message); err != nil {
+						return err
+					}
+					if err := codec.SetOrCheckSeqID(seqID, message); err != nil {
+						return err
+					}
+					methodName, err = codec.SetOrCheckMethodNameBytes(ctx, methodNameBytes, message)
+					if err != nil {
+						return err
+					}
 				}
 				dataLen := payloadLen - (12 + nameLen)
 				clientReply := false
@@ -265,12 +289,9 @@ func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in r
 						return remote.NewTransErrorWithMsg(remote.ProtocolError, "missing Thrift response body")
 					}
 				}
-				if err := codec.SetOrCheckSeqID(seqID, message); err != nil {
-					return err
-				}
-				methodName, err := codec.SetOrCheckMethodNameBytes(ctx, methodNameBytes, message)
-				if err != nil {
-					return err
+				checkSize := clientReply || (call != nil && call.RequestBodyReplaced)
+				if checkSize && !clientReply && dataLen <= 0 {
+					return remote.NewTransErrorWithMsg(remote.ProtocolError, "missing Thrift body")
 				}
 				if message.Data() == nil {
 					if err := codec.NewDataIfNeeded(methodName, message); err != nil {
@@ -280,12 +301,6 @@ func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in r
 				data := message.Data()
 				if dataLen < 0 {
 					dataLen = 0
-				}
-				checkSize := clientReply
-				if !checkSize && proxyless {
-					if call := remote.UnaryCallForMessage(ctx, message); call != nil && call.RequestBodyReplaced {
-						checkSize = true
-					}
 				}
 				ri := message.RPCInfo()
 				rpcinfo.Record(ctx, ri, stats.WaitReadStart, nil)
@@ -297,10 +312,7 @@ func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in r
 					}
 				}
 				if msg, ok := data.(generic.ThriftReader); ok {
-					err = msg.Read(ctx, methodName, dataLen, in)
-					if err != nil {
-						err = remote.NewTransError(remote.ProtocolError, err)
-					}
+					err = unmarshalGenericThrift(ctx, msg, methodName, dataLen, in, checkSize)
 				} else {
 					err = c.decodeThriftData(ctx, in, data, dataLen, checkSize)
 				}
@@ -374,13 +386,13 @@ func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in r
 			checkSize = true
 		}
 	}
+	if checkSize && !clientReply && dataLen <= 0 {
+		return remote.NewTransErrorWithMsg(remote.ProtocolError, "missing Thrift body")
+	}
 	ri := message.RPCInfo()
 	rpcinfo.Record(ctx, ri, stats.WaitReadStart, nil)
 	if msg, ok := data.(generic.ThriftReader); ok {
-		err = msg.Read(ctx, methodName, dataLen, in)
-		if err != nil {
-			err = remote.NewTransError(remote.ProtocolError, err)
-		}
+		err = unmarshalGenericThrift(ctx, msg, methodName, dataLen, in, checkSize)
 	} else {
 		err = c.decodeThriftData(ctx, in, data, dataLen, checkSize)
 	}
@@ -389,6 +401,30 @@ func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in r
 		return err
 	}
 	return err
+}
+
+func unmarshalGenericThrift(ctx context.Context, msg generic.ThriftReader, methodName string, dataLen int, in remote.ByteBuffer, checkSize bool) error {
+	if checkSize {
+		if dataLen <= 0 {
+			return remote.NewTransErrorWithMsg(remote.ProtocolError, "missing Thrift body")
+		}
+		buf, err := in.Next(dataLen)
+		if err != nil {
+			return remote.NewTransError(remote.ProtocolError, err)
+		}
+		br := remote.NewReaderBuffer(buf)
+		err = msg.Read(ctx, methodName, dataLen, br)
+		rem := br.ReadableLen()
+		_ = br.Release(err)
+		if err != nil {
+			return remote.NewTransError(remote.ProtocolError, err)
+		}
+		return checkThriftSize(len(buf)-rem, dataLen)
+	}
+	if err := msg.Read(ctx, methodName, dataLen, in); err != nil {
+		return remote.NewTransError(remote.ProtocolError, err)
+	}
+	return nil
 }
 
 // validateMessageBeforeDecode validate message before decode
