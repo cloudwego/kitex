@@ -109,6 +109,54 @@ func hintsFrame(id uint32, code string) *grpcframe.MetaHeadersFrame {
 	}
 }
 
+func TestEarlyHintsInvalidResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name                             string
+		afterFinal, endStream, truncated bool
+	}{
+		{name: "after_final_headers", afterFinal: true},
+		{name: "end_stream", endStream: true},
+		{name: "truncated", truncated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newHintsClient()
+			s := c.activeStreams[1]
+			s.ctx = WithEarlyHints(s.ctx, func(metadata.MD) {
+				t.Error("invalid 103 reached the callback")
+			})
+			if tc.afterFinal {
+				c.operateHeaders(hintsFrame(1, "200"))
+			}
+			f := hintsFrame(1, "103")
+			if tc.endStream {
+				f.Flags = http2.FlagHeadersEndStream
+			}
+			f.Truncated = tc.truncated
+			c.operateHeaders(f)
+
+			select {
+			case <-s.Done():
+			default:
+				t.Fatal("invalid 103 left the stream open")
+			}
+			if st := s.Status(); st.Code() != codes.Internal || st.Message() != "invalid HTTP 103 response" {
+				t.Fatalf("unexpected stream status: %v", st)
+			}
+			item, err := c.controlBuf.get(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if reset, ok := item.(*cleanupStream); !ok || reset.streamID != s.id || !reset.rst || reset.rstCode != http2.ErrCodeProtocol {
+				t.Fatalf("expected PROTOCOL_ERROR reset for stream %d, got %+v", s.id, item)
+			}
+			c.operateHeaders(hintsFrame(3, "200"))
+			if !c.activeStreams[3].headerValid {
+				t.Fatal("unrelated stream affected")
+			}
+		})
+	}
+}
+
 func TestEarlyHintsDataOrdering(t *testing.T) {
 	payload := []byte{0, 0, 0, 0, 1, 42}
 	for _, tc := range []struct {
@@ -116,8 +164,11 @@ func TestEarlyHintsDataOrdering(t *testing.T) {
 		hints      int
 		final, end bool
 	}{
-		{"before_headers", 0, false, false}, {"after_hint", 1, false, false},
-		{"after_hint_end", 1, false, true}, {"ordinary", 0, true, false}, {"two_hints", 2, true, false},
+		{"before_headers", 0, false, false},
+		{"after_hint", 1, false, false},
+		{"after_hint_end", 1, false, true},
+		{"ordinary", 0, true, false},
+		{"two_hints", 2, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newHintsClient()
