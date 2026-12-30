@@ -236,9 +236,9 @@ func (bl *Balancer) GetPicker() loadbalance.Picker {
 
 func (bl *Balancer) close() {
 	// notice the under rebalancer
-	if rb, ok := bl.b.balancer.(loadbalance.Rebalancer); ok {
+	if bl.b.rebalancer != nil {
 		// notice to rebalancing
-		rb.Delete(discovery.Change{
+		bl.b.rebalancer.Delete(discovery.Change{
 			Result: discovery.Result{
 				Cacheable: true,
 				CacheKey:  bl.res.Load().(discovery.Result).CacheKey,
