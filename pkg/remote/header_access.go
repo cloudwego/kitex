@@ -1038,6 +1038,9 @@ func (a HeaderAccess) ReadServerMetaInfo(ctx context.Context) (context.Context, 
 		copy(buf, data[minOff:maxEnd])
 	}
 	if ok {
+		if np > 0 {
+			sink.MarkPersistentDeduped()
+		}
 		pi, tiIdx, si, pos := 0, 0, 0, 0
 		for i := 0; i < n; i++ {
 			h := &hits[i]
@@ -1524,14 +1527,22 @@ func (a HeaderAccess) AppendForwardSnapshot(snap *metainfo.ForwardMetaSnapshot) 
 	if !ok || ti.shared == nil || ti.shared.response {
 		return false
 	}
-	entries := snap.Entries()
-	if len(entries) == 0 {
-		return true
+	raw := snap.RawPersistent()
+	var entries []metainfo.Entry
+	if len(raw) == 0 {
+		entries = snap.Entries()
+		if len(entries) == 0 {
+			return true
+		}
 	}
 	s := ti.shared
 	s.sync()
 	b := &s.block
-	if len(entries) > headerBlockMaxEntries-b.count {
+	nEntries := len(entries)
+	if len(raw) > 0 {
+		nEntries = len(raw)
+	}
+	if nEntries > headerBlockMaxEntries-b.count {
 		return false
 	}
 	kind, _ := s.kinds()
@@ -1545,6 +1556,18 @@ func (a HeaderAccess) AppendForwardSnapshot(snap *metainfo.ForwardMetaSnapshot) 
 				continue
 			}
 			key := s.span(e[8:])
+			if len(raw) > 0 {
+				if len(key) < len(metainfo.PrefixPersistent) || !strings.HasPrefix(key, metainfo.PrefixPersistent) {
+					continue
+				}
+				suffix := key[len(metainfo.PrefixPersistent):]
+				for _, pair := range raw {
+					if pair.Key == suffix {
+						return false
+					}
+				}
+				continue
+			}
 			if key[:4] != "RPC_" ||
 				(!strings.HasPrefix(key, metainfo.PrefixPersistent) && !strings.HasPrefix(key, metainfo.PrefixTransient)) {
 				continue
@@ -1556,14 +1579,27 @@ func (a HeaderAccess) AppendForwardSnapshot(snap *metainfo.ForwardMetaSnapshot) 
 			}
 		}
 	}
-	total := len(entries) * headerBlockEntrySize
-	for _, pair := range entries {
-		if len(pair.Key) > 16<<20 || len(pair.Value) > 16<<20 {
-			return false
+	total := nEntries * headerBlockEntrySize
+	if len(raw) > 0 {
+		const pfxLen = len(metainfo.PrefixPersistent)
+		for _, pair := range raw {
+			if pfxLen+len(pair.Key) > 16<<20 || len(pair.Value) > 16<<20 {
+				return false
+			}
+			total += pfxLen + len(pair.Key) + len(pair.Value)
+			if total > headerBlockMaxSize {
+				return false
+			}
 		}
-		total += len(pair.Key) + len(pair.Value)
-		if total > headerBlockMaxSize {
-			return false
+	} else {
+		for _, pair := range entries {
+			if len(pair.Key) > 16<<20 || len(pair.Value) > 16<<20 {
+				return false
+			}
+			total += len(pair.Key) + len(pair.Value)
+			if total > headerBlockMaxSize {
+				return false
+			}
 		}
 	}
 	if !b.ensure(total) {
@@ -1578,10 +1614,51 @@ func (a HeaderAccess) AppendForwardSnapshot(snap *metainfo.ForwardMetaSnapshot) 
 	dataEnd := b.dataEnd
 	count := b.count
 	trackMeta := b.metaMaskValid || b.metaMaskExtValid
-	if trackMeta && count+len(entries) > 256 {
+	if trackMeta && count+nEntries > 256 {
 		b.metaMaskValid = false
 		b.metaMaskExtValid = false
 		trackMeta = false
+	}
+	if len(raw) > 0 {
+		for _, pair := range raw {
+			keyAt := dataEnd
+			dataEnd += copy(data[keyAt:], metainfo.PrefixPersistent)
+			if len(pair.Key) != 0 {
+				dataEnd += copy(data[dataEnd:], pair.Key)
+			}
+			keyLen := len(metainfo.PrefixPersistent) + len(pair.Key)
+			valueAt := dataEnd
+			if len(pair.Value) != 0 {
+				dataEnd += copy(data[valueAt:], pair.Value)
+			}
+			count++
+			if trackMeta {
+				b.setMetaMaskBit(count - 1)
+				if count > 64 {
+					b.metaMaskValid = false
+				}
+			}
+			at := dataLen - count*headerBlockEntrySize
+			p := data[at : at+headerBlockEntrySize : at+headerBlockEntrySize]
+			binary.LittleEndian.PutUint16(p[0:], kind)
+			binary.LittleEndian.PutUint16(p[2:], 0)
+			binary.LittleEndian.PutUint32(p[4:], 0)
+			binary.LittleEndian.PutUint32(p[8:], uint32(keyAt))
+			binary.LittleEndian.PutUint32(p[12:], uint32(keyLen))
+			binary.LittleEndian.PutUint32(p[16:], uint32(valueAt))
+			binary.LittleEndian.PutUint32(p[20:], uint32(len(pair.Value)))
+			if slot := headerBlockPersistSlot(pair.Key); slot >= 0 {
+				binary.LittleEndian.PutUint16(data[headerBlockSlots+2*slot:], uint16(count))
+			}
+		}
+		b.dataEnd = dataEnd
+		b.count = count
+		b.hasForwardMeta = true
+		if trackMeta {
+			b.metaMaskCount = count
+		}
+		b.seal()
+		return true
 	}
 	for _, pair := range entries {
 		key, value := pair.Key, pair.Value
@@ -1626,6 +1703,28 @@ func (a HeaderAccess) AppendForwardSnapshot(snap *metainfo.ForwardMetaSnapshot) 
 	}
 	b.seal()
 	return true
+}
+
+func headerBlockPersistSlot(suffix string) int {
+	switch len(suffix) {
+	case 5:
+		if suffix == "crrst" {
+			return headerBlockIntSlots + 8
+		}
+	case 7:
+		if suffix == "ori_psm" {
+			return headerBlockIntSlots + 1
+		}
+	case 13:
+		if suffix == "SERVICE_LEVEL" {
+			return headerBlockIntSlots
+		}
+	case 14:
+		if suffix == "SAMPLE_REQUEST" {
+			return headerBlockIntSlots + 2
+		}
+	}
+	return -1
 }
 
 // DecodeTTHeaderInfo is DecodeTTHeader for a transport that already consumed

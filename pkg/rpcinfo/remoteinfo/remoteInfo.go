@@ -20,6 +20,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cloudwego/kitex/internal"
 	"github.com/cloudwego/kitex/pkg/discovery"
@@ -63,6 +64,7 @@ type remoteInfo struct {
 	baseSnap    *rpcinfo.BasicInfoSnapshot
 	tags        map[string]string
 	tagsDirty   bool
+	hasAnyTag   atomic.Bool
 
 	instance discovery.Instance
 	tagLocks map[string]struct{}
@@ -114,10 +116,15 @@ func (ri *remoteInfo) GetInstance() (ins discovery.Instance) {
 	return
 }
 
+func (ri *remoteInfo) refreshHasAnyTagLocked() {
+	ri.hasAnyTag.Store(ri.instance != nil || ri.tagsDirty || (ri.baseSnap != nil && ri.baseSnap.TagCount() > 0))
+}
+
 // SetInstance implements the RemoteInfo interface.
 func (ri *remoteInfo) SetInstance(ins discovery.Instance) {
 	ri.Lock()
 	ri.instance = ins
+	ri.refreshHasAnyTagLocked()
 	ri.Unlock()
 }
 
@@ -138,6 +145,9 @@ func (ri *remoteInfo) Method() string {
 
 // Tag implements the rpcinfo.EndpointInfo interface.
 func (ri *remoteInfo) Tag(key string) (value string, exist bool) {
+	if !ri.hasAnyTag.Load() {
+		return "", false
+	}
 	ri.RLock()
 	defer ri.RUnlock()
 
@@ -202,6 +212,7 @@ func (ri *remoteInfo) SetTag(key, value string) error {
 	}
 	ri.ensureTagsCOWLocked()
 	ri.tags[key] = value
+	ri.hasAnyTag.Store(true)
 	return nil
 }
 
@@ -211,6 +222,7 @@ func (ri *remoteInfo) ForceSetTag(key, value string) {
 	defer ri.Unlock()
 	ri.ensureTagsCOWLocked()
 	ri.tags[key] = value
+	ri.hasAnyTag.Store(true)
 }
 
 // ImmutableView returns ri as an rpcinfo.EndpointInfo view.
@@ -231,6 +243,7 @@ func (ri *remoteInfo) zero() {
 		}
 	}
 	ri.tagsDirty = false
+	ri.hasAnyTag.Store(false)
 	if len(ri.tagLocks) > 0 {
 		for k := range ri.tagLocks {
 			delete(ri.tagLocks, k)
@@ -268,6 +281,7 @@ func NewRemoteInfo(basicInfo *rpcinfo.EndpointBasicInfo, method string) RemoteIn
 			ri.tags[k] = v
 		}
 		ri.tagsDirty = true
+		ri.hasAnyTag.Store(true)
 	}
 	return ri
 }
@@ -283,6 +297,9 @@ func NewRemoteInfoWithSnapshot(snap *rpcinfo.BasicInfoSnapshot, method string) R
 	ri.method = method
 	ri.baseSnap = snap
 	ri.tagsDirty = false
+	if snap.TagCount() > 0 {
+		ri.hasAnyTag.Store(true)
+	}
 	return ri
 }
 

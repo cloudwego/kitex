@@ -212,3 +212,130 @@ func TestAppendForwardSnapshotHasForwardMetaFastPath(t *testing.T) {
 		t.Fatal("expected disjoint snapshot append after sync() to succeed")
 	}
 }
+
+func TestAppendForwardSnapshotRawPersistent(t *testing.T) {
+	ctx, sink, ok := metainfo.PrepareServerMeta(context.Background(), 2, 0, 0)
+	if !ok {
+		t.Fatal("PrepareServerMeta failed")
+	}
+	sink.SetPersistent(0, "alpha", "1")
+	sink.SetPersistent(1, "SERVICE_LEVEL", "2")
+	sink.MarkPersistentDeduped()
+	_, snap := metainfo.SnapshotForward(ctx)
+	if len(snap.RawPersistent()) != 2 {
+		t.Fatalf("expected raw persistent snapshot")
+	}
+
+	// Empty block append succeeds without materializing Entries().
+	ti := &transInfo{sharedBuffer: new(sharedFields)}
+	ti.shared = ti.sharedBuffer
+	arena := make([]byte, 4096)
+	h := AccessHeaders(ti)
+	if !h.BindArenaRequestBlock(arena) {
+		t.Fatal("BindArenaRequestBlock failed")
+	}
+	if !h.AppendForwardSnapshot(snap) {
+		t.Fatal("AppendForwardSnapshot raw failed")
+	}
+	if v, ok := h.StringValueBorrowed(metainfo.PrefixPersistent + "alpha"); !ok || v != "1" {
+		t.Fatalf("alpha = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	if v, ok := h.StringValueBorrowed(metainfo.PrefixPersistent + "SERVICE_LEVEL"); !ok || v != "2" {
+		t.Fatalf("SERVICE_LEVEL = (%q, %v), want (\"2\", true)", v, ok)
+	}
+	// Repeat append must report conflict and leave block untouched.
+	before := append([]byte(nil), ti.shared.block.data...)
+	if h.AppendForwardSnapshot(snap) || !bytes.Equal(before, ti.shared.block.data) {
+		t.Fatal("expected conflict on duplicate raw persistent key")
+	}
+	// Verify AppendForwardSnapshot does 0 allocs and keeps RawPersistent unmaterialized.
+	if allocs := testing.AllocsPerRun(50, func() {
+		if !h.BindArenaRequestBlock(arena) {
+			t.Fatal("rebind failed")
+		}
+		if !h.AppendForwardSnapshot(snap) {
+			t.Fatal("AppendForwardSnapshot raw alloc check failed")
+		}
+	}); allocs != 0 {
+		t.Fatalf("AppendForwardSnapshot raw allocated %.2f, want 0", allocs)
+	}
+	if len(snap.RawPersistent()) != 2 {
+		t.Fatal("AppendForwardSnapshot prematurely materialized Entries()")
+	}
+}
+
+func TestHeaderBlockPersistSlotParity(t *testing.T) {
+	for _, s := range []string{"crrst", "ori_psm", "SERVICE_LEVEL", "SAMPLE_REQUEST", "alpha", "gdpr-token", ""} {
+		got := headerBlockPersistSlot(s)
+		want := headerBlockStringSlot(metainfo.PrefixPersistent + s)
+		if got != want {
+			t.Fatalf("headerBlockPersistSlot(%q) = %d, want %d", s, got, want)
+		}
+	}
+}
+
+func TestRawPersistentWithTransientThroughTransferForward(t *testing.T) {
+	ti := newTransInfo().(*transInfo)
+	h := enableShared(ti, false)
+	h.SetString(metainfo.PrefixPersistent+"SERVICE_LEVEL", "2")
+	h.SetString(metainfo.PrefixPersistent+"crrst", "1")
+	h.SetString(metainfo.PrefixPersistent+"alpha", "v1")
+	h.SetString(metainfo.PrefixTransient+"gdpr-token", "tok")
+
+	ctx, ok := h.ReadServerMetaInfo(context.Background())
+	if !ok {
+		t.Fatal("ReadServerMetaInfo returned false")
+	}
+	ctx = metainfo.TransferForwardWithString(ctx, "method", "QueryData")
+	_, snap := metainfo.SnapshotForward(ctx)
+	if raw := snap.RawPersistent(); len(raw) != 3 {
+		t.Fatalf("RawPersistent len = %d, want 3 (%+v)", len(raw), raw)
+	}
+
+	out := &transInfo{sharedBuffer: new(sharedFields)}
+	out.shared = out.sharedBuffer
+	arena := make([]byte, 4096)
+	oh := AccessHeaders(out)
+	if !oh.BindArenaRequestBlock(arena) {
+		t.Fatal("BindArenaRequestBlock failed")
+	}
+	if !oh.AppendForwardSnapshot(snap) {
+		t.Fatal("AppendForwardSnapshot failed")
+	}
+	if v, ok := oh.StringValueBorrowed(metainfo.PrefixPersistent + "SERVICE_LEVEL"); !ok || v != "2" {
+		t.Fatalf("SERVICE_LEVEL = (%q, %v)", v, ok)
+	}
+	if v, ok := oh.StringValueBorrowed(metainfo.PrefixPersistent + "crrst"); !ok || v != "1" {
+		t.Fatalf("crrst = (%q, %v)", v, ok)
+	}
+	if v, ok := oh.StringValueBorrowed(metainfo.PrefixPersistent + "alpha"); !ok || v != "v1" {
+		t.Fatalf("alpha = (%q, %v)", v, ok)
+	}
+	if _, ok := oh.StringValueBorrowed(metainfo.PrefixTransient + "gdpr-token"); ok {
+		t.Fatal("transient gdpr-token should not be forwarded after TransferForwardWithString")
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if !oh.BindArenaRequestBlock(arena) || !oh.AppendForwardSnapshot(snap) {
+			t.Fatal("rebind/append failed")
+		}
+	}); allocs != 0 {
+		t.Fatalf("AppendForwardSnapshot allocated %.2f, want 0", allocs)
+	}
+
+	// Empty persistent key conflict detection must reject duplicate "RPC_PERSIST_".
+	ctxEmpty, sinkEmpty, ok := metainfo.PrepareServerMeta(context.Background(), 1, 0, 0)
+	if !ok {
+		t.Fatal("PrepareServerMeta empty key failed")
+	}
+	sinkEmpty.SetPersistent(0, "", "v")
+	sinkEmpty.MarkPersistentDeduped()
+	_, snapEmpty := metainfo.SnapshotForward(ctxEmpty)
+	if !oh.BindArenaRequestBlock(arena) {
+		t.Fatal("BindArenaRequestBlock failed")
+	}
+	oh.SetString(metainfo.PrefixPersistent, "existing")
+	before := bytes.Clone(out.shared.block.data)
+	if oh.AppendForwardSnapshot(snapEmpty) || !bytes.Equal(before, out.shared.block.data) {
+		t.Fatal("expected conflict on empty persistent key RPC_PERSIST_")
+	}
+}
