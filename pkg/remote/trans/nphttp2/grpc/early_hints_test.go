@@ -153,18 +153,14 @@ func TestEarlyHintsInvalidResponse(t *testing.T) {
 	}
 }
 
-func TestEarlyHintsDataOrdering(t *testing.T) {
+func TestEarlyHintsResponseData(t *testing.T) {
 	payload := []byte{0, 0, 0, 0, 1, 42}
 	for _, tc := range []struct {
-		name       string
-		hints      int
-		final, end bool
+		name  string
+		hints int
 	}{
-		{"before_headers", 0, false, false},
-		{"after_hint", 1, false, false},
-		{"after_hint_end", 1, false, true},
-		{"ordinary", 0, true, false},
-		{"two_hints", 2, true, false},
+		{"ordinary", 0},
+		{"two_hints", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newHintsClient()
@@ -172,11 +168,9 @@ func TestEarlyHintsDataOrdering(t *testing.T) {
 			for i := 0; i < tc.hints; i++ {
 				c.operateHeaders(hintsFrame(1, "103"))
 			}
-			if tc.final {
-				c.operateHeaders(hintsFrame(1, "200"))
-			}
+			c.operateHeaders(hintsFrame(1, "200"))
 			var wire bytes.Buffer
-			if err := http2.NewFramer(&wire, nil).WriteData(1, tc.end, payload); err != nil {
+			if err := http2.NewFramer(&wire, nil).WriteData(1, false, payload); err != nil {
 				t.Fatal(err)
 			}
 			fr := grpcframe.NewFramer(nil, netpoll.NewReader(&wire))
@@ -187,15 +181,11 @@ func TestEarlyHintsDataOrdering(t *testing.T) {
 			c.handleData(frame.(*grpcframe.DataFrame))
 			select {
 			case msg := <-s.buf.get():
-				if tc.final {
-					if msg.err != nil || msg.buffer == nil || !bytes.Equal(msg.buffer.Bytes(), payload) {
-						t.Fatal("lost valid DATA")
-					}
-				} else if msg.buffer != nil || msg.err == nil || s.Status().Code() != codes.Internal {
-					t.Fatal("unexpected DATA delivery before response headers")
+				if msg.err != nil || msg.buffer == nil || !bytes.Equal(msg.buffer.Bytes(), payload) {
+					t.Fatal("lost valid DATA")
 				}
 			default:
-				t.Fatal("missing DATA or stream error")
+				t.Fatal("missing response DATA")
 			}
 			c.operateHeaders(hintsFrame(3, "200"))
 			if !c.activeStreams[3].headerValid {

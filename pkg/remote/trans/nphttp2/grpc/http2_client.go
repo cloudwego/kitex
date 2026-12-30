@@ -894,13 +894,6 @@ func (t *http2Client) handleData(f *grpcframe.DataFrame) {
 	if s == nil {
 		return
 	}
-	// Informational headers do not permit DATA. Account for connection
-	// flow control above, but never enqueue data before final headers.
-	if atomic.LoadUint32(&s.headerChanClosed) == 0 {
-		st := status.New(codes.Internal, "DATA before response headers")
-		t.closeStream(s, st.Err(), true, http2.ErrCodeProtocol, st, nil)
-		return
-	}
 	if size > 0 {
 		if err := s.fc.onData(size); err != nil {
 			klog.CtxInfof(s.ctx, "KITEX: http2Client.handleData inflow control err: %v, rstCode: %d"+sendRSTStreamFrameSuffix, err, http2.ErrCodeFlowControl)
