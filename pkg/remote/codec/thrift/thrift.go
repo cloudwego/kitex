@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"reflect"
 
 	"github.com/cloudwego/gopkg/bufiox"
 	"github.com/cloudwego/gopkg/protocol/thrift"
@@ -109,6 +110,33 @@ func (c thriftCodec) IsSet(t CodecType) bool {
 // IsDataLenDeterministic return true if dataLen > 0 or we can use SkipDecoder
 func (c thriftCodec) IsDataLenDeterministic(dataLen int) bool {
 	return dataLen > 0 || c.IsSet(EnableSkipDecoder)
+}
+
+// PayloadWriteSizeHint returns the expected contiguous payload bytes (plus
+// Thrift message-begin length and small slack) from the lock-free type table,
+// so transports can pick the right size-class block before encoding TTHeader.
+func (c thriftCodec) PayloadWriteSizeHint(message remote.Message) int {
+	if message == nil || message.MessageType() == remote.Exception {
+		return 0
+	}
+	data := message.Data()
+	if data == nil {
+		return 0
+	}
+	ri := message.RPCInfo()
+	if ri == nil || ri.Invocation() == nil {
+		return 0
+	}
+	_, hint, ok := fastMarshalHint(reflect.TypeOf(data))
+	if !ok || hint <= 0 {
+		return 0
+	}
+	usable := hint
+	if usable > fastMarshalMaxEstimate {
+		usable = fastMarshalMaxEstimate
+	}
+	beginLen := thrift.Binary.MessageBeginLength(ri.Invocation().MethodName())
+	return beginLen + usable + usable/fastMarshalDirectSlackDiv + fastMarshalDirectSlackMin
 }
 
 // Marshal implements the remote.PayloadCodec interface.

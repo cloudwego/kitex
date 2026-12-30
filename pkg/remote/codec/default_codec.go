@@ -152,6 +152,14 @@ func (c *defaultCodec) EncodePayload(ctx context.Context, message remote.Message
 	return err
 }
 
+type writeSizeHinter interface {
+	SetWriteSizeHint(n int)
+}
+
+type payloadWriteSizeHinter interface {
+	PayloadWriteSizeHint(message remote.Message) int
+}
+
 // EncodeMetaAndPayload encode meta and payload
 func (c *defaultCodec) EncodeMetaAndPayload(ctx context.Context, message remote.Message, out remote.ByteBuffer, me remote.MetaEncoder) error {
 	tp := message.RPCInfo().Config().TransportProtocol()
@@ -159,11 +167,29 @@ func (c *defaultCodec) EncodeMetaAndPayload(ctx context.Context, message remote.
 		return c.encodeMetaAndPayloadWithPayloadValidator(ctx, message, out, me)
 	}
 
+	hasTTHeader := tp&transport.TTHeader == transport.TTHeader
+	hasFramed := tp&transport.Framed == transport.Framed
+	if hasTTHeader || hasFramed {
+		if hinter, ok := out.(writeSizeHinter); ok {
+			if pCodec, pErr := remote.GetPayloadCodec(message); pErr == nil {
+				if pHinter, ok := pCodec.(payloadWriteSizeHinter); ok {
+					if payloadHint := pHinter.PayloadWriteSizeHint(message); payloadHint > 0 {
+						extra := payloadHint
+						if hasTTHeader && hasFramed {
+							extra += Size32
+						}
+						hinter.SetWriteSizeHint(extra)
+					}
+				}
+			}
+		}
+	}
+
 	var err error
 	var totalLenField []byte
 	// 1. encode header and return totalLenField if needed
 	// totalLenField will be filled after payload encoded
-	if tp&transport.TTHeader == transport.TTHeader {
+	if hasTTHeader {
 		if totalLenField, err = ttHeaderCodec.encode(ctx, message, out); err != nil {
 			return err
 		}

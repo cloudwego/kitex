@@ -440,10 +440,12 @@ func fastMarshal(out remote.ByteBuffer, methodName string, msgType remote.Messag
 	var nw remote.NocopyWrite
 	var cw fastMarshalDirectCapWriter
 	direct := false
+	recordHint := false
 	if allowDirect && msgType != remote.Call {
 		if dcw, ok := out.(fastDirectCapWriter); ok {
 			cw = dcw
 			nw = dcw
+			recordHint = true
 			direct = fastMarshalDirectOn()
 		}
 	}
@@ -451,6 +453,7 @@ func fastMarshal(out remote.ByteBuffer, methodName string, msgType remote.Messag
 		nw, _ = out.(remote.NocopyWrite)
 		if allowDirect && nw != nil {
 			_, directSafe := out.(remote.FastMarshalDirectWriter)
+			recordHint = directSafe
 			direct = directSafe && fastMarshalDirectOn()
 		}
 	}
@@ -475,13 +478,24 @@ func fastMarshal(out remote.ByteBuffer, methodName string, msgType remote.Messag
 	mallocLen := out.WrittenLen()
 	offset := thrift.Binary.WriteMessageBegin(buf, methodName, thrift.TMessageType(msgType), seqID)
 	inline := msg.FastWriteNocopy(buf[offset:], nw)
-	if direct {
+	if recordHint {
 		if inline <= 0 || inline+(out.WrittenLen()-mallocLen) != payloadLen {
 			inline = payloadLen
 		}
-		key := reflect.TypeOf(msg)
-		if _, h, ok := fastMarshalHint(key); !ok || inline > h {
-			storeFastMarshalHint(key, inline)
+		if inline > 0 && inline <= fastMarshalMaxHint {
+			key := reflect.TypeOf(msg)
+			if e, h, ok := fastMarshalHint(key); ok {
+				if inline > h {
+					growFastMarshalHint(e, inline)
+				}
+				usable := h
+				if usable > fastMarshalMaxEstimate {
+					usable = fastMarshalMaxEstimate
+				}
+				noteFastMarshalHit(e, h, usable, inline, 0)
+			} else {
+				storeFastMarshalHint(key, inline)
+			}
 		}
 	}
 	if nw == nil {
