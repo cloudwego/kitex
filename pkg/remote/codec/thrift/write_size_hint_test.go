@@ -2,6 +2,7 @@ package thrift
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -388,4 +389,29 @@ func TestEncodeMetaAndPayloadWriteSizePlan(t *testing.T) {
 			t.Fatalf("m1.blCalls = %d, want 1", m1.blCalls)
 		}
 	})
+
+	t.Run("exact_mode_meta_encoder_error_clears_prepared_size", func(t *testing.T) {
+		setFastMarshalMode(t, false)
+		resetFastMarshalHints()
+		pc := NewThriftCodecWithConfig(FastWrite | FastRead)
+		msg := makeHintTestMessage(&countingFastMsg{n: 80 << 10}, pc, transport.TTHeaderFramed)
+		w := &hintAckWriter{}
+		wantErr := errors.New("boom before marshal")
+		err := dc.EncodeMetaAndPayload(ctx, msg, w, failMetaEncoder{err: wantErr})
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("EncodeMetaAndPayload err = %v, want %v", err, wantErr)
+		}
+		if n, ok := w.TakePreparedPayloadSize(); ok {
+			t.Fatalf("preparedPayloadSize leaked after MetaEncoder error: %d", n)
+		}
+	})
+}
+
+type failMetaEncoder struct {
+	remote.MetaEncoder
+	err error
+}
+
+func (f failMetaEncoder) EncodePayload(context.Context, remote.Message, remote.ByteBuffer) error {
+	return f.err
 }

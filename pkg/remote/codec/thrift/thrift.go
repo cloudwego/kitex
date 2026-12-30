@@ -131,14 +131,16 @@ func takePreparedPayloadSize(out bufiox.Writer) (int, bool) {
 	return 0, false
 }
 
+type fastMarshalDirectOut interface {
+	remote.NocopyWrite
+	remote.FastMarshalDirectWriter
+}
+
 func willUseFastMarshalDirect(out remote.ByteBuffer, allowDirect bool) bool {
 	if !allowDirect || !fastMarshalDirectOn() {
 		return false
 	}
-	if _, ok := out.(remote.NocopyWrite); !ok {
-		return false
-	}
-	_, ok := out.(remote.FastMarshalDirectWriter)
+	_, ok := out.(fastMarshalDirectOut)
 	return ok
 }
 
@@ -224,47 +226,6 @@ func (c thriftCodec) PlanPayloadWriteSize(message remote.Message, out remote.Byt
 		return planFrugalWriteSize(out, beginLen, data)
 	}
 	return 0, false
-}
-
-// PayloadWriteSizeHint returns only the adaptive fastMarshalTable estimate for
-// legacy callers that do not implement PlanPayloadWriteSize.
-func (c thriftCodec) PayloadWriteSizeHint(message remote.Message) int {
-	if message == nil || message.MessageType() == remote.Exception ||
-		!remote.IsProxylessMessage(message) || !fastMarshalDirectOn() {
-		return 0
-	}
-	data := message.Data()
-	if data == nil {
-		return 0
-	}
-	ri := message.RPCInfo()
-	if ri == nil || ri.Invocation() == nil {
-		return 0
-	}
-	methodName := ri.Invocation().MethodName()
-	if methodName == "" {
-		return 0
-	}
-	beginLen := thrift.Binary.MessageBeginLength(methodName)
-	if !c.IsSet(FrugalWrite) && c.IsSet(FastWrite) {
-		if _, ok := data.(thrift.FastCodec); ok {
-			return estimatedFastMarshalSize(reflect.TypeOf(data), beginLen)
-		}
-	}
-	typecodec := getTypeCodec(data)
-	if c.IsSet(FrugalWrite) && typecodec.Frugal {
-		return 0
-	}
-	if c.IsSet(FastWrite) && typecodec.FastCodec {
-		return estimatedFastMarshalSize(reflect.TypeOf(data), beginLen)
-	}
-	if _, ok := data.(generic.ThriftWriter); ok || typecodec.Apache {
-		return 0
-	}
-	if typecodec.FastCodec {
-		return estimatedFastMarshalSize(reflect.TypeOf(data), beginLen)
-	}
-	return 0
 }
 
 // Marshal implements the remote.PayloadCodec interface.

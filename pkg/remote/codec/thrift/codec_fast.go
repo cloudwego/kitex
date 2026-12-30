@@ -331,12 +331,17 @@ type fastDirectCapWriter interface {
 	DirectFreeCap() int
 }
 
+type fastDirectBaselineCapWriter interface {
+	fastDirectCapWriter
+	DirectBaselineCap() int
+}
+
 // fastMarshalDirect encodes into the output writer's unpublished reservation
 // instead of a scratch buffer. When the writer implements DirectFreeCap() int
 // (fastMarshalDirectCapWriter), it borrows at least the writer's zero-cost free
 // capacity (capped by fastMarshalMaxEstimate), avoiding allocation and bounds
 // panics for all payloads that fit in the existing block (including cold start).
-func fastMarshalDirect(out remote.ByteBuffer, nw remote.NocopyWrite, cw fastMarshalDirectCapWriter, key reflect.Type,
+func fastMarshalDirect(out remote.ByteBuffer, nw remote.NocopyWrite, cw fastMarshalDirectCapWriter, bw fastMarshalDirectBaselineWriter, key reflect.Type,
 	methodName string, msgType remote.MessageType, seqID int32, msg thrift.FastCodec, beginLen int,
 ) (error, bool) {
 	freePayload := 0
@@ -359,7 +364,10 @@ func fastMarshalDirect(out remote.ByteBuffer, nw remote.NocopyWrite, cw fastMars
 	}
 	hasBaseline := false
 	baselineFloor := fastMarshalMinDecaySize
-	if bw, ok := out.(fastMarshalDirectBaselineWriter); ok {
+	if bw == nil && cw == nil {
+		bw, _ = out.(fastMarshalDirectBaselineWriter)
+	}
+	if bw != nil {
 		hasBaseline = true
 		baseCap := bw.DirectBaselineCap()
 		if baseCap > beginLen+fastMarshalDirectSlackMin {
@@ -466,12 +474,17 @@ func fastMarshalDirect(out remote.ByteBuffer, nw remote.NocopyWrite, cw fastMars
 
 // encodeFastThrift encode with the FastCodec way
 func fastMarshal(out remote.ByteBuffer, methodName string, msgType remote.MessageType, seqID int32, msg thrift.FastCodec, allowDirect bool) error {
-	prepLen, hasPrep := takePreparedPayloadSize(out)
 	var nw remote.NocopyWrite
 	var cw fastMarshalDirectCapWriter
+	var bw fastMarshalDirectBaselineWriter
 	direct := false
 	if allowDirect && msgType != remote.Call {
-		if dcw, ok := out.(fastDirectCapWriter); ok {
+		if dcw, ok := out.(fastDirectBaselineCapWriter); ok {
+			cw = dcw
+			bw = dcw
+			nw = dcw
+			direct = fastMarshalDirectOn()
+		} else if dcw, ok := out.(fastDirectCapWriter); ok {
 			cw = dcw
 			nw = dcw
 			direct = fastMarshalDirectOn()
@@ -491,12 +504,18 @@ func fastMarshal(out remote.ByteBuffer, methodName string, msgType remote.Messag
 	// default for verified writers; KITEX_FAST_MARSHAL_DIRECT=0 selects the
 	// exact BLength path.
 	if direct {
-		if err, done := fastMarshalDirect(out, nw, cw, reflect.TypeOf(msg), methodName, msgType, seqID, msg, msgBeginLen); done {
+		if err, done := fastMarshalDirect(out, nw, cw, bw, reflect.TypeOf(msg), methodName, msgType, seqID, msg, msgBeginLen); done {
 			return err
 		}
 	}
-	payloadLen := prepLen
-	if direct || !hasPrep {
+	payloadLen := 0
+	if !direct {
+		if prepLen, ok := takePreparedPayloadSize(out); ok {
+			payloadLen = prepLen
+		} else {
+			payloadLen = msg.BLength()
+		}
+	} else {
 		payloadLen = msg.BLength()
 	}
 	buf, err := out.Malloc(msgBeginLen + payloadLen)

@@ -155,23 +155,11 @@ func (c *defaultCodec) EncodePayload(ctx context.Context, message remote.Message
 type writeSizePlanner interface {
 	SetExactWriteSize(n int)
 	SetEstimatedWriteSize(n int)
-}
-
-type preparedPayloadSizeBuffer interface {
 	SetPreparedPayloadSize(n int)
-	TakePreparedPayloadSize() (int, bool)
-}
-
-type writeSizeHinter interface {
-	SetWriteSizeHint(n int)
 }
 
 type payloadWriteSizePlanner interface {
 	PlanPayloadWriteSize(message remote.Message, out remote.ByteBuffer) (size int, exact bool)
-}
-
-type payloadWriteSizeHinter interface {
-	PayloadWriteSizeHint(message remote.Message) int
 }
 
 // EncodeMetaAndPayload encode meta and payload
@@ -184,34 +172,24 @@ func (c *defaultCodec) EncodeMetaAndPayload(ctx context.Context, message remote.
 	hasTTHeader := tp&transport.TTHeader == transport.TTHeader
 	hasFramed := tp&transport.Framed == transport.Framed
 	plannedExact := false
+	var planner writeSizePlanner
 	if hasTTHeader || hasFramed {
-		planner, hasPlanner := out.(writeSizePlanner)
-		var hinter writeSizeHinter
-		hasHinter := false
-		if !hasPlanner {
-			hinter, hasHinter = out.(writeSizeHinter)
-		}
-		if hasPlanner || hasHinter {
+		var hasPlanner bool
+		if planner, hasPlanner = out.(writeSizePlanner); hasPlanner {
 			if pCodec, pErr := remote.GetPayloadCodec(message); pErr == nil {
-				payloadSize := 0
 				if pPlanner, ok := pCodec.(payloadWriteSizePlanner); ok {
+					var payloadSize int
 					payloadSize, plannedExact = pPlanner.PlanPayloadWriteSize(message, out)
-				} else if pHinter, ok := pCodec.(payloadWriteSizeHinter); ok {
-					payloadSize = pHinter.PayloadWriteSizeHint(message)
-				}
-				if payloadSize > 0 {
-					extra := payloadSize
-					if hasTTHeader && hasFramed {
-						extra += Size32
-					}
-					if hasPlanner {
+					if payloadSize > 0 {
+						extra := payloadSize
+						if hasTTHeader && hasFramed {
+							extra += Size32
+						}
 						if plannedExact {
 							planner.SetExactWriteSize(extra)
 						} else {
 							planner.SetEstimatedWriteSize(extra)
 						}
-					} else {
-						hinter.SetWriteSizeHint(extra)
 					}
 				}
 			}
@@ -225,15 +203,17 @@ func (c *defaultCodec) EncodeMetaAndPayload(ctx context.Context, message remote.
 	if hasTTHeader {
 		if totalLenField, err = ttHeaderCodec.encode(ctx, message, out); err != nil {
 			if plannedExact {
-				if pb, ok := out.(preparedPayloadSizeBuffer); ok {
-					pb.SetPreparedPayloadSize(-1)
-				}
+				planner.SetPreparedPayloadSize(-1)
 			}
 			return err
 		}
 	}
 	// 2. encode payload
-	if err = me.EncodePayload(ctx, message, out); err != nil {
+	err = me.EncodePayload(ctx, message, out)
+	if plannedExact {
+		planner.SetPreparedPayloadSize(-1)
+	}
+	if err != nil {
 		return err
 	}
 	// 3. fill totalLen field for header if needed
