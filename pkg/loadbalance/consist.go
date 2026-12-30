@@ -18,6 +18,7 @@ package loadbalance
 
 import (
 	"context"
+	"encoding/binary"
 	"hash/maphash"
 	"sort"
 	"sync"
@@ -26,7 +27,6 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/cloudwego/kitex/pkg/discovery"
-	"github.com/cloudwego/kitex/pkg/utils"
 )
 
 var hashSeed = maphash.MakeSeed()
@@ -281,55 +281,32 @@ func (cb *consistBalancer) buildNodes(ins []discovery.Instance) ([]realNode, []v
 }
 
 func (cb *consistBalancer) buildVirtualNodes(rNodes []realNode) []virtualNode {
-	totalLen := 0
+	totalLen, maxAddrLen := 0, 0
 	for i := range rNodes {
 		totalLen += cb.getVirtualNodeLen(rNodes[i])
+		if addrLen := len(rNodes[i].Ins.Address().String()); addrLen > maxAddrLen {
+			maxAddrLen = addrLen
+		}
 	}
 
 	ret := make([]virtualNode, totalLen)
 	if totalLen == 0 {
 		return ret
 	}
-	maxLen, maxSerial := 0, 0
-	for i := range rNodes {
-		if len(rNodes[i].Ins.Address().String()) > maxLen {
-			maxLen = len(rNodes[i].Ins.Address().String())
-		}
-		if vNodeLen := cb.getVirtualNodeLen(rNodes[i]); vNodeLen > maxSerial {
-			maxSerial = vNodeLen
-		}
-	}
-	l := maxLen + 1 + utils.GetUIntLen(uint64(maxSerial)) // "$address + # + itoa(i)"
-	// pre-allocate []byte here, and reuse it to prevent memory allocation.
-	b := make([]byte, l)
 
-	// record the start index.
+	// A node hashes only its address and fixed-size index, so topology
+	// or weight changes cannot move its existing virtual nodes.
+	const indexSize = 8
+	buf := make([]byte, maxAddrLen+indexSize)
 	cur := 0
 	for i := range rNodes {
-		bAddr := utils.StringToSliceByte(rNodes[i].Ins.Address().String())
-		// Assign the first few bits of b to string.
-		copy(b, bAddr)
-
-		// Initialize the last few bits, skipping '#'.
-		for j := len(bAddr) + 1; j < len(b); j++ {
-			b[j] = 0
-		}
-		b[len(bAddr)] = '#'
-
+		addrLen := copy(buf, rNodes[i].Ins.Address().String())
+		hashInput := buf[:addrLen+indexSize]
+		indexBytes := hashInput[addrLen:]
 		vLen := cb.getVirtualNodeLen(rNodes[i])
 		for j := 0; j < vLen; j++ {
-			k := j
-			cnt := 0
-			// Assign values to b one by one, starting with the last one.
-			for k > 0 {
-				b[l-1-cnt] = byte(k % 10)
-				k /= 10
-				cnt++
-			}
-			// At this point, the index inside ret should be cur + j.
-			index := cur + j
-			ret[index].hash = maphash.Bytes(hashSeed, b)
-			ret[index].RealNode = &rNodes[i]
+			binary.LittleEndian.PutUint64(indexBytes, uint64(j))
+			ret[cur+j] = virtualNode{hash: maphash.Bytes(hashSeed, hashInput), RealNode: &rNodes[i]}
 		}
 		cur += vLen
 	}
