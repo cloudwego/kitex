@@ -175,6 +175,41 @@ func NewOutgoingContext(ctx context.Context, md MD) context.Context {
 	return context.WithValue(ctx, mdOutgoingKey{}, rawMD{md: md})
 }
 
+type earlyHintsKey struct{}
+
+// A transport-installed callback belongs to one stream. Keep it distinct
+// from an explicit WithEarlyHints callback on a derived request context.
+type streamHints func(MD)
+
+// NewOutgoingContextWithEarlyHints starts a new stream's metadata. A nil fn
+// drops inherited stream hints without clearing an explicit caller callback.
+// The callback runs on the connection reader and must not block.
+func (md MD) NewOutgoingContextWithEarlyHints(ctx context.Context, fn func(MD)) context.Context {
+	ctx = NewOutgoingContext(ctx, md)
+	if fn == nil {
+		if _, inherited := ctx.Value(earlyHintsKey{}).(streamHints); !inherited {
+			return ctx
+		}
+	}
+	return context.WithValue(ctx, earlyHintsKey{}, streamHints(fn))
+}
+
+// WithEarlyHints attaches the callback without replacing existing metadata.
+func WithEarlyHints(ctx context.Context, fn func(MD)) context.Context {
+	return context.WithValue(ctx, earlyHintsKey{}, fn)
+}
+
+// EarlyHintsFromContext returns the HTTP 103 callback for the gRPC transport.
+func EarlyHintsFromContext(ctx context.Context) func(MD) {
+	switch fn := ctx.Value(earlyHintsKey{}).(type) {
+	case streamHints:
+		return fn
+	case func(MD):
+		return fn
+	}
+	return nil
+}
+
 // AppendToOutgoingContext returns a new context with the provided kv merged
 // with any existing metadata in the context. Please refer to the
 // documentation of Pairs for a description of kv.
