@@ -329,6 +329,58 @@ func TestConsistPicker_Reblance(t *testing.T) {
 	}
 }
 
+func TestConsistVirtualNodesStayStable(t *testing.T) {
+	opt := NewConsistentHashOption(getKey)
+	opt.VirtualFactor = 1
+	cb := NewConsistBalancer(opt).(*consistBalancer)
+
+	const address = "127.0.0.1:8888"
+	instance := discovery.NewInstance("tcp", address, 9, nil)
+	_, before := cb.buildNodes([]discovery.Instance{instance})
+
+	tests := []struct {
+		name      string
+		instances []discovery.Instance
+	}{
+		{
+			name: "add a longer address",
+			instances: []discovery.Instance{
+				instance,
+				discovery.NewInstance("tcp", "127.0.0.10:8888", 9, nil),
+			},
+		},
+		{
+			name: "add a higher weight",
+			instances: []discovery.Instance{
+				instance,
+				discovery.NewInstance("tcp", "127.0.0.2:8888", 10, nil),
+			},
+		},
+		{
+			name: "increase the existing weight",
+			instances: []discovery.Instance{
+				discovery.NewInstance("tcp", address, 10, nil),
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, after := cb.buildNodes(tt.instances)
+			hashes := make(map[uint64]bool)
+			for _, vnode := range after {
+				if vnode.RealNode.Ins.Address().String() == address {
+					hashes[vnode.hash] = true
+				}
+			}
+			for _, vnode := range before {
+				if !hashes[vnode.hash] {
+					t.Fatalf("virtual node for %s moved from hash %d", address, vnode.hash)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkNewConsistPicker_NoCache(bb *testing.B) {
 	n := 10
 	balancer := NewConsistBalancer(newTestConsistentHashOption())
