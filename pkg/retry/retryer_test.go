@@ -101,6 +101,36 @@ func TestNewRetryContainer(t *testing.T) {
 	test.Assert(t, !allow)
 }
 
+func TestNotifyPolicyChangeKeepsRetryerOnInvalidReplacement(t *testing.T) {
+	rc := NewRetryContainer()
+	t.Cleanup(func() { _ = rc.Close() })
+	ri := genRPCInfo()
+	ctx := rpcinfo.NewCtxWithRPCInfo(context.Background(), ri)
+
+	rc.NotifyPolicyChange(method, BuildFailurePolicy(NewFailurePolicy()))
+	rc.NotifyPolicyChange(method, BuildBackupRequest(&BackupPolicy{}))
+	test.Assert(t, strings.Contains(rc.msg, "invalid retry delay duration in backupRetryer"), rc.msg)
+
+	calls := 0
+	_, _, err := rc.WithRetryIfNeeded(ctx, nil, func(context.Context, Retryer, interface{}, interface{}) (rpcinfo.RPCInfo, error) {
+		calls++
+		if calls == 1 {
+			return ri, kerrors.ErrRPCTimeout
+		}
+		return ri, nil
+	}, ri, nil, nil)
+	if err != nil || calls != 2 {
+		t.Fatalf("previous retry policy made %d calls, err = %v; want 2 calls and no error", calls, err)
+	}
+
+	rc.NotifyPolicyChange(Wildcard, BuildFailurePolicy(NewFailurePolicy()))
+	rc.NotifyPolicyChange(method, Policy{Type: BackupType})
+	r := rc.getRetryer(ctx, ri)
+	test.Assert(t, r != nil && r.Type() == BackupType, r)
+	_, allow := r.AllowRetry(ctx)
+	test.Assert(t, !allow)
+}
+
 // test invalid policy
 func TestRetryInvalidPolicyInit(t *testing.T) {
 	t.Run("type is mixedRetry but policy is not", func(t *testing.T) {
