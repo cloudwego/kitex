@@ -70,6 +70,7 @@ type Resolver interface {
 }
 
 // DefaultDiff provides a natural implementation for the Diff method of the Resolver interface.
+// It compares tags when both instances expose a Tags() map[string]string method.
 func DefaultDiff(cacheKey string, prev, next Result) (Change, bool) {
 	ch := Change{
 		Result: Result{
@@ -88,10 +89,9 @@ func DefaultDiff(cacheKey string, prev, next Result) (Change, bool) {
 	for _, ins := range next.Instances {
 		addr := ins.Address().String()
 		nextMap[addr] = ins
-		// FIXME(jizhuozhi): tags should also be used to determine whether the instance has updated
 		if prevIns, found := prevMap[addr]; !found {
 			ch.Added = append(ch.Added, ins)
-		} else if prevIns.Weight() != ins.Weight() {
+		} else if prevIns.Weight() != ins.Weight() || tagsChanged(prevIns, ins) {
 			ch.Updated = append(ch.Updated, ins)
 		}
 	}
@@ -102,6 +102,28 @@ func DefaultDiff(cacheKey string, prev, next Result) (Change, bool) {
 		}
 	}
 	return ch, len(ch.Added)+len(ch.Updated)+len(ch.Removed) != 0
+}
+
+func tagsChanged(prev, next Instance) bool {
+	type tagLister interface {
+		Tags() map[string]string
+	}
+	prevLister, prevOK := prev.(tagLister)
+	nextLister, nextOK := next.(tagLister)
+	if !prevOK || !nextOK {
+		return false
+	}
+
+	prevTags, nextTags := prevLister.Tags(), nextLister.Tags()
+	if len(prevTags) != len(nextTags) {
+		return true
+	}
+	for key, value := range prevTags {
+		if nextValue, ok := nextTags[key]; !ok || nextValue != value {
+			return true
+		}
+	}
+	return false
 }
 
 type instance struct {
