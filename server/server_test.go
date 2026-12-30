@@ -128,6 +128,52 @@ func TestServerRun(t *testing.T) {
 	test.Assert(t, atomic.LoadInt32(&shutdownHook) == 1)
 }
 
+func TestServerStopBeforeRun(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	allowBootstrapExit := make(chan struct{})
+	defer close(allowBootstrapExit)
+	exitSignal := make(chan error)
+	close(exitSignal)
+	shutdownCount := 0
+
+	transSvr := &mocks.MockTransServer{
+		BootstrapServerFunc: func(net.Listener) error {
+			<-allowBootstrapExit
+			return nil
+		},
+		ShutdownFunc: func() error {
+			shutdownCount++
+			return ln.Close()
+		},
+	}
+	svr := NewServer(
+		WithListener(ln),
+		WithTransServerFactory(mocks.NewMockTransServerFactory(transSvr)),
+		WithExitSignal(func() <-chan error { return exitSignal }),
+	)
+	if err := svr.RegisterService(mocks.ServiceInfo(), mocks.MyServiceHandler()); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := svr.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := svr.Run(); err != nil {
+		t.Fatal(err)
+	}
+	if err := svr.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if shutdownCount != 1 {
+		t.Fatalf("Shutdown called %d times, want 1", shutdownCount)
+	}
+}
+
 func TestReusePortServerRun(t *testing.T) {
 	addr := getAddrForListener()
 	var opts []Option
