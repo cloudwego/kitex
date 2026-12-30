@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math/bits"
+	"strings"
 	"testing"
 
 	"google.golang.org/protobuf/proto"
@@ -306,6 +307,74 @@ func (p *MockReqArgs) GetReq() *MockReq {
 		return STServiceTestObjReqArgsReqDEFAULT
 	}
 	return p.Req
+}
+
+type countingFastPBReq struct {
+	*mockFastCodecReq
+	sizeCalls int
+}
+
+func (p *countingFastPBReq) Size() int {
+	p.sizeCalls++
+	return p.mockFastCodecReq.Size()
+}
+
+type prepSizePBWriter struct {
+	remote.ByteBuffer
+	prep int
+	has  bool
+}
+
+func (w *prepSizePBWriter) SetPreparedPayloadSize(n int) {
+	if n >= 0 {
+		w.prep = n
+		w.has = true
+		return
+	}
+	w.prep = 0
+	w.has = false
+}
+
+func (w *prepSizePBWriter) TakePreparedPayloadSize() (int, bool) {
+	if !w.has {
+		return 0, false
+	}
+	n := w.prep
+	w.prep = 0
+	w.has = false
+	return n, true
+}
+
+func TestFastCodecPlanPayloadWriteSizeExactSingleEval(t *testing.T) {
+	ctx := context.Background()
+	req := &countingFastPBReq{
+		mockFastCodecReq: &mockFastCodecReq{num: 7, v: strings.Repeat("p", 80<<10)},
+	}
+	msg := initSendMsg(transport.TTHeaderFramed, req)
+	methodName := msg.RPCInfo().Invocation().MethodName()
+	out := &prepSizePBWriter{ByteBuffer: remote.NewReaderWriterBuffer(256)}
+	p := protobufCodec{}
+
+	wantPayload := req.mockFastCodecReq.Size()
+	got, exact := p.PlanPayloadWriteSize(msg, out)
+	if !exact {
+		t.Fatalf("PlanPayloadWriteSize exact = false, want true")
+	}
+	if want := 12 + len(methodName) + wantPayload; got != want {
+		t.Fatalf("PlanPayloadWriteSize = %d, want %d", got, want)
+	}
+	if req.sizeCalls != 1 {
+		t.Fatalf("sizeCalls after PlanPayloadWriteSize = %d, want 1", req.sizeCalls)
+	}
+	if err := p.Marshal(ctx, msg, out); err != nil {
+		t.Fatalf("Marshal: %v", err)
+	}
+	if req.sizeCalls != 1 {
+		t.Fatalf("sizeCalls after Marshal = %d, want 1 (must reuse prepared size)", req.sizeCalls)
+	}
+	if _, ok := out.TakePreparedPayloadSize(); ok {
+		t.Fatalf("prepared payload size was not consumed by Marshal")
+	}
 }
 
 func (p *MockReqArgs) IsSetReq() bool {

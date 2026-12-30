@@ -57,11 +57,56 @@ func IsProtobufCodec(c remote.PayloadCodec) bool {
 	return ok
 }
 
+type preparedPayloadSizeBuffer interface {
+	SetPreparedPayloadSize(n int)
+	TakePreparedPayloadSize() (int, bool)
+}
+
 // protobufCodec implements  PayloadMarshaler
 type protobufCodec struct{}
 
+// PlanPayloadWriteSize returns the exact encoded byte count for fastpb.Writer
+// messages and stashes msg.Size() on out so Marshal does not traverse it twice.
+func (c protobufCodec) PlanPayloadWriteSize(message remote.Message, out remote.ByteBuffer) (int, bool) {
+	if message == nil || message.MessageType() == remote.Exception {
+		return 0, false
+	}
+	data := message.Data()
+	if data == nil {
+		return 0, false
+	}
+	if _, ok := data.(ProtobufMsgCodec); !ok {
+		return 0, false
+	}
+	fw, ok := data.(fastpb.Writer)
+	if !ok {
+		return 0, false
+	}
+	ri := message.RPCInfo()
+	if ri == nil || ri.Invocation() == nil {
+		return 0, false
+	}
+	methodName := ri.Invocation().MethodName()
+	if methodName == "" {
+		return 0, false
+	}
+	msgSize := fw.Size()
+	if msgSize < 0 {
+		return 0, false
+	}
+	if pb, ok := out.(preparedPayloadSizeBuffer); ok {
+		pb.SetPreparedPayloadSize(msgSize)
+	}
+	return 12 + len(methodName) + msgSize, true
+}
+
 // Len encode outside not here
 func (c protobufCodec) Marshal(ctx context.Context, message remote.Message, out remote.ByteBuffer) error {
+	var prepSize int
+	var hasPrepSize bool
+	if pb, ok := out.(preparedPayloadSizeBuffer); ok {
+		prepSize, hasPrepSize = pb.TakePreparedPayloadSize()
+	}
 	// 1. prepare info
 	methodName := message.RPCInfo().Invocation().MethodName()
 	if methodName == "" {
@@ -114,7 +159,10 @@ func (c protobufCodec) Marshal(ctx context.Context, message remote.Message, out 
 	// fast write
 	// Deprecated: fastpb is no longer used
 	if msg, ok := data.(fastpb.Writer); ok {
-		msgsize := msg.Size()
+		msgsize := prepSize
+		if !hasPrepSize {
+			msgsize = msg.Size()
+		}
 		actualMsgBuf, err := out.Malloc(msgsize)
 		if err != nil {
 			return perrors.NewProtocolErrorWithErrMsg(err, fmt.Sprintf("protobuf malloc size %d failed: %s", msgsize, err.Error()))

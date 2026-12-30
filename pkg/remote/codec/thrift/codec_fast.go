@@ -113,6 +113,15 @@ type fastMarshalDirectCapWriter interface {
 	DirectFreeCap() int
 }
 
+// fastMarshalDirectBaselineWriter is an optional extension for size-class
+// pooled writers (such as ingressio.writeBuffer). DirectBaselineCap reports
+// the remaining capacity inside the smallest baseline pool class so an
+// oversized adaptive estimate decays back to the baseline class instead of
+// treating a transiently borrowed larger block as free capacity.
+type fastMarshalDirectBaselineWriter interface {
+	DirectBaselineCap() int
+}
+
 type fastMarshalEntry struct {
 	typ   reflect.Type
 	value int64
@@ -204,8 +213,16 @@ func publishFastMarshalCOW(key reflect.Type, e *fastMarshalEntry) {
 // freePayload (or fastMarshalMinDecaySize), it performs zero atomic writes on
 // steady hits and never decays.
 func noteFastMarshalHit(e *fastMarshalEntry, hint, usable, written, freePayload int) {
+	noteFastMarshalHitBaseline(e, hint, usable, written, freePayload, false, 0)
+}
+
+func noteFastMarshalHitBaseline(e *fastMarshalEntry, hint, usable, written, freePayload int, hasBaseline bool, baselineFloor int) {
 	floor := fastMarshalMinDecaySize
-	if freePayload > floor {
+	if hasBaseline {
+		if baselineFloor > floor {
+			floor = baselineFloor
+		}
+	} else if freePayload > floor {
 		floor = freePayload
 	}
 	if usable <= floor || written <= 0 || written*4 >= usable {
@@ -228,7 +245,7 @@ func noteFastMarshalHit(e *fastMarshalEntry, hint, usable, written, freePayload 
 	if limit <= 0 {
 		limit = fastMarshalBaseRecoverHits
 	}
-	if freePayload > 0 && limit > fastMarshalCapSpillRecoverHits {
+	if freePayload > 0 && (!hasBaseline || usable > freePayload) && limit > fastMarshalCapSpillRecoverHits {
 		limit = fastMarshalCapSpillRecoverHits
 	}
 	if atomic.AddInt32(&e.smallStreak, 1) < limit {
@@ -245,7 +262,7 @@ func noteFastMarshalHit(e *fastMarshalEntry, hint, usable, written, freePayload 
 	if next < winMax {
 		next = winMax
 	}
-	if freePayload > 0 && winMax <= freePayload && next <= freePayload+4096 {
+	if !hasBaseline && freePayload > 0 && winMax <= freePayload && next <= freePayload+4096 {
 		next = freePayload
 	}
 	// Compare against the pre-decay hint so a stale decay cannot overwrite a
@@ -340,6 +357,18 @@ func fastMarshalDirect(out remote.ByteBuffer, nw remote.NocopyWrite, cw fastMars
 			}
 		}
 	}
+	hasBaseline := false
+	baselineFloor := fastMarshalMinDecaySize
+	if bw, ok := out.(fastMarshalDirectBaselineWriter); ok {
+		hasBaseline = true
+		baseCap := bw.DirectBaselineCap()
+		if baseCap > beginLen+fastMarshalDirectSlackMin {
+			raw := baseCap - beginLen - fastMarshalDirectSlackMin
+			if f := raw - raw/(fastMarshalDirectSlackDiv+1); f > baselineFloor {
+				baselineFloor = f
+			}
+		}
+	}
 	e, hint, ok := fastMarshalHint(key)
 	if !ok || hint <= 0 {
 		if freePayload <= 0 {
@@ -399,7 +428,7 @@ func fastMarshalDirect(out remote.ByteBuffer, nw remote.NocopyWrite, cw fastMars
 		if written > hint {
 			growFastMarshalHint(e, written)
 		}
-		noteFastMarshalHit(e, hint, usable, written, freePayload)
+		noteFastMarshalHitBaseline(e, hint, usable, written, freePayload, hasBaseline, baselineFloor)
 		if fastMarshalStats.Load() {
 			atomic.AddInt64(&fastMarshalHits, 1)
 		}
@@ -437,15 +466,14 @@ func fastMarshalDirect(out remote.ByteBuffer, nw remote.NocopyWrite, cw fastMars
 
 // encodeFastThrift encode with the FastCodec way
 func fastMarshal(out remote.ByteBuffer, methodName string, msgType remote.MessageType, seqID int32, msg thrift.FastCodec, allowDirect bool) error {
+	prepLen, hasPrep := takePreparedPayloadSize(out)
 	var nw remote.NocopyWrite
 	var cw fastMarshalDirectCapWriter
 	direct := false
-	recordHint := false
 	if allowDirect && msgType != remote.Call {
 		if dcw, ok := out.(fastDirectCapWriter); ok {
 			cw = dcw
 			nw = dcw
-			recordHint = true
 			direct = fastMarshalDirectOn()
 		}
 	}
@@ -453,7 +481,6 @@ func fastMarshal(out remote.ByteBuffer, methodName string, msgType remote.Messag
 		nw, _ = out.(remote.NocopyWrite)
 		if allowDirect && nw != nil {
 			_, directSafe := out.(remote.FastMarshalDirectWriter)
-			recordHint = directSafe
 			direct = directSafe && fastMarshalDirectOn()
 		}
 	}
@@ -468,7 +495,10 @@ func fastMarshal(out remote.ByteBuffer, methodName string, msgType remote.Messag
 			return err
 		}
 	}
-	payloadLen := msg.BLength()
+	payloadLen := prepLen
+	if direct || !hasPrep {
+		payloadLen = msg.BLength()
+	}
 	buf, err := out.Malloc(msgBeginLen + payloadLen)
 	if err != nil {
 		return perrors.NewProtocolErrorWithMsg(fmt.Sprintf("thrift marshal, Malloc failed: %s", err.Error()))
@@ -478,24 +508,13 @@ func fastMarshal(out remote.ByteBuffer, methodName string, msgType remote.Messag
 	mallocLen := out.WrittenLen()
 	offset := thrift.Binary.WriteMessageBegin(buf, methodName, thrift.TMessageType(msgType), seqID)
 	inline := msg.FastWriteNocopy(buf[offset:], nw)
-	if recordHint {
+	if direct {
 		if inline <= 0 || inline+(out.WrittenLen()-mallocLen) != payloadLen {
 			inline = payloadLen
 		}
-		if inline > 0 && inline <= fastMarshalMaxHint {
-			key := reflect.TypeOf(msg)
-			if e, h, ok := fastMarshalHint(key); ok {
-				if inline > h {
-					growFastMarshalHint(e, inline)
-				}
-				usable := h
-				if usable > fastMarshalMaxEstimate {
-					usable = fastMarshalMaxEstimate
-				}
-				noteFastMarshalHit(e, h, usable, inline, 0)
-			} else {
-				storeFastMarshalHint(key, inline)
-			}
+		key := reflect.TypeOf(msg)
+		if _, h, ok := fastMarshalHint(key); !ok || inline > h {
+			storeFastMarshalHint(key, inline)
 		}
 	}
 	if nw == nil {

@@ -48,21 +48,9 @@ func frugalMarshal(out bufiox.Writer, methodName string, msgType remote.MessageT
 ) error {
 	// calculate and malloc message buffer
 	msgBeginLen := thrift.Binary.MessageBeginLength(methodName)
-	objectLen := frugal.EncodedSize(data)
-	if objectLen > 0 && objectLen <= fastMarshalMaxHint {
-		key := reflect.TypeOf(data)
-		if e, prev, ok := fastMarshalHint(key); ok {
-			if objectLen > prev {
-				growFastMarshalHint(e, objectLen)
-			}
-			usable := prev
-			if usable > fastMarshalMaxEstimate {
-				usable = fastMarshalMaxEstimate
-			}
-			noteFastMarshalHit(e, prev, usable, objectLen, 0)
-		} else {
-			storeFastMarshalHint(key, objectLen)
-		}
+	objectLen, ok := takePreparedPayloadSize(out)
+	if !ok {
+		objectLen = frugal.EncodedSize(data)
 	}
 	buf, err := out.Malloc(msgBeginLen + objectLen)
 	if err != nil {

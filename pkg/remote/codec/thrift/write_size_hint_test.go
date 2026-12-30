@@ -2,6 +2,7 @@ package thrift
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -14,35 +15,100 @@ import (
 	"github.com/cloudwego/kitex/transport"
 )
 
+func testSizeClass(minSize int) int {
+	switch {
+	case minSize <= 16<<10:
+		return 16 << 10
+	case minSize <= 64<<10:
+		return 64 << 10
+	case minSize <= 256<<10:
+		return 256 << 10
+	default:
+		return minSize
+	}
+}
+
 type hintAckWriter struct {
 	remote.ByteBuffer
-	buf         []byte
-	wl          int
-	sizeHint    int
-	firstCap    int
-	extraAllocs int
-	lastHint    int
+	buf           []byte
+	wl            int
+	exactSize     int
+	estimatedSize int
+	prepSize      int
+	hasPrep       bool
+	firstCap      int
+	extraAllocs   int
+	gotExact      bool
+	gotEstimated  bool
+	lastExact     int
+	lastEstimated int
 }
 
 func (w *hintAckWriter) reset() {
 	w.buf = nil
 	w.wl = 0
-	w.sizeHint = 0
+	w.exactSize = 0
+	w.estimatedSize = 0
+	w.prepSize = 0
+	w.hasPrep = false
 	w.firstCap = 0
 	w.extraAllocs = 0
-	w.lastHint = 0
+	w.gotExact = false
+	w.gotEstimated = false
+	w.lastExact = 0
+	w.lastEstimated = 0
 }
 
-func (w *hintAckWriter) SetWriteSizeHint(n int) {
+func (w *hintAckWriter) SetExactWriteSize(n int) {
+	w.gotExact = true
+	w.lastExact = n
 	if n > 0 {
-		w.sizeHint = n
-		w.lastHint = n
+		w.exactSize = n
 	} else {
-		w.sizeHint = 0
+		w.exactSize = 0
 	}
+	w.estimatedSize = 0
+}
+
+func (w *hintAckWriter) SetEstimatedWriteSize(n int) {
+	w.gotEstimated = true
+	w.lastEstimated = n
+	if n > 0 {
+		w.estimatedSize = n
+	} else {
+		w.estimatedSize = 0
+	}
+	w.exactSize = 0
+}
+
+func (w *hintAckWriter) SetPreparedPayloadSize(n int) {
+	if n >= 0 {
+		w.prepSize = n
+		w.hasPrep = true
+		return
+	}
+	w.prepSize = 0
+	w.hasPrep = false
+}
+
+func (w *hintAckWriter) TakePreparedPayloadSize() (int, bool) {
+	if !w.hasPrep {
+		return 0, false
+	}
+	n := w.prepSize
+	w.prepSize = 0
+	w.hasPrep = false
+	return n, true
 }
 
 func (w *hintAckWriter) FastMarshalDirectSafe() {}
+
+func (w *hintAckWriter) DirectBaselineCap() int {
+	if rem := (16 << 10) - w.wl; rem > 0 {
+		return rem
+	}
+	return 0
+}
 
 func (w *hintAckWriter) DirectFreeCap() int {
 	if w.firstCap > 0 {
@@ -51,8 +117,11 @@ func (w *hintAckWriter) DirectFreeCap() int {
 		}
 		return 0
 	}
-	if w.sizeHint > 0 {
-		return w.sizeHint
+	if w.exactSize > 0 {
+		return testSizeClass(w.exactSize)
+	}
+	if w.estimatedSize > 0 {
+		return testSizeClass(w.estimatedSize)
 	}
 	return 16 << 10
 }
@@ -60,15 +129,17 @@ func (w *hintAckWriter) DirectFreeCap() int {
 func (w *hintAckWriter) Malloc(n int) ([]byte, error) {
 	if w.firstCap == 0 {
 		need := n
-		if w.sizeHint > 0 {
-			need += w.sizeHint
-			w.sizeHint = 0
+		planned := w.exactSize
+		if planned <= 0 {
+			planned = w.estimatedSize
 		}
-		if need < 16<<10 {
-			need = 16 << 10
+		if planned > 0 {
+			need += planned
 		}
-		w.firstCap = need
-		w.buf = make([]byte, need)
+		w.exactSize = 0
+		w.estimatedSize = 0
+		w.firstCap = testSizeClass(need)
+		w.buf = make([]byte, w.firstCap)
 	} else if w.wl+n > w.firstCap {
 		w.extraAllocs++
 		grow := make([]byte, w.wl+n)
@@ -120,6 +191,25 @@ func (m *directStringFastMsg) FastWriteNocopy(buf []byte, w thrift.NocopyWriter)
 
 func (m *directStringFastMsg) FastRead([]byte) (int, error) { return 0, nil }
 
+type countingFastMsg struct {
+	n       int
+	blCalls int
+}
+
+func (m *countingFastMsg) BLength() int {
+	m.blCalls++
+	return m.n
+}
+
+func (m *countingFastMsg) FastWriteNocopy(buf []byte, _ thrift.NocopyWriter) int {
+	for i := 0; i < m.n; i++ {
+		buf[i] = byte(i)
+	}
+	return m.n
+}
+
+func (m *countingFastMsg) FastRead([]byte) (int, error) { return 0, nil }
+
 type frugalHintStruct struct {
 	Body string `frugal:"1,default,string"`
 }
@@ -136,37 +226,59 @@ func makeHintTestMessage(data interface{}, pc remote.PayloadCodec, tp transport.
 	return msg
 }
 
-func TestEncodeMetaAndPayloadWriteSizeHint(t *testing.T) {
-	setFastMarshalMode(t, true)
+func TestEncodeMetaAndPayloadWriteSizePlan(t *testing.T) {
 	dc := codec.NewDefaultCodec().(interface {
 		EncodeMetaAndPayload(context.Context, remote.Message, remote.ByteBuffer, remote.MetaEncoder) error
 	})
 	me := dc.(remote.MetaEncoder)
 	ctx := context.Background()
 
-	t.Run("fastcodec_inline_80k_single_block_on_second_encode", func(t *testing.T) {
+	t.Run("fastcodec_direct_inline_80k_estimated_and_decays_to_16k", func(t *testing.T) {
+		setFastMarshalMode(t, true)
 		resetFastMarshalHints()
 		pc := NewThriftCodecWithConfig(FastWrite | FastRead)
-		msg := makeHintTestMessage(&sizeFastMsg{n: 80 << 10}, pc, transport.TTHeaderFramed)
+		msg80 := makeHintTestMessage(&sizeFastMsg{n: 80 << 10}, pc, transport.TTHeaderFramed)
 		w := &hintAckWriter{}
 		// First encode populates fastMarshalTable.
-		if err := dc.EncodeMetaAndPayload(ctx, msg, w, me); err != nil {
+		if err := dc.EncodeMetaAndPayload(ctx, msg80, w, me); err != nil {
 			t.Fatalf("first encode: %v", err)
 		}
-		// Second encode must supply >= 80 KiB hint before TTHeader Malloc so it stays in 1 block.
+		// Second encode must route through estimated channel and borrow one 256 KiB block.
 		w.reset()
-		if err := dc.EncodeMetaAndPayload(ctx, msg, w, me); err != nil {
+		if err := dc.EncodeMetaAndPayload(ctx, msg80, w, me); err != nil {
 			t.Fatalf("second encode: %v", err)
 		}
-		if w.lastHint < 80<<10 {
-			t.Fatalf("lastHint = %d, want >= %d", w.lastHint, 80<<10)
+		if !w.gotEstimated || w.gotExact {
+			t.Fatalf("channel flags gotEstimated=%v gotExact=%v, want true/false", w.gotEstimated, w.gotExact)
+		}
+		if w.lastEstimated < 80<<10 {
+			t.Fatalf("lastEstimated = %d, want >= %d", w.lastEstimated, 80<<10)
+		}
+		if w.firstCap != 256<<10 {
+			t.Fatalf("firstCap = %d, want %d", w.firstCap, 256<<10)
 		}
 		if w.extraAllocs != 0 {
 			t.Fatalf("extraAllocs = %d, want 0 (single contiguous block)", w.extraAllocs)
 		}
+		// Following small responses must decay through 64 KiB back to 16 KiB;
+		// the 96th hit lowers the hint to 10 KiB and the 97th observes 16 KiB.
+		msg1 := makeHintTestMessage(&sizeFastMsg{n: 1024}, pc, transport.TTHeaderFramed)
+		for i := 0; i < 3*fastMarshalBaseRecoverHits+1; i++ {
+			w.reset()
+			if err := dc.EncodeMetaAndPayload(ctx, msg1, w, me); err != nil {
+				t.Fatalf("small encode %d: %v", i, err)
+			}
+		}
+		if w.firstCap != 16<<10 {
+			t.Fatalf("post-decay firstCap = %d, want %d", w.firstCap, 16<<10)
+		}
+		if w.extraAllocs != 0 {
+			t.Fatalf("post-decay extraAllocs = %d, want 0", w.extraAllocs)
+		}
 	})
 
-	t.Run("fastcodec_direct_16k_string_keeps_small_hint", func(t *testing.T) {
+	t.Run("fastcodec_direct_16k_string_keeps_16k_class", func(t *testing.T) {
+		setFastMarshalMode(t, true)
 		resetFastMarshalHints()
 		pc := NewThriftCodecWithConfig(FastWrite | FastRead)
 		msg := makeHintTestMessage(&directStringFastMsg{s: strings.Repeat("a", 16<<10)}, pc, transport.TTHeaderFramed)
@@ -178,45 +290,102 @@ func TestEncodeMetaAndPayloadWriteSizeHint(t *testing.T) {
 		if err := dc.EncodeMetaAndPayload(ctx, msg, w, me); err != nil {
 			t.Fatalf("second encode: %v", err)
 		}
-		if w.lastHint >= 1024 {
-			t.Fatalf("WriteDirect 16 KiB string inflated hint to %d, want < 1024", w.lastHint)
+		if !w.gotEstimated || w.gotExact {
+			t.Fatalf("channel flags gotEstimated=%v gotExact=%v, want true/false", w.gotEstimated, w.gotExact)
+		}
+		if w.lastEstimated >= 1024 {
+			t.Fatalf("WriteDirect 16 KiB string inflated estimate to %d, want < 1024", w.lastEstimated)
+		}
+		if w.firstCap != 16<<10 {
+			t.Fatalf("firstCap = %d, want %d", w.firstCap, 16<<10)
 		}
 	})
 
-	t.Run("frugal_80k_records_hint_for_second_encode", func(t *testing.T) {
+	t.Run("frugal_80k_exact_on_first_encode_and_isolated_from_estimate_table", func(t *testing.T) {
+		setFastMarshalMode(t, true)
 		resetFastMarshalHints()
 		pc := NewThriftCodecWithConfig(FrugalWrite | FrugalRead)
-		msg := makeHintTestMessage(&frugalHintStruct{Body: strings.Repeat("b", 80<<10)}, pc, transport.TTHeaderFramed)
+		msg80 := makeHintTestMessage(&frugalHintStruct{Body: strings.Repeat("b", 80<<10)}, pc, transport.TTHeaderFramed)
 		w := &hintAckWriter{}
-		if err := dc.EncodeMetaAndPayload(ctx, msg, w, me); err != nil {
+		if err := dc.EncodeMetaAndPayload(ctx, msg80, w, me); err != nil {
 			t.Fatalf("first encode: %v", err)
 		}
-		w.reset()
-		if err := dc.EncodeMetaAndPayload(ctx, msg, w, me); err != nil {
-			t.Fatalf("second encode: %v", err)
+		if !w.gotExact || w.gotEstimated {
+			t.Fatalf("frugal channel flags gotExact=%v gotEstimated=%v, want true/false", w.gotExact, w.gotEstimated)
 		}
-		if w.lastHint < 80<<10 {
-			t.Fatalf("frugal lastHint = %d, want >= %d", w.lastHint, 80<<10)
+		if w.firstCap != 256<<10 {
+			t.Fatalf("frugal firstCap = %d, want %d", w.firstCap, 256<<10)
 		}
 		if w.extraAllocs != 0 {
 			t.Fatalf("frugal extraAllocs = %d, want 0", w.extraAllocs)
 		}
+		key := reflect.TypeOf(&frugalHintStruct{})
+		if _, h, ok := fastMarshalHint(key); ok {
+			t.Fatalf("frugal polluted fastMarshalTable: hint=%d", h)
+		}
+		// Pre-seeding fastMarshalTable must not affect Frugal exact sizing.
+		storeFastMarshalHint(key, 200<<10)
+		msg1 := makeHintTestMessage(&frugalHintStruct{Body: strings.Repeat("b", 1024)}, pc, transport.TTHeaderFramed)
+		w.reset()
+		if err := dc.EncodeMetaAndPayload(ctx, msg1, w, me); err != nil {
+			t.Fatalf("small frugal encode: %v", err)
+		}
+		if !w.gotExact || w.gotEstimated {
+			t.Fatalf("small frugal flags gotExact=%v gotEstimated=%v, want true/false", w.gotExact, w.gotEstimated)
+		}
+		if w.firstCap != 16<<10 {
+			t.Fatalf("small frugal firstCap = %d, want %d (must ignore estimate table)", w.firstCap, 16<<10)
+		}
+		if w.extraAllocs != 0 {
+			t.Fatalf("small frugal extraAllocs = %d, want 0", w.extraAllocs)
+		}
 	})
 
-	t.Run("fastmarshal_exact_fallback_records_hint", func(t *testing.T) {
+	t.Run("fastcodec_exact_mode_single_blength_and_isolated_from_estimate_table", func(t *testing.T) {
+		setFastMarshalMode(t, false)
 		resetFastMarshalHints()
-		prev := fastMarshalDirectEnabled
-		fastMarshalDirectEnabled = false
-		defer func() { fastMarshalDirectEnabled = prev }()
 		pc := NewThriftCodecWithConfig(FastWrite | FastRead)
-		w := newAckWriter()
-		if err := fastMarshal(w, "Echo", remote.Reply, 1, &sizeFastMsg{n: 80 << 10}, true); err != nil {
-			t.Fatalf("fastMarshal exact: %v", err)
+		m80 := &countingFastMsg{n: 80 << 10}
+		msg80 := makeHintTestMessage(m80, pc, transport.TTHeaderFramed)
+		w := &hintAckWriter{}
+		if err := dc.EncodeMetaAndPayload(ctx, msg80, w, me); err != nil {
+			t.Fatalf("exact 80 KiB encode: %v", err)
 		}
-		msg := makeHintTestMessage(&sizeFastMsg{n: 80 << 10}, pc, transport.TTHeaderFramed)
-		got := pc.(interface{ PayloadWriteSizeHint(remote.Message) int }).PayloadWriteSizeHint(msg)
-		if got < 80<<10 {
-			t.Fatalf("PayloadWriteSizeHint after exact fallback = %d, want >= %d", got, 80<<10)
+		if !w.gotExact || w.gotEstimated {
+			t.Fatalf("exact mode flags gotExact=%v gotEstimated=%v, want true/false", w.gotExact, w.gotEstimated)
+		}
+		if w.firstCap != 256<<10 {
+			t.Fatalf("exact mode firstCap = %d, want %d", w.firstCap, 256<<10)
+		}
+		if w.extraAllocs != 0 {
+			t.Fatalf("exact mode extraAllocs = %d, want 0", w.extraAllocs)
+		}
+		if m80.blCalls != 1 {
+			t.Fatalf("m80.blCalls = %d, want 1", m80.blCalls)
+		}
+		key := reflect.TypeOf(&countingFastMsg{})
+		if _, h, ok := fastMarshalHint(key); ok {
+			t.Fatalf("exact mode polluted fastMarshalTable: hint=%d", h)
+		}
+		// Pre-seeding fastMarshalTable must not affect exact FastCodec sizing.
+		storeFastMarshalHint(key, 200<<10)
+		m1 := &countingFastMsg{n: 1024}
+		msg1 := makeHintTestMessage(m1, pc, transport.TTHeaderFramed)
+		w.reset()
+		if err := dc.EncodeMetaAndPayload(ctx, msg1, w, me); err != nil {
+			t.Fatalf("exact 1 KiB encode: %v", err)
+		}
+		if !w.gotExact || w.gotEstimated {
+			t.Fatalf("exact 1 KiB flags gotExact=%v gotEstimated=%v, want true/false", w.gotExact, w.gotEstimated)
+		}
+		if w.firstCap != 16<<10 {
+			t.Fatalf("exact 1 KiB firstCap = %d, want %d (must ignore estimate table)", w.firstCap, 16<<10)
+		}
+		if w.extraAllocs != 0 {
+			t.Fatalf("exact 1 KiB extraAllocs = %d, want 0", w.extraAllocs)
+		}
+		if m1.blCalls != 1 {
+			t.Fatalf("m1.blCalls = %d, want 1", m1.blCalls)
 		}
 	})
 }
