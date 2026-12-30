@@ -32,7 +32,11 @@ import (
 )
 
 func newMixedRetryer(policy Policy, r *ShouldResultRetry, cbC *cbContainer) (Retryer, error) {
-	mr := &mixedRetryer{failureCommon: &failureCommon{specifiedResultRetry: r, cbContainer: cbC}}
+	mr := &mixedRetryer{failureCommon: &failureCommon{
+		backOff:              NoneBackOff,
+		specifiedResultRetry: r,
+		cbContainer:          cbC,
+	}}
 	if err := mr.UpdatePolicy(policy); err != nil {
 		return nil, fmt.Errorf("newMixedRetryer failed, err=%w", err)
 	}
