@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cloudwego/kitex/internal"
 	"github.com/cloudwego/kitex/pkg/discovery"
 	"github.com/cloudwego/kitex/pkg/remote/transmeta"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
@@ -379,5 +380,40 @@ func TestRefreshUnaryRPCInfoClonesBorrowedRemoteAddr(t *testing.T) {
 				t.Fatalf("refreshed addr mutated after recycle/overwrite: got %q, want 10.0.0.11:8888", got)
 			}
 		})
+	}
+}
+
+func TestUnaryCallContextUnwrapHelpers(t *testing.T) {
+	if !IsUnaryCallContextKey(internal.UnaryCallKey{}) {
+		t.Fatal("IsUnaryCallContextKey returned false for internal.UnaryCallKey")
+	}
+	if IsUnaryCallContextKey(struct{}{}) {
+		t.Fatal("IsUnaryCallContextKey returned true for unrelated key")
+	}
+	if p, ok := UnwrapUnaryCallParent(context.Background()); ok || p != nil {
+		t.Fatalf("UnwrapUnaryCallParent(Background) = (%v, %v), want (nil, false)", p, ok)
+	}
+	call := NewUnaryCall(nil)
+	parent := context.Background()
+	uc := WithUnaryCall(parent, call)
+	if p, ok := UnwrapUnaryCallParent(uc); !ok || p != parent {
+		t.Fatalf("UnwrapUnaryCallParent(unaryCallContext) = (%v, %v), want (%v, true)", p, ok, parent)
+	}
+	if p, ok := UnwrapServerFrameworkContext(uc); !ok || p != parent {
+		t.Fatalf("UnwrapServerFrameworkContext(unaryCallContext) = (%v, %v), want (%v, true)", p, ok, parent)
+	}
+	nilParentUC := &unaryCallContext{call: call}
+	if p, ok := UnwrapUnaryCallParent(nilParentUC); ok || p != nil {
+		t.Fatalf("UnwrapUnaryCallParent(nil parent) = (%v, %v), want (nil, false)", p, ok)
+	}
+	if p, ok := UnwrapServerFrameworkContext(nilParentUC); !ok || p != context.Background() {
+		t.Fatalf("UnwrapServerFrameworkContext(nil parent) = (%v, %v), want (Background, true)", p, ok)
+	}
+	ac := NewAttemptContext(parent, call, 0)
+	if p, ok := UnwrapUnaryCallParent(ac); ok || p != nil {
+		t.Fatalf("UnwrapUnaryCallParent(AttemptContext) = (%v, %v), want (nil, false)", p, ok)
+	}
+	if p, ok := UnwrapServerFrameworkContext(ac); ok || p != ac {
+		t.Fatalf("UnwrapServerFrameworkContext(AttemptContext) = (%v, %v), want (ac, false)", p, ok)
 	}
 }

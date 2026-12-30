@@ -564,4 +564,15 @@ func TestDefaultSvrTransHandlerServerConnContextNoConnPin(t *testing.T) {
 		sth.OnInactive(ctx, otherConn)
 		test.Assert(t, sc.cache.Load() == nil)
 	})
+
+	t.Run("unwrap_server_conn_context_respects_unary_state", func(t *testing.T) {
+		parent := context.WithValue(context.Background(), struct{}{}, "conn")
+		scNoState := &serverConnContext{Context: parent}
+		next, ok := remote.UnwrapServerFrameworkContext(scNoState)
+		test.Assert(t, ok && next == parent)
+
+		scWithState := &serverConnContext{Context: parent, unaryState: &unaryConnState{id: 1}}
+		next, ok = remote.UnwrapServerFrameworkContext(scWithState)
+		test.Assert(t, !ok && next == scWithState)
+	})
 }

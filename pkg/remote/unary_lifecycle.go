@@ -442,6 +442,47 @@ func UnaryCallFromContext(ctx context.Context) *UnaryCall {
 	return c
 }
 
+// IsUnaryCallContextKey reports whether key is the internal UnaryCall context key.
+func IsUnaryCallContextKey(key any) bool {
+	_, ok := key.(internal.UnaryCallKey)
+	return ok
+}
+
+// UnwrapUnaryCallParent returns the parent context wrapped by a pure
+// unaryCallContext carrier (which has no deadline or cancellation of its own).
+// AttemptContext and other contexts return (nil, false).
+func UnwrapUnaryCallParent(ctx context.Context) (context.Context, bool) {
+	if u, ok := ctx.(*unaryCallContext); ok && u.parent != nil {
+		return u.parent, true
+	}
+	return nil, false
+}
+
+type serverConnParentUnwrapper interface {
+	UnwrapServerConnParent() (context.Context, bool)
+}
+
+// UnwrapServerFrameworkContext strips one pure-framework server context layer
+// (unaryCallContext or a serverConnContext carrying only RPCInfo/ServiceSearcher)
+// whose values are already snapshotted by the aggregate request context.
+func UnwrapServerFrameworkContext(ctx context.Context) (context.Context, bool) {
+	if u, ok := ctx.(*unaryCallContext); ok {
+		if u.parent == nil {
+			return context.Background(), true
+		}
+		return u.parent, true
+	}
+	if s, ok := ctx.(serverConnParentUnwrapper); ok {
+		if p, ok2 := s.UnwrapServerConnParent(); ok2 {
+			if p == nil {
+				return context.Background(), true
+			}
+			return p, true
+		}
+	}
+	return ctx, false
+}
+
 // SetMessageUnaryCall caches call on msg when msg is the standard *message so
 // downstream codecs/handlers avoid context walks and interface assertions.
 func SetMessageUnaryCall(msg Message, call *UnaryCall) {

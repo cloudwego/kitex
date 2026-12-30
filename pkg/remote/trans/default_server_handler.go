@@ -156,6 +156,16 @@ func (c *serverConnContext) Value(key any) any {
 	return c.Context.Value(key)
 }
 
+// UnwrapServerConnParent returns the underlying connection context when this
+// serverConnContext carries no extra keys beyond RPCInfo and ServiceSearcher
+// (unaryState == nil, the ingressio fast path).
+func (c *serverConnContext) UnwrapServerConnParent() (context.Context, bool) {
+	if c.unaryState != nil {
+		return nil, false
+	}
+	return c.Context, true
+}
+
 type legacyDeferredWriteFlusher interface {
 	FlushDeferred(func(error)) (bool, error)
 }
