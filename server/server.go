@@ -269,6 +269,13 @@ func (s *server) Run() (err error) {
 
 // Stop stops the server gracefully.
 func (s *server) Stop() (err error) {
+	s.Lock()
+	isRun := s.isRun
+	s.Unlock()
+	if !isRun {
+		return nil
+	}
+
 	s.stopped.Do(func() {
 		s.Lock()
 		defer s.Unlock()
