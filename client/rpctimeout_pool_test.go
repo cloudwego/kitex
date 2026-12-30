@@ -59,6 +59,39 @@ func TestTimeoutPool(t *testing.T) {
 	test.Assert(t, p.Size() == 0, p.Size())
 }
 
+func TestTimeoutPoolSkipsDoneContext(t *testing.T) {
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	expired, cancelDeadline := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelDeadline()
+
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		want error
+	}{
+		{name: "canceled", ctx: canceled, want: context.Canceled},
+		{name: "expired", ctx: expired, want: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newTimeoutPool(2, time.Millisecond)
+			release := make(chan struct{})
+			defer close(release)
+
+			_, err := p.RunTask(tc.ctx, time.Second, nil, nil, func(context.Context, any, any) error {
+				<-release
+				return nil
+			})
+			if err != tc.want {
+				t.Errorf("RunTask returned %v, want %v", err, tc.want)
+			}
+			if got := p.Size(); got != 0 {
+				t.Errorf("RunTask started %d workers for a context that was already done", got)
+			}
+		})
+	}
+}
+
 func noop(ctx context.Context, req, resp interface{}) error { return nil }
 
 func BenchmarkTimeoutPool(b *testing.B) {
