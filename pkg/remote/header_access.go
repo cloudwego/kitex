@@ -565,6 +565,85 @@ func (a HeaderAccess) RangeStringPrefix(prefixes []string, visit func(string, st
 	}
 }
 
+// RangeStringBorrowed visits each non-deleted string header without cloning
+// keys or values. On shared-block transports, key and value alias the underlying
+// block memory and must not be retained past the current request or across
+// mutations to this HeaderAccess.
+func (a HeaderAccess) RangeStringBorrowed(visit func(string, string) bool) {
+	if ti, ok := a.info.(*transInfo); ok {
+		if ti.shared != nil {
+			s := ti.shared
+			s.sync()
+			strKind, _ := s.kinds()
+			for i := 0; i < s.block.count; i++ {
+				e := s.entry(i)
+				if binary.LittleEndian.Uint32(e[4:]) == 0 && binary.LittleEndian.Uint16(e) == strKind {
+					if !visit(s.span(e[8:]), s.span(e[16:])) {
+						return
+					}
+				}
+			}
+			return
+		}
+		for key, value := range ti.strInfo {
+			if !visit(key, value) {
+				return
+			}
+		}
+		return
+	}
+	if a.info == nil {
+		return
+	}
+	for key, value := range legacyStr(a.info) {
+		if !visit(key, value) {
+			return
+		}
+	}
+}
+
+// RangeStringPrefixBorrowed visits non-deleted string headers matching any
+// prefix in prefixes without cloning keys or values. Callers must copy keys
+// and values before retaining them beyond the shared block's lifetime or
+// mutating this HeaderAccess.
+func (a HeaderAccess) RangeStringPrefixBorrowed(prefixes []string, visit func(string, string) bool) {
+	if ti, ok := a.info.(*transInfo); ok {
+		if ti.shared != nil {
+			s := ti.shared
+			s.sync()
+			strKind, _ := s.kinds()
+			for i := 0; i < s.block.count; i++ {
+				e := s.entry(i)
+				if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
+					continue
+				}
+				key := s.span(e[8:])
+				if !hasAnyPrefix(key, prefixes) {
+					continue
+				}
+				if !visit(key, s.span(e[16:])) {
+					return
+				}
+			}
+			return
+		}
+		for key, value := range ti.strInfo {
+			if hasAnyPrefix(key, prefixes) && !visit(key, value) {
+				return
+			}
+		}
+		return
+	}
+	if a.info == nil {
+		return
+	}
+	for key, value := range legacyStr(a.info) {
+		if hasAnyPrefix(key, prefixes) && !visit(key, value) {
+			return
+		}
+	}
+}
+
 func hasAnyPrefix(key string, prefixes []string) bool {
 	for _, prefix := range prefixes {
 		if strings.HasPrefix(key, prefix) {

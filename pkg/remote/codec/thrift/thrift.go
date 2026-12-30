@@ -254,7 +254,7 @@ func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in r
 						fmt.Sprintf("client side, invalid message type %d", msgType))
 				}
 				var call *remote.UnaryCall
-				if proxyless {
+				if proxyless && message.RPCRole() == remote.Server {
 					call = remote.UnaryCallForMessage(ctx, message)
 				}
 				var methodName string
@@ -381,7 +381,7 @@ func (c thriftCodec) Unmarshal(ctx context.Context, message remote.Message, in r
 	}
 
 	checkSize := clientReply
-	if !checkSize && proxyless {
+	if !checkSize && proxyless && message.RPCRole() == remote.Server {
 		if call := remote.UnaryCallForMessage(ctx, message); call != nil && call.RequestBodyReplaced {
 			checkSize = true
 		}

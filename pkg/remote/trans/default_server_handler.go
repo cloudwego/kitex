@@ -55,7 +55,13 @@ func NewDefaultSvrTransHandler(opt *remote.ServerOption, ext Extension) (remote.
 	}
 	svrHdlr.metaDecoder, _ = opt.Codec.(remote.MetaDecoder)
 	svrHdlr.headerPeeker, _ = opt.Codec.(remote.UnaryPayloadHeaderPeeker)
-	svrHdlr.preDecoder, _ = opt.UnaryLifecycle.(remote.UnaryIngressPreDecode)
+	if pd, ok := opt.UnaryLifecycle.(remote.UnaryIngressPreDecode); ok {
+		// Lifecycles with no active pre-decode hooks can opt out at handler setup
+		// so no-plugin services skip per-request UnaryCall lookup and dispatch.
+		if checker, hasCheck := pd.(interface{ HasPreDecodeEnabled() bool }); !hasCheck || checker.HasPreDecodeEnabled() {
+			svrHdlr.preDecoder = pd
+		}
+	}
 	svrHdlr.wirePreparer, _ = opt.Codec.(interface {
 		PrepareUnaryWire(context.Context, remote.Message, *remote.UnaryCall) error
 	})

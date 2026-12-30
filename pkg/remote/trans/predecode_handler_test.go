@@ -215,3 +215,70 @@ func TestServerHandlerPreDecodeLifecycle(t *testing.T) {
 		}
 	})
 }
+
+type gatedPreDecodeLifecycle struct {
+	preDecodeLifecycle
+	enabled       bool
+	hasPreCalled  int
+}
+
+func (l *gatedPreDecodeLifecycle) HasPreDecodeEnabled() bool { return l.enabled }
+func (l *gatedPreDecodeLifecycle) HasPreDecode(call *remote.UnaryCall) bool {
+	l.hasPreCalled++
+	return l.preDecodeLifecycle.HasPreDecode(call)
+}
+
+func TestServerHandlerSkipsPreDecoderWhenDisabled(t *testing.T) {
+	ri := rpcinfo.NewRPCInfo(
+		rpcinfo.NewEndpointInfo("c", "c", nil, nil),
+		rpcinfo.NewEndpointInfo("s", mocks.MockMethod, nil, nil),
+		rpcinfo.NewInvocation("svc", mocks.MockMethod),
+		rpcinfo.NewRPCConfig(),
+		rpcinfo.NewRPCStats(),
+	)
+	_ = ri.Config().(rpcinfo.MutableRPCConfig).SetTransportProtocol(transport.TTHeaderFramed)
+	msg := remote.NewMessage(nil, ri, remote.Call, remote.Server)
+	defer remote.RecycleMessage(msg)
+	call := &remote.UnaryCall{Request: msg}
+	remote.SetMessageUnaryCall(msg, call)
+
+	lc := &gatedPreDecodeLifecycle{
+		preDecodeLifecycle: preDecodeLifecycle{hasPre: true},
+		enabled:            false,
+	}
+	call.Lifecycle = lc
+	decC := 0
+	codec := &preDecodeMockCodec{
+		decodeMetaFn: func(_ context.Context, m remote.Message, in remote.ByteBuffer) error {
+			_, _ = in.WriteBinary([]byte("0123456789abcdef"))
+			_ = in.Flush()
+			_, _ = in.Next(12)
+			m.SetPayloadLen(20)
+			return nil
+		},
+		decodePayloadFn: func(context.Context, remote.Message, remote.ByteBuffer) error { decC++; return nil },
+		peekFn: func(context.Context, remote.Message, remote.ByteBuffer) (bool, error) {
+			t.Fatal("PeekUnaryRequestHeader must not be called when HasPreDecodeEnabled is false")
+			return false, nil
+		},
+	}
+	opt := &remote.ServerOption{
+		SvcSearcher: svcSearcher,
+		Codec:       codec,
+	}
+	opt.UnaryLifecycle = lc
+	rb := &preDecodeByteBuf{ByteBuffer: remote.NewReaderWriterBuffer(64), data: []byte("orig")}
+	h, err := NewDefaultSvrTransHandler(opt, &MockExtension{
+		NewReadByteBufferFunc: func(context.Context, net.Conn, remote.Message) remote.ByteBuffer { return rb },
+		ReleaseBufferFunc:     func(remote.ByteBuffer, error) error { return nil },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Read(context.Background(), &mocks.Conn{}, msg); err != nil {
+		t.Fatal(err)
+	}
+	if lc.hasPreCalled != 0 || decC != 1 || lc.serverBeginC != 1 {
+		t.Fatalf("unexpected counts: hasPreCalled=%d decC=%d serverBeginC=%d", lc.hasPreCalled, decC, lc.serverBeginC)
+	}
+}

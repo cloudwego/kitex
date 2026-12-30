@@ -131,3 +131,100 @@ func TestSetStringPairs(t *testing.T) {
 		}
 	})
 }
+
+func TestRangeStringBorrowed(t *testing.T) {
+	prefixes := []string{"RPC_TRANSIT_", "RPC_PERSIST_"}
+
+	t.Run("shared", func(t *testing.T) {
+		ti := newTransInfo().(*transInfo)
+		h := enableShared(ti, false)
+		h.SetInt(3, "caller")
+		h.SetString("RPC_TRANSIT_a", "1")
+		h.SetString("plain", "skip")
+		h.SetString("RPC_PERSIST_b", "2")
+		h.SetString("RPC_TRANSIT_del", "gone")
+		h.DeleteString("RPC_TRANSIT_del")
+
+		var all []string
+		h.RangeStringBorrowed(func(k, v string) bool {
+			all = append(all, k+"="+v)
+			return true
+		})
+		wantAll := []string{"RPC_TRANSIT_a=1", "plain=skip", "RPC_PERSIST_b=2"}
+		if !reflect.DeepEqual(all, wantAll) {
+			t.Fatalf("RangeStringBorrowed = %v, want %v", all, wantAll)
+		}
+
+		var stopped int
+		h.RangeStringBorrowed(func(k, v string) bool {
+			stopped++
+			return false
+		})
+		if stopped != 1 {
+			t.Fatalf("RangeStringBorrowed early stop count = %d, want 1", stopped)
+		}
+
+		var pref []string
+		h.RangeStringPrefixBorrowed(prefixes, func(k, v string) bool {
+			pref = append(pref, k+"="+v)
+			return true
+		})
+		wantPref := []string{"RPC_TRANSIT_a=1", "RPC_PERSIST_b=2"}
+		if !reflect.DeepEqual(pref, wantPref) {
+			t.Fatalf("RangeStringPrefixBorrowed = %v, want %v", pref, wantPref)
+		}
+
+		if allocs := testing.AllocsPerRun(50, func() {
+			count := 0
+			h.RangeStringBorrowed(func(k, v string) bool {
+				count += len(k) + len(v)
+				return true
+			})
+			if count == 0 {
+				t.Fatal("empty range")
+			}
+		}); allocs != 0 {
+			t.Fatalf("RangeStringBorrowed allocated %.2f times, want 0", allocs)
+		}
+
+		if allocs := testing.AllocsPerRun(50, func() {
+			count := 0
+			h.RangeStringPrefixBorrowed(prefixes, func(k, v string) bool {
+				count += len(k) + len(v)
+				return true
+			})
+			if count == 0 {
+				t.Fatal("empty prefix range")
+			}
+		}); allocs != 0 {
+			t.Fatalf("RangeStringPrefixBorrowed allocated %.2f times, want 0", allocs)
+		}
+	})
+
+	t.Run("map_fallback", func(t *testing.T) {
+		ti := &transInfo{strInfo: map[string]string{
+			"RPC_TRANSIT_a": "1",
+			"RPC_PERSIST_b": "2",
+			"plain":         "3",
+		}}
+		h := AccessHeaders(ti)
+		gotAll := map[string]string{}
+		h.RangeStringBorrowed(func(k, v string) bool {
+			gotAll[k] = v
+			return true
+		})
+		if !reflect.DeepEqual(gotAll, ti.strInfo) {
+			t.Fatalf("map RangeStringBorrowed = %v, want %v", gotAll, ti.strInfo)
+		}
+
+		gotPref := map[string]string{}
+		h.RangeStringPrefixBorrowed(prefixes, func(k, v string) bool {
+			gotPref[k] = v
+			return true
+		})
+		wantPref := map[string]string{"RPC_TRANSIT_a": "1", "RPC_PERSIST_b": "2"}
+		if !reflect.DeepEqual(gotPref, wantPref) {
+			t.Fatalf("map RangeStringPrefixBorrowed = %v, want %v", gotPref, wantPref)
+		}
+	})
+}
