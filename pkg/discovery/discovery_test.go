@@ -74,3 +74,33 @@ func TestDefaultDiff(t *testing.T) {
 		})
 	}
 }
+
+func TestDefaultDiffTags(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		prev   map[string]string
+		next   map[string]string
+		change bool
+	}{
+		{name: "changed", prev: map[string]string{"zone": "a"}, next: map[string]string{"zone": "b"}, change: true},
+		{name: "added", next: map[string]string{"zone": ""}, change: true},
+		{name: "removed", prev: map[string]string{"zone": ""}, change: true},
+		{name: "renamed", prev: map[string]string{"zone": ""}, next: map[string]string{"region": ""}, change: true},
+		{name: "equal", prev: map[string]string{"zone": "a"}, next: map[string]string{"zone": "a"}},
+		{name: "empty", next: map[string]string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prev := Result{Instances: []Instance{NewInstance("tcp", "127.0.0.1:8888", 10, tc.prev)}}
+			nextInstance := NewInstance("tcp", "127.0.0.1:8888", 10, tc.next)
+			next := Result{Cacheable: true, Instances: []Instance{nextInstance}}
+			want := Change{Result: Result{Cacheable: true, CacheKey: "instances", Instances: next.Instances}}
+			if tc.change {
+				want.Updated = []Instance{nextInstance}
+			}
+			got, changed := DefaultDiff("instances", prev, next)
+			if changed != tc.change || !reflect.DeepEqual(got, want) {
+				t.Errorf("DefaultDiff() = %+v, %v; want %+v, %v", got, changed, want, tc.change)
+			}
+		})
+	}
+}
