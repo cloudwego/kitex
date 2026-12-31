@@ -291,10 +291,9 @@ func (rc *Container) NotifyPolicyChange(key string, p Policy) {
 				rc.msg = fmt.Sprintf("update retryer[%s-%s] at %s", key, retryer.Type(), time.Now())
 				return
 			}
-			rc.retryerMap.Delete(key)
-			rc.msg = fmt.Sprintf("delete retryer[%s-%s] at %s", key, retryer.Type(), time.Now())
 		}
 	}
+	// Keep the current retryer until the replacement is successfully initialized.
 	rc.initRetryer(key, p)
 }
 
