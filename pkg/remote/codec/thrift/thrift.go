@@ -131,6 +131,24 @@ func takePreparedPayloadSize(out bufiox.Writer) (int, bool) {
 	return 0, false
 }
 
+type preparedFastMarshalBuffer interface {
+	SetPreparedFastMarshal(entry any, hint int)
+	TakePreparedFastMarshal() (any, int, bool)
+}
+
+func setPreparedFastMarshal(out remote.ByteBuffer, e *fastMarshalEntry, hint int) {
+	if fb, ok := out.(preparedFastMarshalBuffer); ok {
+		fb.SetPreparedFastMarshal(e, hint)
+	}
+}
+
+func takePreparedFastMarshal(out remote.ByteBuffer) (any, int, bool) {
+	if fb, ok := out.(preparedFastMarshalBuffer); ok {
+		return fb.TakePreparedFastMarshal()
+	}
+	return nil, 0, false
+}
+
 type fastMarshalDirectOut interface {
 	remote.NocopyWrite
 	remote.FastMarshalDirectWriter
@@ -144,18 +162,6 @@ func willUseFastMarshalDirect(out remote.ByteBuffer, allowDirect bool) bool {
 	return ok
 }
 
-func estimatedFastMarshalSize(key reflect.Type, beginLen int) int {
-	_, hint, ok := fastMarshalHint(key)
-	if !ok || hint <= 0 {
-		return 0
-	}
-	usable := hint
-	if usable > fastMarshalMaxEstimate {
-		usable = fastMarshalMaxEstimate
-	}
-	return beginLen + usable + usable/fastMarshalDirectSlackDiv + fastMarshalDirectSlackMin
-}
-
 func planFrugalWriteSize(out remote.ByteBuffer, beginLen int, data interface{}) (int, bool) {
 	objectLen := frugal.EncodedSize(data)
 	if objectLen < 0 {
@@ -167,7 +173,16 @@ func planFrugalWriteSize(out remote.ByteBuffer, beginLen int, data interface{}) 
 
 func planFastCodecWriteSize(out remote.ByteBuffer, allowDirect bool, beginLen int, data interface{}, fc thrift.FastCodec) (int, bool) {
 	if willUseFastMarshalDirect(out, allowDirect) {
-		return estimatedFastMarshalSize(reflect.TypeOf(data), beginLen), false
+		e, hint, ok := fastMarshalHint(reflect.TypeOf(data))
+		if !ok || hint <= 0 {
+			return 0, false
+		}
+		setPreparedFastMarshal(out, e, hint)
+		usable := hint
+		if usable > fastMarshalMaxEstimate {
+			usable = fastMarshalMaxEstimate
+		}
+		return beginLen + usable + usable/fastMarshalDirectSlackDiv + fastMarshalDirectSlackMin, false
 	}
 	payloadLen := fc.BLength()
 	if payloadLen < 0 {

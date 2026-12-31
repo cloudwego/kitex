@@ -693,7 +693,7 @@ func TestFastMarshalDirectDecayDoesNotClobberConcurrentGrow(t *testing.T) {
 	atomic.StoreInt32(&e.smallStreak, fastMarshalBaseRecoverHits-1)
 	// Simulate a concurrent grow raising e.value from stale hint (512 KiB) to 900 KiB.
 	atomic.StoreInt64(&e.value, 900<<10)
-	noteFastMarshalHit(e, 512<<10, 512<<10, 1024, 0)
+	noteFastMarshalHit(nil, e, 512<<10, 512<<10, 1024, 0, 0)
 	if got := atomic.LoadInt64(&e.value); got != 900<<10 {
 		t.Fatalf("stale decay clobbered concurrent grow: got %d, want %d", got, 900<<10)
 	}

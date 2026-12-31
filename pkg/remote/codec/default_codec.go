@@ -104,6 +104,10 @@ type defaultCodec struct {
 
 // EncodePayload encode payload
 func (c *defaultCodec) EncodePayload(ctx context.Context, message remote.Message, out remote.ByteBuffer) error {
+	return c.encodePayloadWithCodec(ctx, message, out, nil)
+}
+
+func (c *defaultCodec) encodePayloadWithCodec(ctx context.Context, message remote.Message, out remote.ByteBuffer, pCodec remote.PayloadCodec) error {
 	defer func() {
 		// notice: WrittenLen() must exec before flush, or it will be reset
 		if ri := message.RPCInfo(); ri != nil {
@@ -126,7 +130,12 @@ func (c *defaultCodec) EncodePayload(ctx context.Context, message remote.Message
 	}
 
 	// 2. encode payload
-	if err = c.encodePayload(ctx, message, out); err != nil {
+	if pCodec != nil {
+		err = pCodec.Marshal(ctx, message, out)
+	} else {
+		err = c.encodePayload(ctx, message, out)
+	}
+	if err != nil {
 		return err
 	}
 	if remote.IsProxylessMessage(message) {
@@ -171,15 +180,17 @@ func (c *defaultCodec) EncodeMetaAndPayload(ctx context.Context, message remote.
 
 	hasTTHeader := tp&transport.TTHeader == transport.TTHeader
 	hasFramed := tp&transport.Framed == transport.Framed
-	plannedExact := false
+	hasPlan := false
 	var planner writeSizePlanner
+	var pCodec remote.PayloadCodec
 	if hasTTHeader || hasFramed {
 		var hasPlanner bool
 		if planner, hasPlanner = out.(writeSizePlanner); hasPlanner {
-			if pCodec, pErr := remote.GetPayloadCodec(message); pErr == nil {
+			var pErr error
+			if pCodec, pErr = remote.GetPayloadCodec(message); pErr == nil {
 				if pPlanner, ok := pCodec.(payloadWriteSizePlanner); ok {
-					var payloadSize int
-					payloadSize, plannedExact = pPlanner.PlanPayloadWriteSize(message, out)
+					payloadSize, plannedExact := pPlanner.PlanPayloadWriteSize(message, out)
+					hasPlan = plannedExact || payloadSize > 0
 					if payloadSize > 0 {
 						extra := payloadSize
 						if hasTTHeader && hasFramed {
@@ -202,15 +213,19 @@ func (c *defaultCodec) EncodeMetaAndPayload(ctx context.Context, message remote.
 	// totalLenField will be filled after payload encoded
 	if hasTTHeader {
 		if totalLenField, err = ttHeaderCodec.encode(ctx, message, out); err != nil {
-			if plannedExact {
+			if hasPlan {
 				planner.SetPreparedPayloadSize(-1)
 			}
 			return err
 		}
 	}
 	// 2. encode payload
-	err = me.EncodePayload(ctx, message, out)
-	if plannedExact {
+	if me == c && pCodec != nil {
+		err = c.encodePayloadWithCodec(ctx, message, out, pCodec)
+	} else {
+		err = me.EncodePayload(ctx, message, out)
+	}
+	if hasPlan {
 		planner.SetPreparedPayloadSize(-1)
 	}
 	if err != nil {

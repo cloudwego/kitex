@@ -37,6 +37,10 @@ type hintAckWriter struct {
 	estimatedSize int
 	prepSize      int
 	hasPrep       bool
+	prepFastEntry any
+	prepFastHint  int
+	setFastCalls  int
+	takeFastCalls int
 	firstCap      int
 	extraAllocs   int
 	gotExact      bool
@@ -52,6 +56,10 @@ func (w *hintAckWriter) reset() {
 	w.estimatedSize = 0
 	w.prepSize = 0
 	w.hasPrep = false
+	w.prepFastEntry = nil
+	w.prepFastHint = 0
+	w.setFastCalls = 0
+	w.takeFastCalls = 0
 	w.firstCap = 0
 	w.extraAllocs = 0
 	w.gotExact = false
@@ -90,6 +98,25 @@ func (w *hintAckWriter) SetPreparedPayloadSize(n int) {
 	}
 	w.prepSize = 0
 	w.hasPrep = false
+	w.prepFastEntry = nil
+	w.prepFastHint = 0
+}
+
+func (w *hintAckWriter) SetPreparedFastMarshal(entry any, hint int) {
+	w.setFastCalls++
+	w.prepFastEntry = entry
+	w.prepFastHint = hint
+}
+
+func (w *hintAckWriter) TakePreparedFastMarshal() (any, int, bool) {
+	if w.prepFastEntry == nil {
+		return nil, 0, false
+	}
+	w.takeFastCalls++
+	e, h := w.prepFastEntry, w.prepFastHint
+	w.prepFastEntry = nil
+	w.prepFastHint = 0
+	return e, h, true
 }
 
 func (w *hintAckWriter) TakePreparedPayloadSize() (int, bool) {
@@ -244,10 +271,15 @@ func TestEncodeMetaAndPayloadWriteSizePlan(t *testing.T) {
 		if err := dc.EncodeMetaAndPayload(ctx, msg80, w, me); err != nil {
 			t.Fatalf("first encode: %v", err)
 		}
-		// Second encode must route through estimated channel and borrow one 256 KiB block.
+		// Second encode must route through estimated channel, reuse prepared
+		// fastMarshal entry once, and borrow one 256 KiB block.
 		w.reset()
 		if err := dc.EncodeMetaAndPayload(ctx, msg80, w, me); err != nil {
 			t.Fatalf("second encode: %v", err)
+		}
+		if w.setFastCalls != 1 || w.takeFastCalls != 1 || w.prepFastEntry != nil {
+			t.Fatalf("prepared fastMarshal calls=(set:%d take:%d) leaked=%v, want (1,1,nil)",
+				w.setFastCalls, w.takeFastCalls, w.prepFastEntry != nil)
 		}
 		if !w.gotEstimated || w.gotExact {
 			t.Fatalf("channel flags gotEstimated=%v gotExact=%v, want true/false", w.gotEstimated, w.gotExact)
@@ -403,6 +435,46 @@ func TestEncodeMetaAndPayloadWriteSizePlan(t *testing.T) {
 		}
 		if n, ok := w.TakePreparedPayloadSize(); ok {
 			t.Fatalf("preparedPayloadSize leaked after MetaEncoder error: %d", n)
+		}
+	})
+
+	t.Run("direct_mode_meta_encoder_error_clears_prepared_fast_marshal", func(t *testing.T) {
+		setFastMarshalMode(t, true)
+		resetFastMarshalHints()
+		pc := NewThriftCodecWithConfig(FastWrite | FastRead)
+		msg := makeHintTestMessage(&sizeFastMsg{n: 80 << 10}, pc, transport.TTHeaderFramed)
+		w := &hintAckWriter{}
+		if err := dc.EncodeMetaAndPayload(ctx, msg, w, me); err != nil {
+			t.Fatalf("warmup encode: %v", err)
+		}
+		w.reset()
+		wantErr := errors.New("boom direct")
+		err := dc.EncodeMetaAndPayload(ctx, msg, w, failMetaEncoder{err: wantErr})
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("EncodeMetaAndPayload err = %v, want %v", err, wantErr)
+		}
+		if w.setFastCalls != 1 {
+			t.Fatalf("setFastCalls = %d, want 1", w.setFastCalls)
+		}
+		if e, h, ok := w.TakePreparedFastMarshal(); ok {
+			t.Fatalf("preparedFastMarshal leaked after MetaEncoder error: (%v, %d)", e, h)
+		}
+	})
+
+	t.Run("direct_mode_prepared_fast_marshal_zero_alloc", func(t *testing.T) {
+		setFastMarshalMode(t, true)
+		resetFastMarshalHints()
+		e := newFastMarshalEntry(reflect.TypeOf(&sizeFastMsg{}))
+		w := &hintAckWriter{}
+		allocs := testing.AllocsPerRun(100, func() {
+			setPreparedFastMarshal(w, e, 80<<10)
+			got, hint, ok := takePreparedFastMarshal(w)
+			if !ok || got != e || hint != 80<<10 {
+				t.Fatalf("unexpected prepared entry: (%v, %d, %v)", got, hint, ok)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("preparedFastMarshal allocs = %v, want 0", allocs)
 		}
 	})
 }
