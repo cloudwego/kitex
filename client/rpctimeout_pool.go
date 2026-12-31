@@ -123,20 +123,17 @@ func (p *timeoutPool) createWorker(t *timeoutTask) bool {
 	}
 }
 
-// RunTask creates/reuses a worker to run task.
-//
-// It returns:
-// - the underlying ctx used for calling endpoint.Endpoint
-// - err returned by endpoint.Endpoint or ctx.Err()
-//
-// NOTE:
-// Err() method of the ctx will always be set context.Canceled after the func returns,
-// because ctx.Done() will be closed, and context package requires Err() must not nil.
-// Caller should always check the err first,
-// if it's nil, which means everything is ok, no need to do the further ctx.Err() check.
+// RunTask runs a task on a worker and returns the context passed to the endpoint
+// along with the endpoint error or a context error. If the parent context is
+// already done, RunTask returns the parent and its error without running the task.
+// A successful endpoint returns a nil error even though its context is canceled
+// when the task finishes.
 func (p *timeoutPool) RunTask(ctx context.Context, timeout time.Duration,
 	req, resp any, ep endpoint.Endpoint,
 ) (context.Context, error) {
+	if err := ctx.Err(); err != nil {
+		return ctx, err
+	}
 	t := newTimeoutTask(ctx, timeout, req, resp, ep)
 	select {
 	case p.tasks <- t:
