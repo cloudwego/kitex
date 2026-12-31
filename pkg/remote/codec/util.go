@@ -128,12 +128,19 @@ type serviceMethodCache struct {
 	index   map[string]resolvedMethod
 }
 
-var (
-	serviceMethodIndexCache sync.Map // *serviceinfo.ServiceInfo -> *serviceMethodCache
-	serviceMethodRecent     atomic.Pointer[serviceMethodCache]
+const (
+	staticMethodLinearScanLimit = 8
+	serviceMethodCacheCap       = 64
 )
 
-const staticMethodLinearScanLimit = 8
+type serviceMethodTable struct {
+	entries []*serviceMethodCache
+}
+
+var (
+	serviceMethodTablePtr atomic.Pointer[serviceMethodTable]
+	serviceMethodTableMu  sync.Mutex
+)
 
 func buildServiceMethodCache(svcInfo *serviceinfo.ServiceInfo) *serviceMethodCache {
 	methods := svcInfo.Methods
@@ -166,18 +173,73 @@ func lookupStaticMethod(svcInfo *serviceinfo.ServiceInfo, methodName []byte) (st
 	if len(methods) == 0 {
 		return "", nil, false
 	}
-	cache := serviceMethodRecent.Load()
-	if cache == nil || cache.svcInfo != svcInfo || cache.count != len(methods) {
-		if v, ok := serviceMethodIndexCache.Load(svcInfo); ok {
-			if c := v.(*serviceMethodCache); c.count == len(methods) {
+	var cache *serviceMethodCache
+	if tbl := serviceMethodTablePtr.Load(); tbl != nil {
+		for _, c := range tbl.entries {
+			if c.svcInfo == svcInfo && c.count == len(methods) {
 				cache = c
+				break
 			}
 		}
-		if cache == nil || cache.svcInfo != svcInfo || cache.count != len(methods) {
-			cache = buildServiceMethodCache(svcInfo)
-			serviceMethodIndexCache.Store(svcInfo, cache)
+	}
+	if cache == nil {
+		serviceMethodTableMu.Lock()
+		tbl := serviceMethodTablePtr.Load()
+		var oldEntries []*serviceMethodCache
+		if tbl != nil {
+			oldEntries = tbl.entries
+			for _, c := range oldEntries {
+				if c.svcInfo == svcInfo && c.count == len(methods) {
+					cache = c
+					break
+				}
+			}
 		}
-		serviceMethodRecent.Store(cache)
+		if cache == nil && len(oldEntries) < serviceMethodCacheCap {
+			cache = buildServiceMethodCache(svcInfo)
+			next := make([]*serviceMethodCache, 0, len(oldEntries)+1)
+			replaced := false
+			for _, c := range oldEntries {
+				if c.svcInfo == svcInfo {
+					next = append(next, cache)
+					replaced = true
+				} else {
+					next = append(next, c)
+				}
+			}
+			if !replaced {
+				next = append(next, cache)
+			}
+			serviceMethodTablePtr.Store(&serviceMethodTable{entries: next})
+		} else if cache == nil {
+			for _, c := range oldEntries {
+				if c.svcInfo == svcInfo {
+					cache = buildServiceMethodCache(svcInfo)
+					next := make([]*serviceMethodCache, len(oldEntries))
+					copy(next, oldEntries)
+					for i, old := range next {
+						if old.svcInfo == svcInfo {
+							next[i] = cache
+							break
+						}
+					}
+					serviceMethodTablePtr.Store(&serviceMethodTable{entries: next})
+					break
+				}
+			}
+		}
+		serviceMethodTableMu.Unlock()
+	}
+	if cache == nil {
+		// Table is full; query directly without growing cache memory unboundedly.
+		if mi := methods[string(methodName)]; mi != nil {
+			for name, m := range methods {
+				if m == mi && name == string(methodName) {
+					return name, mi, true
+				}
+			}
+		}
+		return "", nil, false
 	}
 	if cache.index == nil {
 		for i := range cache.list {

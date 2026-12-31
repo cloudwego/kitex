@@ -273,11 +273,21 @@ func (a HeaderAccess) MergeStringNew(values map[string]string) bool {
 	}
 	s := ti.shared
 	s.sync()
+	if len(values) > headerBlockMaxEntries-s.block.count {
+		return false
+	}
+	total := 0
 	for key, value := range values {
-		if key == ttheader.GDPRToken || key == "RPC_TRANSIT_secondary-acl-token" {
-			s.block.seal()
+		if key == ttheader.GDPRToken || key == "RPC_TRANSIT_secondary-acl-token" ||
+			len(key) > 16<<20 || len(value) > 16<<20 {
 			return false
 		}
+		total += len(key) + len(value) + headerBlockEntrySize
+	}
+	if !s.block.ensure(total) {
+		return false
+	}
+	for key, value := range values {
 		if !s.appendNew(false, 0, key, value) {
 			s.block.seal()
 			return false

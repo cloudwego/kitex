@@ -859,6 +859,12 @@ func (t *svrTransHandler) writeErrorReplyIfNeeded(
 		}
 	}
 	ctx, writeErr := t.transPipe.Write(ctx, conn, errMsg)
+	if errCall == nil || !errCall.WriteDeferred {
+		if errCall != nil && errCall.Response == errMsg {
+			errCall.Response = nil
+		}
+		t.recycleMessage(conn, errMsg)
+	}
 	if writeErr != nil {
 		// Keep the original read/decode error on the call: the reply failure is
 		// logged here, while the request epilogue must report why the request

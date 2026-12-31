@@ -279,8 +279,9 @@ type timeoutContext struct {
 	dl time.Time
 	ch chan struct{}
 
-	mu  sync.Mutex
-	err error
+	mu       sync.Mutex
+	err      error
+	canceled uint32
 }
 
 func newTimeoutContext(ctx context.Context, timeout time.Duration) *timeoutContext {
@@ -308,11 +309,8 @@ func (p *timeoutContext) Done() <-chan struct{} {
 }
 
 func (p *timeoutContext) Err() error {
-	p.mu.Lock()
-	err := p.err
-	p.mu.Unlock()
-	if err != nil {
-		return err
+	if atomic.LoadUint32(&p.canceled) != 0 {
+		return p.err
 	}
 	return p.Context.Err()
 }
@@ -321,6 +319,7 @@ func (p *timeoutContext) Cancel(err error) {
 	p.mu.Lock()
 	if err != nil && p.err == nil {
 		p.err = err
+		atomic.StoreUint32(&p.canceled, 1)
 		close(p.ch)
 	}
 	p.mu.Unlock()

@@ -106,7 +106,7 @@ func (b *headerBlock) recycle() {
 		}
 		return
 	}
-	if !b.grown {
+	if !b.grown && len(b.data) <= headerBlockRetainedSize {
 		return
 	}
 	b.grown = false
@@ -221,6 +221,8 @@ func (b *headerBlock) grow(size int) bool {
 	if b.data != nil {
 		copy(data, b.data[:b.dataEnd])
 		copy(data[next-entries:], b.data[len(b.data)-entries:])
+		b.grown = true
+	} else if next > headerBlockRetainedSize {
 		b.grown = true
 	}
 	b.external = false

@@ -556,7 +556,7 @@ func (c *defaultCodec) PeekUnaryRequestHeader(ctx context.Context, message remot
 		return false, nil
 	}
 	header := binary.BigEndian.Uint32(prefix)
-	msgType := thrift.TMessageType(header & 0xff)
+	msgType := thrift.TMessageType(header & 0x0000ffff)
 	if header&MagicMask != ThriftV1Magic || msgType != thrift.CALL {
 		return false, nil
 	}

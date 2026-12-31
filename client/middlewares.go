@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cloudwego/kitex/internal"
@@ -238,6 +239,8 @@ func newUnaryLifecycleResolveMWBuilder(lbf *lbcache.BalancerFactory) endpoint.Mi
 						}
 					}
 					var res unaryResolveResult
+					var handoffMu sync.Mutex
+					var timedOut bool
 					rctx, rerr := workerPool.RunTask(ctx, rem, request, nil, func(tctx context.Context, req, _ interface{}) error {
 						if tctx.Err() != nil {
 							return makeTimeoutErr(tctx, start, tm)
@@ -266,10 +269,27 @@ func newUnaryLifecycleResolveMWBuilder(lbf *lbcache.BalancerFactory) endpoint.Mi
 							}
 							return makeTimeoutErr(tctx, start, tm)
 						}
+						handoffMu.Lock()
+						if timedOut {
+							handoffMu.Unlock()
+							if r, ok := p.(internal.Reusable); ok {
+								r.Recycle()
+							}
+							return makeTimeoutErr(tctx, start, tm)
+						}
 						res = unaryResolveResult{lb: gotLB, picker: p, ins: gotIns}
+						handoffMu.Unlock()
 						return nil
 					})
 					if rerr != nil {
+						handoffMu.Lock()
+						timedOut = true
+						latePicker := res.picker
+						res.picker = nil
+						handoffMu.Unlock()
+						if r, ok := latePicker.(internal.Reusable); ok {
+							r.Recycle()
+						}
 						if rerr == rctx.Err() {
 							return makeTimeoutErr(rctx, start, tm)
 						}
@@ -300,6 +320,8 @@ func newUnaryLifecycleResolveMWBuilder(lbf *lbcache.BalancerFactory) endpoint.Mi
 							}
 						}
 						var pickRes unaryResolveResult
+						var handoffMu sync.Mutex
+						var timedOut bool
 						prctx, perr := workerPool.RunTask(ctx, rem, request, nil, func(tctx context.Context, req, _ interface{}) error {
 							if tctx.Err() != nil {
 								return makeTimeoutErr(tctx, start, tm)
@@ -318,10 +340,27 @@ func newUnaryLifecycleResolveMWBuilder(lbf *lbcache.BalancerFactory) endpoint.Mi
 								}
 								return makeTimeoutErr(tctx, start, tm)
 							}
+							handoffMu.Lock()
+							if timedOut {
+								handoffMu.Unlock()
+								if r, ok := p.(internal.Reusable); ok {
+									r.Recycle()
+								}
+								return makeTimeoutErr(tctx, start, tm)
+							}
 							pickRes = unaryResolveResult{picker: p, ins: gotIns}
+							handoffMu.Unlock()
 							return nil
 						})
 						if perr != nil {
+							handoffMu.Lock()
+							timedOut = true
+							latePicker := pickRes.picker
+							pickRes.picker = nil
+							handoffMu.Unlock()
+							if r, ok := latePicker.(internal.Reusable); ok {
+								r.Recycle()
+							}
 							if perr == prctx.Err() {
 								return makeTimeoutErr(prctx, start, tm)
 							}

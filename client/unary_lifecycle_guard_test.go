@@ -19,7 +19,9 @@ import (
 	"github.com/cloudwego/kitex/pkg/fallback"
 	"github.com/cloudwego/kitex/pkg/kerrors"
 	"github.com/cloudwego/kitex/pkg/loadbalance"
+	"github.com/cloudwego/kitex/pkg/remote"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
+	"github.com/cloudwego/kitex/pkg/rpcinfo/remoteinfo"
 	"github.com/cloudwego/kitex/pkg/rpctimeout"
 	"github.com/cloudwego/kitex/transport"
 )
@@ -1026,4 +1028,99 @@ func TestLegacyResolveParentCancelInPickerSkipsDownstreamSend(t *testing.T) {
 			}
 		})
 	}
+}
+
+type governedTimeoutHooks struct {
+	unaryHooks
+	governedTimeout time.Duration
+	clearToZero     bool
+	preferErr       bool
+	sawAttemptErr   atomic.Bool
+}
+
+func (h *governedTimeoutHooks) ClientPrepare(ctx context.Context, c *remote.UnaryCall) error {
+	if h.governedTimeout > 0 {
+		c.GovernedRPCTimeout = h.governedTimeout
+	}
+	if h.clearToZero {
+		if cfg := rpcinfo.AsMutableRPCConfig(c.Request.RPCInfo().Config()); cfg != nil {
+			_ = cfg.SetRPCTimeout(0)
+		}
+	}
+	return h.unaryHooks.ClientPrepare(ctx, c)
+}
+
+func (h *governedTimeoutHooks) ClientFinish(_ context.Context, c *remote.UnaryCall) error {
+	if c.Err != nil {
+		h.sawAttemptErr.Store(true)
+	}
+	if h.preferErr && c.Err != nil {
+		return remote.NewTransErrorWithMsg(1204, "error_code=1204 governed timeout")
+	}
+	return nil
+}
+
+func (h *governedTimeoutHooks) MapFinishError(_ context.Context, _ *remote.UnaryCall, original, finishErr error) error {
+	if h.preferErr && original != nil && finishErr != nil {
+		return finishErr
+	}
+	return nil
+}
+
+func (h *governedTimeoutHooks) PreferAttemptError(_ context.Context, err error) bool {
+	var te *remote.TransError
+	return h.preferErr && errors.As(err, &te) && te.TypeID() == 1204
+}
+
+func TestUnaryLifecycleGovernedTimeoutLockedZeroAndClear(t *testing.T) {
+	t.Run("locked_zero_honors_governed_timeout_without_meta_prepared", func(t *testing.T) {
+		addr := governedSilentServer(t)
+		h := &governedTimeoutHooks{governedTimeout: 40 * time.Millisecond, preferErr: true}
+		h.prepareOnCaller = false
+		h.prepare = func(_ context.Context, c *remote.UnaryCall) error {
+			remoteinfo.AsRemoteInfo(c.Request.RPCInfo().To()).SetInstance(discovery.NewInstance("tcp", addr, 1, nil))
+			return nil
+		}
+		cli, err := testservice.NewClient("meshlib.lockedzero",
+			client.WithUnaryLifecycle(h),
+			client.WithTransportProtocol(transport.TTHeaderFramed),
+			client.WithRPCTimeout(0))
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		_, err = cli.EchoPingPong(context.Background(), &kt.Request{Message: "wait"})
+		elapsed := time.Since(start)
+		if elapsed > 400*time.Millisecond {
+			t.Fatalf("locked-zero governed timeout did not fire promptly: elapsed=%v err=%v", elapsed, err)
+		}
+		var te *remote.TransError
+		if !errors.As(err, &te) || te.TypeID() != 1204 {
+			t.Fatalf("expected mapped 1204 error, got %v", err)
+		}
+		if !h.sawAttemptErr.Load() {
+			t.Fatal("expected ClientFinish to observe attempt error")
+		}
+	})
+
+	t.Run("unlocked_clear_to_zero_clears_deadline", func(t *testing.T) {
+		addr, _ := startUnaryServer(t, &unaryHooks{})
+		h := &governedTimeoutHooks{clearToZero: true}
+		h.prepareOnCaller = true
+		h.prepare = func(_ context.Context, c *remote.UnaryCall) error {
+			remoteinfo.AsRemoteInfo(c.Request.RPCInfo().To()).SetInstance(discovery.NewInstance("tcp", addr, 1, nil))
+			return nil
+		}
+		cli, err := testservice.NewClient("meshlib.clearzero",
+			client.WithUnaryLifecycle(h),
+			client.WithTransportProtocol(transport.TTHeaderFramed),
+			client.WithRPCTimeout(25*time.Millisecond))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := cli.EchoPingPong(context.Background(), &kt.Request{Message: "ok"})
+		if err != nil || resp.GetMessage() != "echo:ok" {
+			t.Fatalf("expected success after clearing timeout to 0, got resp=%v err=%v", resp, err)
+		}
+	})
 }

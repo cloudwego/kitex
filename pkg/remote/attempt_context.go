@@ -79,6 +79,12 @@ func (a *AttemptContext) SetDeadline(timeout time.Duration) {
 	a.dl = dl
 }
 
+// ClearDeadline restores the attempt deadline to the caller's original
+// deadline when ClientPrepare clears an unlocked RPC timeout.
+func (a *AttemptContext) ClearDeadline() {
+	a.dl = a.parentDL
+}
+
 // Deadline implements context.Context.
 func (a *AttemptContext) Deadline() (time.Time, bool) { return a.dl, !a.dl.IsZero() }
 

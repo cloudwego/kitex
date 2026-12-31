@@ -312,7 +312,8 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 				return err
 			}
 		}
-		if !call.MetaPrepared {
+		preparedInRun := !call.MetaPrepared
+		if preparedInRun {
 			ctx, err = prepare(ctx, call)
 			if err != nil {
 				return err
@@ -350,6 +351,23 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 			}
 		}
 		if actx := call.Attempt; actx != nil {
+			var govTimer unaryAttemptTimer
+			if preparedInRun && call.GovernedRPCTimeout > 0 && ri.Config().RPCTimeout() <= 0 {
+				if dst, ok := response.(*time.Duration); ok && dst != nil {
+					*dst = call.GovernedRPCTimeout
+				}
+				rem := call.GovernedRPCTimeout - time.Since(call.Begin)
+				if rem <= 0 {
+					if retrier != nil {
+						resetUnaryConnect(call)
+					}
+					call.FailureStage = remote.UnaryFailurePrepare
+					return kerrors.ErrRPCTimeout.WithCause(context.DeadlineExceeded)
+				}
+				actx.SetDeadline(rem)
+				govTimer.arm(actx)
+				defer govTimer.stop()
+			}
 			// Preparation and dialing may have exhausted the attempt
 			// budget, even when the parent has no cancellation hook.
 			if err = actx.CheckBeforeSend(time.Now()); err != nil {
@@ -393,10 +411,11 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 			}
 			return makeTimeoutErr(ctx, start, ri.Config().RPCTimeout())
 		}
+		attemptTimedOut := false
 		if isolateMeta {
 			ctx = backward.Fork(ctx)
 			defer func(attempt context.Context) {
-				if !isUnaryTimeout(err) {
+				if !attemptTimedOut && !isUnaryTimeout(err) {
 					backward.Publish(attempt)
 				}
 			}(ctx)
@@ -510,6 +529,8 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 		handedOff = true
 		if timeout > 0 {
 			actx.SetDeadline(timeout)
+		} else {
+			actx.ClearDeadline()
 		}
 		if prepareOnCaller {
 			// ClientPrepare may have changed the unlocked RPC budget; move the
@@ -517,7 +538,16 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 			timer.rearm(actx)
 		}
 		if timeout <= 0 && ctx.Done() == nil {
-			return run(ctx, call, nil)
+			var runGovBudget time.Duration
+			err = run(ctx, call, &runGovBudget)
+			if actx.Err() != nil && origCtx.Err() == nil {
+				attemptTimedOut = true
+				if err != nil && attemptErrPref != nil && attemptErrPref.PreferAttemptError(origCtx, err) {
+					return err
+				}
+				return makeTimeoutErr(origCtx, callBegin, runGovBudget)
+			}
+			return err
 		}
 		// A locked RPC timeout keeps preparation inside the timeout worker: a
 		// blocking prepare would otherwise pin the calling goroutine past the
@@ -542,6 +572,7 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 			}
 		}
 		if attemptCanceled {
+			attemptTimedOut = true
 			// The attempt really expired or the parent canceled it. Reuse the
 			// rpcTimeoutMW mapping on the original parent so the caller sees
 			// 123/124/103 instead of a flat 103 for every outcome. A lifecycle

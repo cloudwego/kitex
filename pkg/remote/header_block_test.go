@@ -249,6 +249,23 @@ func TestNativeBlockDecodeFillsEntriesAndMetadata(t *testing.T) {
 	}
 }
 
+func TestNativeBlockFirstGrowOversizedNotRetained(t *testing.T) {
+	ti := newTransInfo().(*transInfo)
+	h := enableShared(ti, false)
+	h.SetString("huge", strings.Repeat("v", 2*headerBlockRetainedSize))
+	huge, _ := h.NativeBlock()
+	if len(huge) <= headerBlockRetainedSize {
+		t.Fatalf("expected oversized block > %d, got %d", headerBlockRetainedSize, len(huge))
+	}
+	if !ti.sharedBuffer.block.grown {
+		t.Fatal("expected first grow > headerBlockRetainedSize to mark grown=true")
+	}
+	ti.zero()
+	if ti.sharedBuffer.block.data != nil || ti.sharedBuffer.block.grown {
+		t.Fatalf("recycle retained oversized first-grow block: len=%d grown=%v", len(ti.sharedBuffer.block.data), ti.sharedBuffer.block.grown)
+	}
+}
+
 func TestNativeBlockSlotsIndexKnownFields(t *testing.T) {
 	keys := []string{"RPC_PERSIST_SERVICE_LEVEL", "RPC_PERSIST_ori_psm", "RPC_PERSIST_SAMPLE_REQUEST", "RPC_TRANSIT_secondary-acl-token", "Rpc-Persist-Lane-P-Did", "RPC_TRANSIT_EGRESS_SENT_TS", "sc", "crrst", "RPC_PERSIST_crrst", "K_ProcessAtTime", "rip", ttheader.GDPRToken, "serv_level", "scpu", "s_scpu", "mct", "mtt", "pss", "tc", "ti", "tvr", "to_env"}
 	if headerBlockSlots+2*headerBlockSlotCount != headerBlockHeadSize || headerBlockIntSlots+len(keys) > headerBlockSlotCount {

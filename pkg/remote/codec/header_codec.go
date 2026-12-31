@@ -251,7 +251,11 @@ func fillBasicInfoOfTTHeader(msg remote.Message) {
 				// NetAddr would lose the IPString() fast path in the tracer.
 				current := msg.RPCInfo().From().Address()
 				if current == nil || current.Network() != "tcp" || current.String() != v {
-					if owned, ok := headers.StringValue(transmeta.HeaderTransRemoteAddr); ok && owned != "" {
+					owned := v
+					if headers.SharedFields() {
+						owned, _ = headers.StringValue(transmeta.HeaderTransRemoteAddr)
+					}
+					if owned != "" {
 						fi.SetAddress(utils.NewNetAddr("tcp", owned))
 					}
 				}
