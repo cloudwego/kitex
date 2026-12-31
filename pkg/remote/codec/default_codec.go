@@ -104,10 +104,10 @@ type defaultCodec struct {
 
 // EncodePayload encode payload
 func (c *defaultCodec) EncodePayload(ctx context.Context, message remote.Message, out remote.ByteBuffer) error {
-	return c.encodePayloadWithCodec(ctx, message, out, nil)
+	return c.encodePayloadWithCodec(ctx, message, out, nil, nil, nil, PayloadWritePlan{})
 }
 
-func (c *defaultCodec) encodePayloadWithCodec(ctx context.Context, message remote.Message, out remote.ByteBuffer, pCodec remote.PayloadCodec) error {
+func (c *defaultCodec) encodePayloadWithCodec(ctx context.Context, message remote.Message, out remote.ByteBuffer, pCodec remote.PayloadCodec, fdw FastDirectWriteBuffer, prepCodec PreparedPayloadCodec, plan PayloadWritePlan) error {
 	defer func() {
 		// notice: WrittenLen() must exec before flush, or it will be reset
 		if ri := message.RPCInfo(); ri != nil {
@@ -130,7 +130,9 @@ func (c *defaultCodec) encodePayloadWithCodec(ctx context.Context, message remot
 	}
 
 	// 2. encode payload
-	if pCodec != nil {
+	if prepCodec != nil && plan.Kind != PayloadWritePlanNone {
+		err = prepCodec.MarshalPrepared(ctx, message, out, fdw, plan)
+	} else if pCodec != nil {
 		err = pCodec.Marshal(ctx, message, out)
 	} else {
 		err = c.encodePayload(ctx, message, out)
@@ -161,9 +163,62 @@ func (c *defaultCodec) encodePayloadWithCodec(ctx context.Context, message remot
 	return err
 }
 
+// FastDirectWriteBuffer unifies all write-planning and zero-copy direct TX
+// capabilities implemented by pooled ingress write buffers so EncodeMetaAndPayload
+// performs a single interface assertion per RPC instead of narrowing interfaces
+// repeatedly across the header and payload codecs.
+type FastDirectWriteBuffer interface {
+	remote.ByteBuffer
+	remote.NocopyWrite
+	remote.FastMarshalDirectWriter
+	DirectFreeCap() int
+	DirectBaselineCap() int
+	SetExactWriteSize(n int)
+	SetEstimatedWriteSize(n int)
+}
+
+// PayloadWritePlanKind identifies the fast payload encoding strategy selected
+// during write-size planning.
+type PayloadWritePlanKind uint8
+
+const (
+	PayloadWritePlanNone PayloadWritePlanKind = iota
+	PayloadWritePlanThriftFastDirect
+	PayloadWritePlanThriftFastExact
+	PayloadWritePlanThriftFrugalExact
+)
+
+// PayloadWritePlan carries pre-planned payload sizing and metadata by value on
+// the stack from PlanPayloadWrite to MarshalPrepared, avoiding buffer field
+// stashing and duplicate message/codec type assertions.
+type PayloadWritePlan struct {
+	Size            int
+	Exact           bool
+	Kind            PayloadWritePlanKind
+	MsgType         remote.MessageType
+	SeqID           int32
+	BeginLen        int
+	ExactPayloadLen int
+	FastHint        int
+	MethodName      string
+	FastCodec       thrift.FastCodec
+	FastEntry       any
+}
+
+// PreparedPayloadCodec is an optional extension for PayloadCodec that computes
+// a stack-passed PayloadWritePlan once and consumes it during payload marshal.
+type PreparedPayloadCodec interface {
+	PlanPayloadWrite(message remote.Message, out remote.ByteBuffer, fdw FastDirectWriteBuffer) PayloadWritePlan
+	MarshalPrepared(ctx context.Context, message remote.Message, out remote.ByteBuffer, fdw FastDirectWriteBuffer, plan PayloadWritePlan) error
+}
+
 type writeSizePlanner interface {
 	SetExactWriteSize(n int)
 	SetEstimatedWriteSize(n int)
+	SetPreparedPayloadSize(n int)
+}
+
+type preparedPayloadSizeClearer interface {
 	SetPreparedPayloadSize(n int)
 }
 
@@ -173,6 +228,11 @@ type payloadWriteSizePlanner interface {
 
 // EncodeMetaAndPayload encode meta and payload
 func (c *defaultCodec) EncodeMetaAndPayload(ctx context.Context, message remote.Message, out remote.ByteBuffer, me remote.MetaEncoder) error {
+	mePtr, ok := me.(*defaultCodec)
+	return c.encodeMetaAndPayload(ctx, message, out, me, ok && mePtr == c)
+}
+
+func (c *defaultCodec) encodeMetaAndPayload(ctx context.Context, message remote.Message, out remote.ByteBuffer, me remote.MetaEncoder, meIsSelf bool) error {
 	tp := message.RPCInfo().Config().TransportProtocol()
 	if c.PayloadValidator != nil && tp&transport.TTHeader == transport.TTHeader {
 		return c.encodeMetaAndPayloadWithPayloadValidator(ctx, message, out, me)
@@ -180,26 +240,60 @@ func (c *defaultCodec) EncodeMetaAndPayload(ctx context.Context, message remote.
 
 	hasTTHeader := tp&transport.TTHeader == transport.TTHeader
 	hasFramed := tp&transport.Framed == transport.Framed
-	hasPlan := false
-	var planner writeSizePlanner
-	var pCodec remote.PayloadCodec
+	var (
+		fdw           FastDirectWriteBuffer
+		pCodec        remote.PayloadCodec
+		prepCodec     PreparedPayloadCodec
+		plan          PayloadWritePlan
+		legacyHasPlan bool
+	)
 	if hasTTHeader || hasFramed {
-		var hasPlanner bool
-		if planner, hasPlanner = out.(writeSizePlanner); hasPlanner {
+		var hasFDW bool
+		if fdw, hasFDW = out.(FastDirectWriteBuffer); hasFDW {
 			var pErr error
 			if pCodec, pErr = remote.GetPayloadCodec(message); pErr == nil {
-				if pPlanner, ok := pCodec.(payloadWriteSizePlanner); ok {
+				if meIsSelf {
+					if pp, ok := pCodec.(PreparedPayloadCodec); ok {
+						prepCodec = pp
+						plan = pp.PlanPayloadWrite(message, out, fdw)
+						if plan.Size > 0 {
+							extra := plan.Size
+							if hasTTHeader && hasFramed {
+								extra += Size32
+							}
+							if plan.Exact {
+								fdw.SetExactWriteSize(extra)
+							} else {
+								fdw.SetEstimatedWriteSize(extra)
+							}
+						}
+					} else if pPlanner, ok := pCodec.(payloadWriteSizePlanner); ok {
+						payloadSize, plannedExact := pPlanner.PlanPayloadWriteSize(message, out)
+						legacyHasPlan = plannedExact || payloadSize > 0
+						if payloadSize > 0 {
+							extra := payloadSize
+							if hasTTHeader && hasFramed {
+								extra += Size32
+							}
+							if plannedExact {
+								fdw.SetExactWriteSize(extra)
+							} else {
+								fdw.SetEstimatedWriteSize(extra)
+							}
+						}
+					}
+				} else if pPlanner, ok := pCodec.(payloadWriteSizePlanner); ok {
 					payloadSize, plannedExact := pPlanner.PlanPayloadWriteSize(message, out)
-					hasPlan = plannedExact || payloadSize > 0
+					legacyHasPlan = plannedExact || payloadSize > 0
 					if payloadSize > 0 {
 						extra := payloadSize
 						if hasTTHeader && hasFramed {
 							extra += Size32
 						}
 						if plannedExact {
-							planner.SetExactWriteSize(extra)
+							fdw.SetExactWriteSize(extra)
 						} else {
-							planner.SetEstimatedWriteSize(extra)
+							fdw.SetEstimatedWriteSize(extra)
 						}
 					}
 				}
@@ -213,20 +307,24 @@ func (c *defaultCodec) EncodeMetaAndPayload(ctx context.Context, message remote.
 	// totalLenField will be filled after payload encoded
 	if hasTTHeader {
 		if totalLenField, err = ttHeaderCodec.encode(ctx, message, out); err != nil {
-			if hasPlan {
-				planner.SetPreparedPayloadSize(-1)
+			if legacyHasPlan {
+				if cl, ok := out.(preparedPayloadSizeClearer); ok {
+					cl.SetPreparedPayloadSize(-1)
+				}
 			}
 			return err
 		}
 	}
 	// 2. encode payload
-	if me == c && pCodec != nil {
-		err = c.encodePayloadWithCodec(ctx, message, out, pCodec)
+	if meIsSelf && (prepCodec != nil || pCodec != nil) {
+		err = c.encodePayloadWithCodec(ctx, message, out, pCodec, fdw, prepCodec, plan)
 	} else {
 		err = me.EncodePayload(ctx, message, out)
 	}
-	if hasPlan {
-		planner.SetPreparedPayloadSize(-1)
+	if legacyHasPlan {
+		if cl, ok := out.(preparedPayloadSizeClearer); ok {
+			cl.SetPreparedPayloadSize(-1)
+		}
 	}
 	if err != nil {
 		return err
@@ -252,7 +350,7 @@ func (c *defaultCodec) Encode(ctx context.Context, message remote.Message, out r
 			}
 		}
 	}
-	return c.EncodeMetaAndPayload(ctx, message, out, c)
+	return c.encodeMetaAndPayload(ctx, message, out, c, true)
 }
 
 // DecodeMeta decode header

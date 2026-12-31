@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/cloudwego/gopkg/protocol/thrift"
@@ -49,6 +50,8 @@ type hintAckWriter struct {
 	lastEstimated int
 }
 
+var _ codec.FastDirectWriteBuffer = (*hintAckWriter)(nil)
+
 func (w *hintAckWriter) reset() {
 	w.buf = nil
 	w.wl = 0
@@ -66,6 +69,53 @@ func (w *hintAckWriter) reset() {
 	w.gotEstimated = false
 	w.lastExact = 0
 	w.lastEstimated = 0
+}
+
+func (w *hintAckWriter) resetReuse() {
+	w.wl = 0
+	w.exactSize = 0
+	w.estimatedSize = 0
+	w.prepSize = 0
+	w.hasPrep = false
+	w.prepFastEntry = nil
+	w.prepFastHint = 0
+	w.setFastCalls = 0
+	w.takeFastCalls = 0
+	w.extraAllocs = 0
+	w.gotExact = false
+	w.gotEstimated = false
+	w.lastExact = 0
+	w.lastEstimated = 0
+}
+
+func (w *hintAckWriter) Malloc(n int) ([]byte, error) {
+	if w.firstCap == 0 {
+		need := n
+		planned := w.exactSize
+		if planned <= 0 {
+			planned = w.estimatedSize
+		}
+		if planned > 0 {
+			need += planned
+		}
+		w.exactSize = 0
+		w.estimatedSize = 0
+		w.firstCap = testSizeClass(need)
+		if cap(w.buf) >= w.firstCap {
+			w.buf = w.buf[:w.firstCap]
+		} else {
+			w.buf = make([]byte, w.firstCap)
+		}
+	} else if w.wl+n > w.firstCap {
+		w.extraAllocs++
+		grow := make([]byte, w.wl+n)
+		copy(grow, w.buf[:w.wl])
+		w.buf = grow
+		w.firstCap = len(grow)
+	}
+	p := w.buf[w.wl : w.wl+n]
+	w.wl += n
+	return p, nil
 }
 
 func (w *hintAckWriter) SetExactWriteSize(n int) {
@@ -152,32 +202,6 @@ func (w *hintAckWriter) DirectFreeCap() int {
 		return testSizeClass(w.estimatedSize)
 	}
 	return 16 << 10
-}
-
-func (w *hintAckWriter) Malloc(n int) ([]byte, error) {
-	if w.firstCap == 0 {
-		need := n
-		planned := w.exactSize
-		if planned <= 0 {
-			planned = w.estimatedSize
-		}
-		if planned > 0 {
-			need += planned
-		}
-		w.exactSize = 0
-		w.estimatedSize = 0
-		w.firstCap = testSizeClass(need)
-		w.buf = make([]byte, w.firstCap)
-	} else if w.wl+n > w.firstCap {
-		w.extraAllocs++
-		grow := make([]byte, w.wl+n)
-		copy(grow, w.buf[:w.wl])
-		w.buf = grow
-		w.firstCap = len(grow)
-	}
-	p := w.buf[w.wl : w.wl+n]
-	w.wl += n
-	return p, nil
 }
 
 func (w *hintAckWriter) MallocAck(n int) error {
@@ -271,14 +295,15 @@ func TestEncodeMetaAndPayloadWriteSizePlan(t *testing.T) {
 		if err := dc.EncodeMetaAndPayload(ctx, msg80, w, me); err != nil {
 			t.Fatalf("first encode: %v", err)
 		}
-		// Second encode must route through estimated channel, reuse prepared
-		// fastMarshal entry once, and borrow one 256 KiB block.
+		// Second encode must route through estimated channel, pass the planned
+		// fastMarshal entry on the stack (zero buffer stash calls), and borrow
+		// one 256 KiB block.
 		w.reset()
 		if err := dc.EncodeMetaAndPayload(ctx, msg80, w, me); err != nil {
 			t.Fatalf("second encode: %v", err)
 		}
-		if w.setFastCalls != 1 || w.takeFastCalls != 1 || w.prepFastEntry != nil {
-			t.Fatalf("prepared fastMarshal calls=(set:%d take:%d) leaked=%v, want (1,1,nil)",
+		if w.setFastCalls != 0 || w.takeFastCalls != 0 || w.prepFastEntry != nil {
+			t.Fatalf("prepared fastMarshal buffer stash unexpectedly used calls=(set:%d take:%d) leaked=%v, want (0,0,false)",
 				w.setFastCalls, w.takeFastCalls, w.prepFastEntry != nil)
 		}
 		if !w.gotEstimated || w.gotExact {
@@ -453,28 +478,162 @@ func TestEncodeMetaAndPayloadWriteSizePlan(t *testing.T) {
 		if !errors.Is(err, wantErr) {
 			t.Fatalf("EncodeMetaAndPayload err = %v, want %v", err, wantErr)
 		}
-		if w.setFastCalls != 1 {
-			t.Fatalf("setFastCalls = %d, want 1", w.setFastCalls)
+		if w.setFastCalls != 0 {
+			t.Fatalf("setFastCalls = %d, want 0", w.setFastCalls)
 		}
 		if e, h, ok := w.TakePreparedFastMarshal(); ok {
 			t.Fatalf("preparedFastMarshal leaked after MetaEncoder error: (%v, %d)", e, h)
 		}
 	})
 
-	t.Run("direct_mode_prepared_fast_marshal_zero_alloc", func(t *testing.T) {
+	t.Run("direct_mode_encode_meta_and_payload_zero_alloc", func(t *testing.T) {
 		setFastMarshalMode(t, true)
 		resetFastMarshalHints()
-		e := newFastMarshalEntry(reflect.TypeOf(&sizeFastMsg{}))
+		pc := NewThriftCodecWithConfig(FastWrite | FastRead)
+		msg := makeHintTestMessage(&sizeFastMsg{n: 1024}, pc, transport.TTHeaderFramed)
 		w := &hintAckWriter{}
+		// Pre-allocate buffer once and warm up fastMarshalTable.
+		if err := dc.EncodeMetaAndPayload(ctx, msg, w, me); err != nil {
+			t.Fatalf("warmup encode: %v", err)
+		}
 		allocs := testing.AllocsPerRun(100, func() {
-			setPreparedFastMarshal(w, e, 80<<10)
-			got, hint, ok := takePreparedFastMarshal(w)
-			if !ok || got != e || hint != 80<<10 {
-				t.Fatalf("unexpected prepared entry: (%v, %d, %v)", got, hint, ok)
+			w.resetReuse()
+			if err := dc.EncodeMetaAndPayload(ctx, msg, w, me); err != nil {
+				t.Fatalf("encode: %v", err)
 			}
 		})
 		if allocs != 0 {
-			t.Fatalf("preparedFastMarshal allocs = %v, want 0", allocs)
+			t.Fatalf("EncodeMetaAndPayload direct allocs = %v, want 0", allocs)
+		}
+		rc := dc.(remote.Codec)
+		allocsEncode := testing.AllocsPerRun(100, func() {
+			w.resetReuse()
+			if err := rc.Encode(ctx, msg, w); err != nil {
+				t.Fatalf("Encode: %v", err)
+			}
+		})
+		if allocsEncode != 0 {
+			t.Fatalf("Encode direct allocs = %v, want 0", allocsEncode)
+		}
+	})
+}
+
+func TestFastMarshalTypeKeyAndCOWTable(t *testing.T) {
+	setFastMarshalMode(t, true)
+	resetFastMarshalHints()
+
+	type s1 struct{ sizeFastMsg }
+	type s2 struct{ sizeFastMsg }
+	type s3 struct{ sizeFastMsg }
+	type s4 struct{ sizeFastMsg }
+	type s5 struct{ sizeFastMsg }
+	type s6 struct{ sizeFastMsg }
+	type s7 struct{ sizeFastMsg }
+	type s8 struct{ sizeFastMsg }
+	type s9 struct{ sizeFastMsg }
+	type s10 struct{ sizeFastMsg }
+	type s11 struct{ sizeFastMsg }
+	type s12 struct{ sizeFastMsg }
+	type s13 struct{ sizeFastMsg }
+	type s14 struct{ sizeFastMsg }
+	type s15 struct{ sizeFastMsg }
+	type s16 struct{ sizeFastMsg }
+	type s17 struct{ sizeFastMsg }
+	type s18 struct{ sizeFastMsg }
+
+	if typeKeyOf(nil) != 0 || reflectTypeKey(nil) != 0 {
+		t.Fatal("nil key mismatch")
+	}
+
+	samples := []thrift.FastCodec{
+		&sizeFastMsg{n: 100}, &s1{}, &s2{}, &s3{}, &s4{}, &s5{}, &s6{},
+		&s7{}, &s8{}, &s9{}, &s10{}, &s11{}, &s12{}, &s13{}, &s14{},
+		&s15{}, &s16{}, &s17{}, &s18{},
+	}
+	for i, s := range samples {
+		var asAny any = s
+		if got, want := typeKeyOf(asAny), reflectTypeKey(reflect.TypeOf(asAny)); got == 0 || got != want {
+			t.Fatalf("sample %d: typeKeyOf(any)=%#x != reflectTypeKey=%#x", i, got, want)
+		}
+		if got, want := typeKeyOf(s), typeKeyOf(asAny); got != want {
+			t.Fatalf("sample %d: typeKeyOf(iface)=%#x != typeKeyOf(any)=%#x", i, got, want)
+		}
+		wantHint := 100 + i*10
+		storeFastMarshalHintByKey(typeKeyOf(s), s, wantHint)
+	}
+	for i, s := range samples {
+		wantHint := 100 + i*10
+		e1, h1, ok1 := fastMarshalHintByKey(typeKeyOf(s))
+		e2, h2, ok2 := fastMarshalHint(reflect.TypeOf(s))
+		if !ok1 || !ok2 || e1 != e2 || h1 != wantHint || h2 != wantHint {
+			t.Fatalf("lookup mismatch %d: byKey=(%p,%d,%v) byRT=(%p,%d,%v) want=%d",
+				i, e1, h1, ok1, e2, h2, ok2, wantHint)
+		}
+	}
+	snap := fastMarshalTable.Load()
+	if snap == nil || snap.count != len(samples) || len(snap.slots) < 2*snap.count {
+		t.Fatalf("unexpected COW snapshot: %+v", snap)
+	}
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				s := samples[(id+i)%len(samples)]
+				e, h, ok := fastMarshalHintByKey(typeKeyOf(s))
+				if !ok || e == nil || h <= 0 {
+					t.Errorf("concurrent lookup failed for %T", s)
+					return
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func BenchmarkEncodeMetaAndPayloadFastDirect(b *testing.B) {
+	fastMarshalDirectOnce = sync.Once{}
+	fastMarshalDirectEnabled = false
+	b.Setenv("KITEX_FAST_MARSHAL_DIRECT", "1")
+	resetFastMarshalHints()
+
+	dc := codec.NewDefaultCodec().(interface {
+		remote.Codec
+		EncodeMetaAndPayload(context.Context, remote.Message, remote.ByteBuffer, remote.MetaEncoder) error
+	})
+	me := dc.(remote.MetaEncoder)
+	pc := NewThriftCodecWithConfig(FastWrite | FastRead)
+	msg := makeHintTestMessage(&sizeFastMsg{n: 1024}, pc, transport.TTHeaderFramed)
+	ctx := context.Background()
+
+	b.Run("EncodeMetaAndPayload", func(b *testing.B) {
+		w := &hintAckWriter{}
+		if err := dc.EncodeMetaAndPayload(ctx, msg, w, me); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			w.resetReuse()
+			if err := dc.EncodeMetaAndPayload(ctx, msg, w, me); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+
+	b.Run("Encode", func(b *testing.B) {
+		w := &hintAckWriter{}
+		if err := dc.Encode(ctx, msg, w); err != nil {
+			b.Fatal(err)
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			w.resetReuse()
+			if err := dc.Encode(ctx, msg, w); err != nil {
+				b.Fatal(err)
+			}
 		}
 	})
 }

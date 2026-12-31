@@ -21,7 +21,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"reflect"
 
 	"github.com/cloudwego/frugal"
 	"github.com/cloudwego/gopkg/bufiox"
@@ -103,6 +102,11 @@ type thriftCodec struct {
 	CodecType
 }
 
+var (
+	_ codec.PreparedPayloadCodec = (*thriftCodec)(nil)
+	_ codec.PreparedPayloadCodec = thriftCodec{}
+)
+
 // IsSet returns true if t is set
 func (c thriftCodec) IsSet(t CodecType) bool {
 	return c.CodecType&t != 0
@@ -131,24 +135,6 @@ func takePreparedPayloadSize(out bufiox.Writer) (int, bool) {
 	return 0, false
 }
 
-type preparedFastMarshalBuffer interface {
-	SetPreparedFastMarshal(entry any, hint int)
-	TakePreparedFastMarshal() (any, int, bool)
-}
-
-func setPreparedFastMarshal(out remote.ByteBuffer, e *fastMarshalEntry, hint int) {
-	if fb, ok := out.(preparedFastMarshalBuffer); ok {
-		fb.SetPreparedFastMarshal(e, hint)
-	}
-}
-
-func takePreparedFastMarshal(out remote.ByteBuffer) (any, int, bool) {
-	if fb, ok := out.(preparedFastMarshalBuffer); ok {
-		return fb.TakePreparedFastMarshal()
-	}
-	return nil, 0, false
-}
-
 type fastMarshalDirectOut interface {
 	remote.NocopyWrite
 	remote.FastMarshalDirectWriter
@@ -162,6 +148,164 @@ func willUseFastMarshalDirect(out remote.ByteBuffer, allowDirect bool) bool {
 	return ok
 }
 
+func planFrugalWrite(data interface{}, methodName string, msgType remote.MessageType, seqID int32, beginLen int) codec.PayloadWritePlan {
+	objectLen := frugal.EncodedSize(data)
+	if objectLen < 0 {
+		return codec.PayloadWritePlan{}
+	}
+	return codec.PayloadWritePlan{
+		Size:            beginLen + objectLen,
+		Exact:           true,
+		Kind:            codec.PayloadWritePlanThriftFrugalExact,
+		MsgType:         msgType,
+		SeqID:           seqID,
+		BeginLen:        beginLen,
+		ExactPayloadLen: objectLen,
+		MethodName:      methodName,
+	}
+}
+
+func planFastCodecWrite(data interface{}, fc thrift.FastCodec, methodName string, msgType remote.MessageType, seqID int32, beginLen int, direct bool) codec.PayloadWritePlan {
+	if direct {
+		e, hint, ok := fastMarshalHintByKey(typeKeyOf(data))
+		size := 0
+		if ok && hint > 0 {
+			usable := hint
+			if usable > fastMarshalMaxEstimate {
+				usable = fastMarshalMaxEstimate
+			}
+			size = beginLen + usable + usable/fastMarshalDirectSlackDiv + fastMarshalDirectSlackMin
+		}
+		return codec.PayloadWritePlan{
+			Size:       size,
+			Kind:       codec.PayloadWritePlanThriftFastDirect,
+			MsgType:    msgType,
+			SeqID:      seqID,
+			BeginLen:   beginLen,
+			FastHint:   hint,
+			MethodName: methodName,
+			FastCodec:  fc,
+			FastEntry:  e,
+		}
+	}
+	payloadLen := fc.BLength()
+	if payloadLen < 0 {
+		return codec.PayloadWritePlan{}
+	}
+	return codec.PayloadWritePlan{
+		Size:            beginLen + payloadLen,
+		Exact:           true,
+		Kind:            codec.PayloadWritePlanThriftFastExact,
+		MsgType:         msgType,
+		SeqID:           seqID,
+		BeginLen:        beginLen,
+		ExactPayloadLen: payloadLen,
+		MethodName:      methodName,
+		FastCodec:       fc,
+	}
+}
+
+// PlanPayloadWrite selects the encode path and computes pre-encode size info on
+// the stack so MarshalPrepared runs in a single pass with no duplicate type/map
+// lookups or buffer stashing.
+func (c thriftCodec) PlanPayloadWrite(message remote.Message, out remote.ByteBuffer, fdw codec.FastDirectWriteBuffer) codec.PayloadWritePlan {
+	if message == nil || message.MessageType() == remote.Exception {
+		return codec.PayloadWritePlan{}
+	}
+	data := message.Data()
+	if data == nil {
+		return codec.PayloadWritePlan{}
+	}
+	ri := message.RPCInfo()
+	if ri == nil {
+		return codec.PayloadWritePlan{}
+	}
+	inv := ri.Invocation()
+	if inv == nil {
+		return codec.PayloadWritePlan{}
+	}
+	methodName := inv.MethodName()
+	if methodName == "" {
+		return codec.PayloadWritePlan{}
+	}
+	msgType := message.MessageType()
+	seqID := inv.SeqID()
+	beginLen := thrift.Binary.MessageBeginLength(methodName)
+	allowDirect := remote.IsProxylessMessage(message)
+	direct := allowDirect && fastMarshalDirectOn() && (fdw != nil || func() bool { _, ok := out.(fastMarshalDirectOut); return ok }())
+
+	if !c.IsSet(FrugalWrite) && c.IsSet(FastWrite) {
+		if fc, ok := data.(thrift.FastCodec); ok {
+			return planFastCodecWrite(data, fc, methodName, msgType, seqID, beginLen, direct)
+		}
+	}
+
+	typecodec := getTypeCodec(data)
+	if c.IsSet(FrugalWrite) && typecodec.Frugal {
+		return planFrugalWrite(data, methodName, msgType, seqID, beginLen)
+	}
+	if c.IsSet(FastWrite) && typecodec.FastCodec {
+		return planFastCodecWrite(data, data.(thrift.FastCodec), methodName, msgType, seqID, beginLen, direct)
+	}
+	if _, ok := data.(generic.ThriftWriter); ok {
+		return codec.PayloadWritePlan{}
+	}
+	if typecodec.Apache {
+		return codec.PayloadWritePlan{}
+	}
+	if typecodec.FastCodec {
+		return planFastCodecWrite(data, data.(thrift.FastCodec), methodName, msgType, seqID, beginLen, direct)
+	}
+	if typecodec.Frugal {
+		return planFrugalWrite(data, methodName, msgType, seqID, beginLen)
+	}
+	return codec.PayloadWritePlan{}
+}
+
+// MarshalPrepared encodes the payload using the stack-passed PayloadWritePlan.
+func (c thriftCodec) MarshalPrepared(ctx context.Context, message remote.Message, out remote.ByteBuffer, fdw codec.FastDirectWriteBuffer, plan codec.PayloadWritePlan) error {
+	switch plan.Kind {
+	case codec.PayloadWritePlanThriftFastDirect:
+		var e *fastMarshalEntry
+		if plan.FastEntry != nil {
+			e, _ = plan.FastEntry.(*fastMarshalEntry)
+		}
+		if fdw != nil {
+			if err, done := fastMarshalDirect(out, fdw, nil, nil, plan.MethodName, plan.MsgType, plan.SeqID, plan.FastCodec, plan.BeginLen, e, plan.FastHint); done {
+				return err
+			}
+			return fastMarshalExact(out, fdw, nil, plan.MethodName, plan.MsgType, plan.SeqID, plan.FastCodec, plan.BeginLen, -1, true)
+		}
+		nw, _ := out.(remote.NocopyWrite)
+		var cw fastDirectCapWriter
+		if plan.MsgType != remote.Call {
+			if dcw, ok := out.(fastDirectCapWriter); ok {
+				cw = dcw
+				if nw == nil {
+					nw = dcw
+				}
+			}
+		}
+		if err, done := fastMarshalDirect(out, nil, nw, cw, plan.MethodName, plan.MsgType, plan.SeqID, plan.FastCodec, plan.BeginLen, e, plan.FastHint); done {
+			return err
+		}
+		return fastMarshalExact(out, nil, nw, plan.MethodName, plan.MsgType, plan.SeqID, plan.FastCodec, plan.BeginLen, -1, true)
+
+	case codec.PayloadWritePlanThriftFastExact:
+		var nw remote.NocopyWrite
+		if fdw == nil {
+			nw, _ = out.(remote.NocopyWrite)
+		}
+		return fastMarshalExact(out, fdw, nw, plan.MethodName, plan.MsgType, plan.SeqID, plan.FastCodec, plan.BeginLen, plan.ExactPayloadLen, false)
+
+	case codec.PayloadWritePlanThriftFrugalExact:
+		return frugalMarshalWithSize(out, fdw, plan.MethodName, plan.MsgType, plan.SeqID, message.Data(), plan.ExactPayloadLen)
+
+	default:
+		return c.Marshal(ctx, message, out)
+	}
+}
+
 func planFrugalWriteSize(out remote.ByteBuffer, beginLen int, data interface{}) (int, bool) {
 	objectLen := frugal.EncodedSize(data)
 	if objectLen < 0 {
@@ -173,11 +317,10 @@ func planFrugalWriteSize(out remote.ByteBuffer, beginLen int, data interface{}) 
 
 func planFastCodecWriteSize(out remote.ByteBuffer, allowDirect bool, beginLen int, data interface{}, fc thrift.FastCodec) (int, bool) {
 	if willUseFastMarshalDirect(out, allowDirect) {
-		e, hint, ok := fastMarshalHint(reflect.TypeOf(data))
+		_, hint, ok := fastMarshalHintByKey(typeKeyOf(data))
 		if !ok || hint <= 0 {
 			return 0, false
 		}
-		setPreparedFastMarshal(out, e, hint)
 		usable := hint
 		if usable > fastMarshalMaxEstimate {
 			usable = fastMarshalMaxEstimate
@@ -194,8 +337,7 @@ func planFastCodecWriteSize(out remote.ByteBuffer, allowDirect bool, beginLen in
 
 // PlanPayloadWriteSize splits deterministic exact write sizes (Frugal and
 // non-direct FastCodec) from adaptive fastMarshalTable estimates (only used
-// when fastMarshalDirect skips BLength). Exact sizes are stashed on out when
-// supported so Marshal reuses them without a second traversal.
+// when fastMarshalDirect skips BLength) for custom MetaEncoder callers.
 func (c thriftCodec) PlanPayloadWriteSize(message remote.Message, out remote.ByteBuffer) (size int, exact bool) {
 	if message == nil || message.MessageType() == remote.Exception {
 		return 0, false
