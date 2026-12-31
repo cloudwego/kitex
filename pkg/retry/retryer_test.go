@@ -366,6 +366,34 @@ func TestRetryInvalidPolicyInit(t *testing.T) {
 	})
 }
 
+func TestRetryWithInvalidInitialBackOff(t *testing.T) {
+	failure := NewFailurePolicy()
+	failure.BackOffPolicy = &BackOffPolicy{BackOffType: FixedBackOffType}
+	mixed := NewMixedPolicy(1000)
+	mixed.BackOffPolicy = &BackOffPolicy{BackOffType: FixedBackOffType}
+
+	for _, policy := range []Policy{BuildFailurePolicy(failure), BuildMixedPolicy(mixed)} {
+		t.Run(policy.Type.String(), func(t *testing.T) {
+			rc := NewRetryContainer()
+			t.Cleanup(func() { _ = rc.Close() })
+			rc.NotifyPolicyChange(method, policy)
+
+			ri := genRPCInfo()
+			ctx := rpcinfo.NewCtxWithRPCInfo(context.Background(), ri)
+			var calls int32
+			_, _, err := rc.WithRetryIfNeeded(ctx, nil, func(context.Context, Retryer, interface{}, interface{}) (rpcinfo.RPCInfo, error) {
+				if atomic.AddInt32(&calls, 1) == 1 {
+					return ri, kerrors.ErrRPCTimeout
+				}
+				return ri, nil
+			}, ri, nil, nil)
+			if count := atomic.LoadInt32(&calls); err != nil || count != 2 {
+				t.Fatalf("got %d calls and error %v, want 2 calls and no error", count, err)
+			}
+		})
+	}
+}
+
 // test container dump
 func TestContainer_Dump(t *testing.T) {
 	// test backupPolicy dump

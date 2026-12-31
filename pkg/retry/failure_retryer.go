@@ -32,7 +32,11 @@ import (
 )
 
 func newFailureRetryer(policy Policy, r *ShouldResultRetry, cbC *cbContainer) (Retryer, error) {
-	fr := &failureRetryer{failureCommon: &failureCommon{specifiedResultRetry: r, cbContainer: cbC}}
+	fr := &failureRetryer{failureCommon: &failureCommon{
+		backOff:              NoneBackOff,
+		specifiedResultRetry: r,
+		cbContainer:          cbC,
+	}}
 	if err := fr.UpdatePolicy(policy); err != nil {
 		return nil, fmt.Errorf("newfailureRetryer failed, err=%w", err)
 	}
