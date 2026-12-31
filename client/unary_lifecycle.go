@@ -353,8 +353,8 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 		if actx := call.Attempt; actx != nil {
 			var govTimer unaryAttemptTimer
 			if preparedInRun && call.GovernedRPCTimeout > 0 && ri.Config().RPCTimeout() <= 0 {
-				if dst, ok := response.(*time.Duration); ok && dst != nil {
-					*dst = call.GovernedRPCTimeout
+				if dst, ok := response.(*atomic.Int64); ok && dst != nil {
+					dst.Store(int64(call.GovernedRPCTimeout))
 				}
 				rem := call.GovernedRPCTimeout - time.Since(call.Begin)
 				if rem <= 0 {
@@ -537,15 +537,15 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 			// attempt timer to the effective deadline (shrink or extend).
 			timer.rearm(actx)
 		}
+		var runGovBudget atomic.Int64
 		if timeout <= 0 && ctx.Done() == nil {
-			var runGovBudget time.Duration
 			err = run(ctx, call, &runGovBudget)
 			if actx.Err() != nil && origCtx.Err() == nil {
 				attemptTimedOut = true
 				if err != nil && attemptErrPref != nil && attemptErrPref.PreferAttemptError(origCtx, err) {
 					return err
 				}
-				return makeTimeoutErr(origCtx, callBegin, runGovBudget)
+				return makeTimeoutErr(origCtx, callBegin, time.Duration(runGovBudget.Load()))
 			}
 			return err
 		}
@@ -564,15 +564,22 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 			attemptCanceled, err = runWithoutWorker(ctx, actx, call, nil, run)
 		} else {
 			actx.Init()
-			_, attemptCanceled, err = attemptWorkerPool.RunTask(ctx, timeout, call, nil, run)
+			_, attemptCanceled, err = attemptWorkerPool.RunTask(ctx, timeout, call, &runGovBudget, run)
 			if attemptCanceled {
 				// RunTask cancels its child context. Wake any blocked I/O on
 				// the attempt before Close clears its connection hook.
 				actx.Cancel(err)
+			} else if actx.Err() != nil && origCtx.Err() == nil {
+				attemptCanceled = true
 			}
 		}
 		if attemptCanceled {
 			attemptTimedOut = true
+			if effectiveTimeout <= 0 {
+				if gov := time.Duration(runGovBudget.Load()); gov > 0 {
+					effectiveTimeout = gov
+				}
+			}
 			// The attempt really expired or the parent canceled it. Reuse the
 			// rpcTimeoutMW mapping on the original parent so the caller sees
 			// 123/124/103 instead of a flat 103 for every outcome. A lifecycle

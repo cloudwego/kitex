@@ -1123,4 +1123,52 @@ func TestUnaryLifecycleGovernedTimeoutLockedZeroAndClear(t *testing.T) {
 			t.Fatalf("expected success after clearing timeout to 0, got resp=%v err=%v", resp, err)
 		}
 	})
+
+	t.Run("locked_zero_with_cancelable_parent_honors_governed_timeout", func(t *testing.T) {
+		for _, tc := range []struct {
+			name      string
+			preferErr bool
+		}{
+			{name: "prefer_attempt_err", preferErr: true},
+			{name: "default_timeout_err", preferErr: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				addr := governedSilentServer(t)
+				h := &governedTimeoutHooks{governedTimeout: 40 * time.Millisecond, preferErr: tc.preferErr}
+				h.prepareOnCaller = false
+				h.prepare = func(_ context.Context, c *remote.UnaryCall) error {
+					remoteinfo.AsRemoteInfo(c.Request.RPCInfo().To()).SetInstance(discovery.NewInstance("tcp", addr, 1, nil))
+					return nil
+				}
+				cli, err := testservice.NewClient("meshlib.lockedzero.cancelable",
+					client.WithUnaryLifecycle(h),
+					client.WithTransportProtocol(transport.TTHeaderFramed),
+					client.WithRPCTimeout(0))
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				start := time.Now()
+				_, err = cli.EchoPingPong(ctx, &kt.Request{Message: "wait"})
+				elapsed := time.Since(start)
+				if elapsed > 400*time.Millisecond {
+					t.Fatalf("locked-zero governed timeout with cancelable parent did not fire promptly: elapsed=%v err=%v", elapsed, err)
+				}
+				if !errors.Is(err, kerrors.ErrRPCTimeout) {
+					t.Fatalf("expected kerrors.ErrRPCTimeout, got %v", err)
+				}
+				if !strings.Contains(err.Error(), "timeout=40ms") || strings.Contains(err.Error(), "unknown error") {
+					t.Fatalf("expected backfilled 40ms governed timeout error, got %v", err)
+				}
+				deadline := time.Now().Add(200 * time.Millisecond)
+				for !h.sawAttemptErr.Load() && time.Now().Before(deadline) {
+					time.Sleep(5 * time.Millisecond)
+				}
+				if !h.sawAttemptErr.Load() {
+					t.Fatal("expected ClientFinish to observe attempt error")
+				}
+			})
+		}
+	})
 }
