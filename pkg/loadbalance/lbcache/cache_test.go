@@ -109,6 +109,54 @@ func TestBalancerCache(t *testing.T) {
 	}
 }
 
+func TestBalancerCloseNotifiesDeleteHook(t *testing.T) {
+	var deleted []discovery.Change
+	balancer := struct {
+		loadbalance.Loadbalancer
+		mockRebalancer
+	}{
+		Loadbalancer: loadbalance.NewWeightedBalancer(),
+		mockRebalancer: mockRebalancer{
+			deleteFunc: func(ch discovery.Change) {
+				deleted = append(deleted, ch)
+			},
+		},
+	}
+	resolver := &discovery.SynthesizedResolver{
+		ResolveFunc: func(_ context.Context, _ string) (discovery.Result, error) {
+			return discovery.Result{Cacheable: true, CacheKey: "service"}, nil
+		},
+		NameFunc: func() string { return "resolver" },
+	}
+	factory := NewBalancerFactory(resolver, &balancer, Options{
+		RefreshInterval: time.Hour,
+		ExpireInterval:  time.Hour,
+	})
+	var notified []discovery.Change
+	hook := factory.RegisterDeleteHook(func(ch *discovery.Change) {
+		notified = append(notified, *ch)
+	})
+	t.Cleanup(func() { factory.DeregisterDeleteHook(hook) })
+
+	cached, err := factory.Get(context.Background(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cached.close()
+
+	if len(deleted) != 1 {
+		t.Fatalf("underlying Delete calls = %d, want 1", len(deleted))
+	}
+	if len(notified) != 1 {
+		t.Fatalf("delete hook calls = %d, want 1", len(notified))
+	}
+	for _, ch := range []discovery.Change{deleted[0], notified[0]} {
+		if !ch.Result.Cacheable || ch.Result.CacheKey != "resolver:service" || len(ch.Removed) != 0 {
+			t.Errorf("unexpected cache deletion change: %+v", ch)
+		}
+	}
+}
+
 type mockRebalancer struct {
 	rebalanceFunc func(ch discovery.Change)
 	deleteFunc    func(ch discovery.Change)
