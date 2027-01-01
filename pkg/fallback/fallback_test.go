@@ -176,3 +176,40 @@ func genRPCInfo() rpcinfo.RPCInfo {
 	ri := rpcinfo.NewRPCInfo(to, to, rpcinfo.NewInvocation("", method), rpcinfo.NewRPCConfig(), rpcinfo.NewRPCStats())
 	return ri
 }
+
+type valueResult struct {
+	success interface{}
+}
+
+func (r *valueResult) GetResult() interface{}   { return r.success }
+func (r *valueResult) SetSuccess(x interface{}) { r.success = x }
+
+func TestFallbackNonPointerResult(t *testing.T) {
+	// fallback sets a non-pointer result (e.g. generic call returning a string)
+	fbP := ErrorFallback(func(ctx context.Context, args utils.KitexArgs, result utils.KitexResult, err error) (fbErr error) {
+		result.SetSuccess(retStr)
+		return nil
+	})
+	result := &valueResult{}
+	fbErr, _ := fbP.DoIfNeeded(context.Background(), genRPCInfo(), mockthrift.NewMockTestArgs(), result, errMock)
+	test.Assert(t, fbErr == nil)
+	test.Assert(t, result.GetResult().(string) == retStr)
+
+	fbP = ErrorFallback(func(ctx context.Context, args utils.KitexArgs, result utils.KitexResult, err error) (fbErr error) {
+		result.SetSuccess(int64(42))
+		return nil
+	})
+	result = &valueResult{}
+	fbErr, _ = fbP.DoIfNeeded(context.Background(), genRPCInfo(), mockthrift.NewMockTestArgs(), result, errMock)
+	test.Assert(t, fbErr == nil)
+	test.Assert(t, result.GetResult().(int64) == 42)
+
+	// fallback returns neither result nor error and the result is an untyped nil: return the original error
+	fbP = ErrorFallback(func(ctx context.Context, args utils.KitexArgs, result utils.KitexResult, err error) (fbErr error) {
+		return nil
+	})
+	result = &valueResult{}
+	fbErr, reportAsFallback := fbP.DoIfNeeded(context.Background(), genRPCInfo(), mockthrift.NewMockTestArgs(), result, errMock)
+	test.Assert(t, errors.Is(fbErr, errMock))
+	test.Assert(t, !reportAsFallback)
+}

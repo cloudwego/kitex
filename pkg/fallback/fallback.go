@@ -118,7 +118,7 @@ func (p *Policy) DoIfNeeded(ctx context.Context, ri rpcinfo.RPCInfo, args, resul
 
 	fbErr = p.fallbackFunc(ctx, ka, kr, err)
 
-	if fbErr == nil && reflect.ValueOf(kr.GetResult()).IsNil() {
+	if fbErr == nil && isNilResult(kr.GetResult()) {
 		klog.Warnf("KITEX: both fallback resp and error are nil, return original err=%v, to_service=%s to_method=%s",
 			err, ri.To().ServiceName(), ri.To().Method())
 		return err, false
@@ -136,4 +136,18 @@ func getBizErrIfExist(ri rpcinfo.RPCInfo, err error) (error, bool) {
 		return err, false
 	}
 	return err, true
+}
+
+// isNilResult reports whether the result is nil. Results are not guaranteed to be pointers
+// (e.g. generic calls may return a string), so IsNil is only called on nilable kinds.
+func isNilResult(res interface{}) bool {
+	if res == nil {
+		return true
+	}
+	v := reflect.ValueOf(res)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice, reflect.UnsafePointer:
+		return v.IsNil()
+	}
+	return false
 }
