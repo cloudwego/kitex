@@ -75,8 +75,8 @@ github.com/jhump/protoreflect v1.8.2 h1:k2xE7wcUomeqwY0LDCYA16y4WWfyTcMx5mKhk0d4
 github.com/jhump/protoreflect v1.8.2/go.mod h1:7GcYQDdMU/O/BBrl/cX6PNHpXh6cenjd8pneu5yW7Tg=
 github.com/json-iterator/go v1.1.12 h1:PV8peI4a0ysnczrg+LtxykD8LfKY9ML6u2jnxaEnrnM=
 github.com/json-iterator/go v1.1.12/go.mod h1:e30LSqwooZae/UwlEbR2852Gd8hjQvJoHmT4TnhNGBo=
-github.com/junliurs/bytedance-gopkg v0.0.0-20261231182825-b9acd3fef9b9 h1:OEIDvvVn3tnP1AxF1et2S0cnXXzdjbp09E+nJJDLLMo=
-github.com/junliurs/bytedance-gopkg v0.0.0-20261231182825-b9acd3fef9b9/go.mod h1:v1zWfPm21Fb+OsyXN2VAHdL6TBb2L88anLQgdyje6R4=
+github.com/junliurs/bytedance-gopkg v0.0.0-20270101022644-1fe9726f5761 h1:98eYMrmsD73hMRgGGYqQJvOF970TChFAH9muwwJZcgo=
+github.com/junliurs/bytedance-gopkg v0.0.0-20270101022644-1fe9726f5761/go.mod h1:v1zWfPm21Fb+OsyXN2VAHdL6TBb2L88anLQgdyje6R4=
 github.com/junliurs/cloudwego-gopkg v0.0.0-20261231141127-35b8edc8e6cd h1:7zjscYRTmqiAy4jYPNL6Zz/ILyK43N0Cb6E+xKV+jJc=
 github.com/junliurs/cloudwego-gopkg v0.0.0-20261231141127-35b8edc8e6cd/go.mod h1:yK8wKouWJR6rbJ12Qb9VLTwbzcrg7c2rMAXHCfZT6h4=
 github.com/kisielk/gotool v1.0.0/go.mod h1:XhKaO+MFFWcvkIS/tQcRk01m1F5IRFswLeQ+oQHNcck=

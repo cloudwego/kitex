@@ -49,6 +49,6 @@ require (
 	golang.org/x/text v0.14.0 // indirect
 )
 
-replace github.com/bytedance/gopkg => github.com/junliurs/bytedance-gopkg v0.0.0-20261231182825-b9acd3fef9b9
+replace github.com/bytedance/gopkg => github.com/junliurs/bytedance-gopkg v0.0.0-20270101022644-1fe9726f5761
 
 replace github.com/cloudwego/gopkg => github.com/junliurs/cloudwego-gopkg v0.0.0-20261231141127-35b8edc8e6cd
