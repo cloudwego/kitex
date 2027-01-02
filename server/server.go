@@ -106,14 +106,15 @@ func fillContext(opt *internal_server.Options) context.Context {
 }
 
 func (s *server) initOrResetRPCInfoFunc() func(rpcinfo.RPCInfo, net.Addr) rpcinfo.RPCInfo {
+	svrSnap := rpcinfo.NewBasicInfoSnapshot(s.opt.Svr)
 	return func(ri rpcinfo.RPCInfo, rAddr net.Addr) rpcinfo.RPCInfo {
 		// Reset existing rpcinfo to improve performance for long connections (PR #584).
 		if ri != nil && rpcinfo.PoolEnabled() {
 			fi := rpcinfo.AsMutableEndpointInfo(ri.From())
 			fi.Reset()
 			fi.SetAddress(rAddr)
-			rpcinfo.AsMutableEndpointInfo(ri.To()).ResetFromBasicInfo(s.opt.Svr)
-			if setter, ok := ri.Invocation().(rpcinfo.InvocationSetter); ok {
+			rpcinfo.ResetEndpointFromSnapshot(rpcinfo.AsMutableEndpointInfo(ri.To()), svrSnap)
+			if setter := rpcinfo.AsInvocationSetter(ri.Invocation()); setter != nil {
 				setter.Reset()
 			}
 			rpcinfo.AsMutableRPCConfig(ri.Config()).CopyFrom(s.opt.Configs)
@@ -128,7 +129,7 @@ func (s *server) initOrResetRPCInfoFunc() func(rpcinfo.RPCInfo, net.Addr) rpcinf
 		// allocate a new rpcinfo if it's the connection's first request or rpcInfoPool is disabled
 		// Use inlined fields to avoid separate pool allocations.
 		ri = rpcinfo.NewRPCInfoWithInlineFields()
-		rpcinfo.AsMutableEndpointInfo(ri.To()).ResetFromBasicInfo(s.opt.Svr)
+		rpcinfo.ResetEndpointFromSnapshot(rpcinfo.AsMutableEndpointInfo(ri.To()), svrSnap)
 		rpcinfo.AsMutableRPCConfig(ri.Config()).CopyFrom(s.opt.Configs)
 		rpcStats := rpcinfo.AsMutableRPCStats(ri.Stats())
 		if s.opt.StatsLevel != nil {
@@ -288,6 +289,12 @@ func (s *server) Stop() (err error) {
 				err = e
 			}
 			s.svr = nil
+		}
+		muAfterStopHooks.Lock()
+		afterHooks := append([]func(){}, onAfterStop...)
+		muAfterStopHooks.Unlock()
+		for i := range afterHooks {
+			afterHooks[i]()
 		}
 	})
 	return
@@ -566,6 +573,11 @@ func doAddBoundHandler(h remote.BoundHandler, opt *remote.ServerOption) {
 
 func (s *server) newSvrTransHandler() (handler remote.ServerTransHandler, err error) {
 	transHdlrFactory := s.opt.RemoteOpt.SvrHandlerFactory
+	if s.opt.RemoteOpt.UnaryLifecycle != nil {
+		if m, ok := transHdlrFactory.(interface{ MuxEnabled() bool }); ok && m.MuxEnabled() {
+			return nil, errors.New("kitex: server.WithMuxTransport is not supported when UnaryLifecycle (Proxyless Ingress) is enabled; remove the deprecated WithMuxTransport option or disable Proxyless Ingress")
+		}
+	}
 	transHdlr, err := transHdlrFactory.NewTransHandler(s.opt.RemoteOpt)
 	if err != nil {
 		return nil, err
@@ -574,6 +586,7 @@ func (s *server) newSvrTransHandler() (handler remote.ServerTransHandler, err er
 		setter.SetInvokeHandleFunc(s.eps)
 	}
 	transPl := remote.NewTransPipeline(transHdlr)
+	transPl.SetRequestContextDecorator(s.opt.RemoteOpt.RequestContextDecorator)
 
 	for _, ib := range s.opt.RemoteOpt.Inbounds {
 		transPl.AddInboundHandler(ib)

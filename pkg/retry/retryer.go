@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bytedance/gopkg/cloud/circuitbreaker"
@@ -190,6 +191,7 @@ func defaultGenRetryKey(_ context.Context, rpcInfo rpcinfo.RPCInfo) string {
 type Container struct {
 	hasCodeCfg  bool
 	retryerMap  sync.Map // <method: retryer>
+	retryerCount atomic.Int32
 	cbContainer *cbContainer
 	msg         string
 	sync.RWMutex
@@ -269,6 +271,7 @@ func (rc *Container) DeletePolicy(key string) {
 	_, ok := rc.retryerMap.Load(key)
 	if ok {
 		rc.retryerMap.Delete(key)
+		rc.retryerCount.Add(-1)
 		rc.msg = fmt.Sprintf("delete retryer[%s] at %s", key, time.Now())
 	}
 }
@@ -292,6 +295,7 @@ func (rc *Container) NotifyPolicyChange(key string, p Policy) {
 				return
 			}
 			rc.retryerMap.Delete(key)
+			rc.retryerCount.Add(-1)
 			rc.msg = fmt.Sprintf("delete retryer[%s-%s] at %s", key, retryer.Type(), time.Now())
 		}
 	}
@@ -391,6 +395,20 @@ func NewRetryer(p Policy, r *ShouldResultRetry, cbC *cbContainer) (retryer Retry
 	return
 }
 
+// HasRetryer reports whether any method retryer is currently registered.
+func (rc *Container) HasRetryer() bool {
+	return rc != nil && rc.retryerCount.Load() > 0
+}
+
+// HasRetryerFor resolves the effective retryer for ri (method-specific or
+// wildcard) without constructing a retry closure when none applies.
+func (rc *Container) HasRetryerFor(ctx context.Context, ri rpcinfo.RPCInfo) bool {
+	if !rc.HasRetryer() {
+		return false
+	}
+	return rc.getRetryer(ctx, ri) != nil
+}
+
 func (rc *Container) getRetryer(ctx context.Context, ri rpcinfo.RPCInfo) Retryer {
 	keyFunc := defaultGenRetryKey
 	if rc.genRetryKey != nil {
@@ -435,7 +453,11 @@ func (rc *Container) initRetryer(method string, p Policy) error {
 		return err
 	}
 
-	rc.retryerMap.Store(method, retryer)
+	if _, loaded := rc.retryerMap.LoadOrStore(method, retryer); !loaded {
+		rc.retryerCount.Add(1)
+	} else {
+		rc.retryerMap.Store(method, retryer)
+	}
 	if p.Enable {
 		rc.msg = fmt.Sprintf("new retryer[%s-%s] at %s", method, retryer.Type(), time.Now())
 	} else {

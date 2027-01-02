@@ -41,6 +41,14 @@ import (
 	"github.com/cloudwego/kitex/pkg/utils"
 )
 
+type nopLifecycle struct{}
+
+func (nopLifecycle) ClientPrepare(context.Context, *remote.UnaryCall) error  { return nil }
+func (nopLifecycle) ClientFinish(context.Context, *remote.UnaryCall) error   { return nil }
+func (nopLifecycle) ServerBegin(context.Context, *remote.UnaryCall) error    { return nil }
+func (nopLifecycle) ServerResponse(context.Context, *remote.UnaryCall) error { return nil }
+func (nopLifecycle) ServerComplete(context.Context, *remote.UnaryCall) error { return nil }
+
 // TestNewClientNoAddr test new client return err because no addr
 func TestNewClientNoAddr(t *testing.T) {
 	ctrl := gomock.NewController(t)
@@ -138,7 +146,7 @@ func TestUnaryConnIDOptional(t *testing.T) {
 			pool := mocksremote.NewMockConnPool(ctrl)
 			pool.EXPECT().Get(gomock.Any(), addr.Network(), addr.String(), gomock.Any()).Return(conn, nil)
 			pool.EXPECT().Put(conn).Return(nil)
-			cli, err := NewClient(ctx, ri, nil, &remote.ClientOption{ConnPool: pool})
+			cli, err := NewClient(ctx, ri, nil, &remote.ClientOption{ConnPool: pool, Option: remote.Option{UnaryLifecycle: nopLifecycle{}}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -328,7 +336,7 @@ func TestRecvFinishesSlotOnce(t *testing.T) {
 						t.Fatalf("unexpected panic result: %v", p)
 					}
 				}()
-				c := client{transHdlr: handler}
+				c := client{transHdlr: handler, hasLifecycle: true}
 				err := c.Recv(ctx, ri, msg)
 				if (err != nil) != (mode == "error") {
 					t.Fatalf("Recv: %v", err)
@@ -432,7 +440,9 @@ func TestRecvOnMessageClassification(t *testing.T) {
 		hdlr.EXPECT().Read(gomock.Any(), gomock.Any(), msg).Return(ctx, nil)
 		hdlr.EXPECT().OnMessage(gomock.Any(), gomock.Any(), msg).Return(ctx, onMessageErr)
 
-		cli, err := NewClient(ctx, ri, hdlr, newMockOption(ctrl, addr))
+		opt := newMockOption(ctrl, addr)
+		opt.UnaryLifecycle = nopLifecycle{}
+		cli, err := NewClient(ctx, ri, hdlr, opt)
 		if err != nil {
 			t.Fatal(err)
 		}

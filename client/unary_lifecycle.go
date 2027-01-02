@@ -3,12 +3,14 @@ package client
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cloudwego/kitex/internal/backward"
 	"github.com/cloudwego/kitex/pkg/connpool"
 	"github.com/cloudwego/kitex/pkg/endpoint"
 	"github.com/cloudwego/kitex/pkg/kerrors"
+	"github.com/cloudwego/kitex/pkg/klog"
 	"github.com/cloudwego/kitex/pkg/remote"
 	"github.com/cloudwego/kitex/pkg/remote/remotecli"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
@@ -44,6 +46,26 @@ type unaryAttemptAlarm struct {
 func (a *unaryAttemptAlarm) expire() { a.ctx.Cancel(context.DeadlineExceeded) }
 
 var unaryAlarms = sync.Pool{New: func() any { return new(unaryAttemptAlarm) }}
+
+var unaryPreTransportLogNextUnix atomic.Int64
+
+func logUnaryPreTransportTimeout(ctx context.Context, ri rpcinfo.RPCInfo, elapsed, budget time.Duration) {
+	now := time.Now().UnixNano()
+	next := unaryPreTransportLogNextUnix.Load()
+	if now < next {
+		return
+	}
+	if !unaryPreTransportLogNextUnix.CompareAndSwap(next, now+int64(10*time.Second)) {
+		return
+	}
+	var toService, method string
+	if ri != nil && ri.To() != nil {
+		toService = ri.To().ServiceName()
+		method = ri.To().Method()
+	}
+	klog.CtxWarnf(ctx, "KITEX: unary RPC timeout exhausted before transport, to_service=%s method=%s mw_elapsed=%v rpc_timeout=%v; set MESH_LIB_RPC_CLIENT_MW_TIMEOUT=1 if preemptive middleware timeout is required",
+		toService, method, elapsed, budget)
+}
 
 // The timer handle stays on the calling goroutine. A callback never
 // references the handle, a pooled UnaryCall or its connection directly.
@@ -162,6 +184,14 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 	}
 	ringInvoker, hasRingInvoker := kc.opt.RemoteOpt.UnaryLifecycle.(unaryRingInvoker)
 	peerChecker, _ := kc.opt.RemoteOpt.UnaryLifecycle.(remote.UnaryPeerChecker)
+	usesShared := remote.UsesSharedHeaders(kc.opt.RemoteOpt.UnaryLifecycle)
+	prepareOnCaller := false
+	if p, ok := kc.opt.RemoteOpt.UnaryLifecycle.(remote.UnaryLifecyclePrepareOnCaller); ok {
+		prepareOnCaller = p.PrepareOnCaller()
+	}
+	targetPreparer, _ := kc.opt.RemoteOpt.UnaryLifecycle.(remote.UnaryTargetPreparer)
+	retrier, _ := kc.opt.RemoteOpt.UnaryLifecycle.(remote.UnaryConnectRetrier)
+	attemptErrPref, _ := kc.opt.RemoteOpt.UnaryLifecycle.(remote.UnaryAttemptErrorPreference)
 	shortConn := kc.opt.PoolCfg != nil && *kc.opt.PoolCfg == (connpool.IdleConfig{})
 	// Keep the client's short pool when configured. For individual short
 	// requests use the same dialer with no pool, without mutating RemoteOpt.
@@ -203,8 +233,8 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 		baseCtx := ctx
 		// A lifecycle skips the regular egress proxy, so it must publish the
 		// explicit targets itself before the TTHeader handler writes header 11.
-		if tp, ok := call.Lifecycle.(remote.UnaryTargetPreparer); ok {
-			tp.PrepareUnaryTargets(ctx, call)
+		if targetPreparer != nil {
+			targetPreparer.PrepareUnaryTargets(ctx, call)
 		}
 		streamCtx := ctx
 		for _, h := range kc.opt.RemoteOpt.StreamingMetaHandlers {
@@ -237,9 +267,15 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 		return ctx, nil
 	}
 	fallback, _ := kc.opt.RemoteOpt.UnaryLifecycle.(remote.UnaryLifecycleDefaultTimeout)
-	rpcTimeout := func(ri rpcinfo.RPCInfo) time.Duration {
+	rpcTimeout := func(ri rpcinfo.RPCInfo, call *remote.UnaryCall) time.Duration {
 		configured := ri.Config().RPCTimeout()
-		if configured <= 0 && fallback != nil {
+		if configured > 0 {
+			return configured
+		}
+		if call != nil && call.GovernedRPCTimeout > 0 {
+			return call.GovernedRPCTimeout
+		}
+		if fallback != nil {
 			if d := fallback.DefaultUnaryRPCTimeout(); d > 0 {
 				return d
 			}
@@ -276,7 +312,8 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 				return err
 			}
 		}
-		if !call.MetaPrepared {
+		preparedInRun := !call.MetaPrepared
+		if preparedInRun {
 			ctx, err = prepare(ctx, call)
 			if err != nil {
 				return err
@@ -287,12 +324,11 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 					return err
 				}
 			}
-			if timeout := rpcTimeout(ri); timeout > 0 && time.Since(call.Begin) >= timeout {
+			if timeout := rpcTimeout(ri, call); timeout > 0 && time.Since(call.Begin) >= timeout {
 				call.FailureStage = remote.UnaryFailurePrepare
 				return kerrors.ErrRPCTimeout.WithCause(context.DeadlineExceeded)
 			}
 		}
-		retrier, _ := call.Lifecycle.(remote.UnaryConnectRetrier)
 		for {
 			if retrier != nil {
 				if err = checkUnaryConnect(ctx, call); err != nil {
@@ -315,6 +351,23 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 			}
 		}
 		if actx := call.Attempt; actx != nil {
+			var govTimer unaryAttemptTimer
+			if preparedInRun && call.GovernedRPCTimeout > 0 && ri.Config().RPCTimeout() <= 0 {
+				if dst, ok := response.(*atomic.Int64); ok && dst != nil {
+					dst.Store(int64(call.GovernedRPCTimeout))
+				}
+				rem := call.GovernedRPCTimeout - time.Since(call.Begin)
+				if rem <= 0 {
+					if retrier != nil {
+						resetUnaryConnect(call)
+					}
+					call.FailureStage = remote.UnaryFailurePrepare
+					return kerrors.ErrRPCTimeout.WithCause(context.DeadlineExceeded)
+				}
+				actx.SetDeadline(rem)
+				govTimer.arm(actx)
+				defer govTimer.stop()
+			}
 			// Preparation and dialing may have exhausted the attempt
 			// budget, even when the parent has no cancellation hook.
 			if err = actx.CheckBeforeSend(time.Now()); err != nil {
@@ -327,7 +380,7 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 			// Wake a blocked read on a lifecycle fallback deadline as well
 			// as on parent cancellation, without touching a pooled call.
 			_, hasDeadline := actx.Deadline()
-			defaultDeadline := fallback != nil && hasDeadline && ri.Config().RPCTimeout() <= 0
+			defaultDeadline := (fallback != nil || call.GovernedRPCTimeout > 0) && hasDeadline && ri.Config().RPCTimeout() <= 0
 			if call.Conn != nil && (actx.ParentDone() != nil || defaultDeadline) {
 				actx.SetCancelConn(call.Conn)
 			}
@@ -350,15 +403,24 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 		if err = remote.CheckUnaryLifecycleRole(ri, remote.Client); err != nil {
 			return err
 		}
+		attemptBegin := rpcinfo.AttemptBegin(ri)
+		if ctx.Err() != nil {
+			start := attemptBegin
+			if start.IsZero() {
+				start = time.Now()
+			}
+			return makeTimeoutErr(ctx, start, ri.Config().RPCTimeout())
+		}
+		attemptTimedOut := false
 		if isolateMeta {
 			ctx = backward.Fork(ctx)
 			defer func(attempt context.Context) {
-				if !isUnaryTimeout(err) {
+				if !attemptTimedOut && !isUnaryTimeout(err) {
 					backward.Publish(attempt)
 				}
 			}(ctx)
 		}
-		call := remote.NewUnaryCall(kc.opt.RemoteOpt.UnaryLifecycle)
+		call := remote.NewUnaryCallWithBegin(kc.opt.RemoteOpt.UnaryLifecycle, attemptBegin)
 		call.ShortConnection = shortConn
 		// The attempt epilogue recycles the pooled call, so keep the start
 		// stamp for the terminal timeout attribution below.
@@ -378,13 +440,15 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 		// preparation failure to the real parent (123/124) or to the RPC's own
 		// budget (103), never to a derived attempt/WriteMeta deadline.
 		origCtx := ctx
-		actx := remote.NewAttemptContext(ctx, call, 0)
-		defer actx.Close()
-		ctx = actx
-		call.Request = remote.NewMessageWithSharedHeaders(request, ri, remote.Call, remote.Client, remote.UsesSharedHeaders(kc.opt.RemoteOpt.UnaryLifecycle))
-		call.Response = remote.NewMessageWithSharedHeaders(response, ri, remote.Reply, remote.Client, remote.UsesSharedHeaders(kc.opt.RemoteOpt.UnaryLifecycle))
+		call.Request = remote.NewMessageWithSharedHeaders(request, ri, remote.Call, remote.Client, usesShared)
+		call.Response = remote.NewMessageWithSharedHeaders(response, ri, remote.Reply, remote.Client, usesShared)
+		if !usesShared {
+			remote.MarkProxylessMessage(call.Request)
+			remote.MarkProxylessMessage(call.Response)
+		}
 		call.Request.SetPayloadCodec(kc.opt.RemoteOpt.PayloadCodec)
 		handedOff := false
+		var actx *remote.AttemptContext
 		defer func() {
 			if !handedOff {
 				if p := recover(); p != nil {
@@ -399,19 +463,22 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 				remote.RecycleMessage(call.Response)
 				call.Recycle()
 			}
+			if actx != nil {
+				actx.Close()
+			}
 		}()
-		prepareOnCaller := false
-		if p, ok := kc.opt.RemoteOpt.UnaryLifecycle.(remote.UnaryLifecyclePrepareOnCaller); ok {
-			prepareOnCaller = p.PrepareOnCaller()
-		}
 		if canInvokeRing {
 			call.MetaHandlersKind = metaHandlersKind
-			if handled, rerr := ringInvoker.InvokeRing(ctx, ri, call, kc.opt.RemoteOpt.Codec,
+			ringCtx := remote.WithUnaryCall(origCtx, call)
+			ctx = ringCtx
+			if handled, rerr := ringInvoker.InvokeRing(ringCtx, ri, call, kc.opt.RemoteOpt.Codec,
 				kc.opt.MetaHandlers, kc.opt.RemoteOpt.StreamingMetaHandlers,
 				shortConn, kc.opt.RemoteOpt.PayloadCodec); handled {
 				return rerr
 			}
 		}
+		actx = remote.NewAttemptContext(origCtx, call, 0)
+		ctx = actx
 		cfg := rpcinfo.AsMutableRPCConfig(ri.Config())
 		prepareHere := prepareOnCaller || cfg == nil || !cfg.IsRPCTimeoutLocked()
 
@@ -421,12 +488,13 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 			// The workerless path arms the IO deadline after prepare. Arm the
 			// same attempt context before prepare so a context-aware
 			// ClientPrepare is cancelled by the attempt deadline too.
-			timeout := rpcTimeout(ri)
-			if timeout > 0 {
-				timeout -= time.Since(call.Begin)
+			budget := rpcTimeout(ri, call)
+			if budget > 0 {
+				timeout := budget - time.Since(call.Begin)
 				if timeout <= 0 {
 					call.FailureStage = remote.UnaryFailurePrepare
-					return makeTimeoutErr(origCtx, callBegin, rpcTimeout(ri))
+					logUnaryPreTransportTimeout(origCtx, ri, time.Since(callBegin), budget)
+					return makeTimeoutErr(origCtx, callBegin, budget)
 				}
 				actx.SetDeadline(timeout)
 				timer.arm(actx)
@@ -441,30 +509,45 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 					// context: 123 (parent cancel) / 124 (parent deadline) /
 					// 103 (RPC budget). A handler's self-made timeout/cancel
 					// with a live parent and unspent budget stays a local 119.
-					return makeTimeoutErr(origCtx, callBegin, rpcTimeout(ri))
+					return makeTimeoutErr(origCtx, callBegin, rpcTimeout(ri, call))
 				}
 				return err
 			}
 		}
-		timeout := rpcTimeout(ri)
+		// Snapshot the effective timeout before handing off to run/RunTask: the
+		// worker or runWithoutWorker recycles call on completion.
+		effectiveTimeout := rpcTimeout(ri, call)
+		timeout := effectiveTimeout
 		if timeout > 0 {
 			timeout -= time.Since(call.Begin)
 			if timeout <= 0 {
 				call.FailureStage = remote.UnaryFailurePrepare
-				return makeTimeoutErr(origCtx, callBegin, rpcTimeout(ri))
+				logUnaryPreTransportTimeout(origCtx, ri, time.Since(callBegin), effectiveTimeout)
+				return makeTimeoutErr(origCtx, callBegin, effectiveTimeout)
 			}
 		}
 		handedOff = true
 		if timeout > 0 {
 			actx.SetDeadline(timeout)
+		} else {
+			actx.ClearDeadline()
 		}
 		if prepareOnCaller {
 			// ClientPrepare may have changed the unlocked RPC budget; move the
 			// attempt timer to the effective deadline (shrink or extend).
 			timer.rearm(actx)
 		}
+		var runGovBudget atomic.Int64
 		if timeout <= 0 && ctx.Done() == nil {
-			return run(ctx, call, nil)
+			err = run(ctx, call, &runGovBudget)
+			if actx.Err() != nil && origCtx.Err() == nil {
+				attemptTimedOut = true
+				if err != nil && attemptErrPref != nil && attemptErrPref.PreferAttemptError(origCtx, err) {
+					return err
+				}
+				return makeTimeoutErr(origCtx, callBegin, time.Duration(runGovBudget.Load()))
+			}
+			return err
 		}
 		// A locked RPC timeout keeps preparation inside the timeout worker: a
 		// blocking prepare would otherwise pin the calling goroutine past the
@@ -480,16 +563,23 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 			// already be visible through Err while its watcher is still pending.
 			attemptCanceled, err = runWithoutWorker(ctx, actx, call, nil, run)
 		} else {
-			var workerCtx context.Context
-			workerCtx, err = workerPool.RunTask(ctx, timeout, call, nil, run)
-			attemptCanceled = err != nil && err == workerCtx.Err()
+			actx.Init()
+			_, attemptCanceled, err = attemptWorkerPool.RunTask(ctx, timeout, call, &runGovBudget, run)
 			if attemptCanceled {
 				// RunTask cancels its child context. Wake any blocked I/O on
 				// the attempt before Close clears its connection hook.
 				actx.Cancel(err)
+			} else if actx.Err() != nil && origCtx.Err() == nil {
+				attemptCanceled = true
 			}
 		}
 		if attemptCanceled {
+			attemptTimedOut = true
+			if effectiveTimeout <= 0 {
+				if gov := time.Duration(runGovBudget.Load()); gov > 0 {
+					effectiveTimeout = gov
+				}
+			}
 			// The attempt really expired or the parent canceled it. Reuse the
 			// rpcTimeoutMW mapping on the original parent so the caller sees
 			// 123/124/103 instead of a flat 103 for every outcome. A lifecycle
@@ -497,11 +587,10 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 			// keeps it while the caller's parent is still live and not a
 			// business deadline.
 			if err != nil && origCtx.Err() == nil {
-				if pref, ok := kc.opt.RemoteOpt.UnaryLifecycle.(remote.UnaryAttemptErrorPreference); ok &&
-					pref.PreferAttemptError(origCtx, err) {
+				if attemptErrPref != nil && attemptErrPref.PreferAttemptError(origCtx, err) {
 					business := false
 					if ddl, ok := origCtx.Deadline(); ok {
-						business = isBusinessTimeout(callBegin, rpcTimeout(ri), ddl,
+						business = isBusinessTimeout(callBegin, effectiveTimeout, ddl,
 							rpctimeout.LoadBusinessTimeoutThreshold())
 					}
 					if !business {
@@ -509,7 +598,7 @@ func (kc *kClient) unaryLifecycleEndpoint(pipe remote.ClientTransHandler) (endpo
 					}
 				}
 			}
-			return makeTimeoutErr(origCtx, callBegin, rpcTimeout(ri))
+			return makeTimeoutErr(origCtx, callBegin, effectiveTimeout)
 		}
 		return err
 	}, nil

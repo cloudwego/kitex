@@ -31,17 +31,19 @@ import (
 // NewDefaultCliTransHandler to provide default impl of cliTransHandler, it can be reused in netpoll, shm-ipc, framework-sdk extensions
 func NewDefaultCliTransHandler(opt *remote.ClientOption, ext Extension) (remote.ClientTransHandler, error) {
 	return &cliTransHandler{
-		opt:   opt,
-		codec: opt.Codec,
-		ext:   ext,
+		opt:          opt,
+		codec:        opt.Codec,
+		ext:          ext,
+		hasLifecycle: opt.UnaryLifecycle != nil,
 	}, nil
 }
 
 type cliTransHandler struct {
-	opt       *remote.ClientOption
-	codec     remote.Codec
-	transPipe *remote.TransPipeline
-	ext       Extension
+	opt          *remote.ClientOption
+	codec        remote.Codec
+	transPipe    *remote.TransPipeline
+	ext          Extension
+	hasLifecycle bool
 }
 
 // Write implements the remote.ClientTransHandler interface.
@@ -49,34 +51,42 @@ func (t *cliTransHandler) Write(ctx context.Context, conn net.Conn, sendMsg remo
 	var bufWriter remote.ByteBuffer
 	rpcinfo.Record(ctx, sendMsg.RPCInfo(), stats.WriteStart, nil)
 	defer func() {
-		finishNow := time.Now()
-		if call := remote.UnaryCallFromContext(ctx); call != nil && !call.WriteStart.IsZero() {
+		var call *remote.UnaryCall
+		if t.hasLifecycle {
+			call = remote.UnaryCallFromContext(ctx)
+		}
+		var finishNow time.Time
+		ri := sendMsg.RPCInfo()
+		if call != nil {
+			finishNow = time.Now()
+		}
+		if call != nil && !call.WriteStart.IsZero() {
 			call.WriteEnd = finishNow
 		}
 		t.ext.ReleaseBuffer(bufWriter, err)
-		rpcinfo.RecordAt(ctx, sendMsg.RPCInfo(), stats.WriteFinish, err, finishNow)
+		if call != nil {
+			rpcinfo.RecordAt(ctx, ri, stats.WriteFinish, err, finishNow)
+		} else {
+			rpcinfo.Record(ctx, ri, stats.WriteFinish, err)
+		}
 	}()
 
-	if err = ctx.Err(); err != nil {
-		return ctx, err
-	}
 	bufWriter = t.ext.NewWriteByteBuffer(ctx, conn, sendMsg)
 	sendMsg.SetPayloadCodec(t.opt.PayloadCodec)
 	err = t.codec.Encode(ctx, sendMsg, bufWriter)
 	if err != nil {
 		return ctx, err
 	}
-	if call := remote.UnaryCallFromContext(ctx); call != nil {
-		now := time.Now()
-		if call.Attempt != nil {
-			if err = call.Attempt.CheckBeforeSend(now); err != nil {
-				return ctx, err
+	if t.hasLifecycle {
+		if call := remote.UnaryCallFromContext(ctx); call != nil {
+			now := time.Now()
+			if call.Attempt != nil {
+				if err = call.Attempt.CheckBeforeSend(now); err != nil {
+					return ctx, err
+				}
 			}
+			call.WriteStart = now
 		}
-		call.WriteStart = now
-	} else if err = ctx.Err(); err != nil {
-		// An ordinary timeout worker may outlive the caller during encoding.
-		return ctx, err
 	}
 	return ctx, bufWriter.Flush()
 }
@@ -86,13 +96,21 @@ func (t *cliTransHandler) Read(ctx context.Context, conn net.Conn, recvMsg remot
 	var bufReader remote.ByteBuffer
 	rpcinfo.Record(ctx, recvMsg.RPCInfo(), stats.ReadStart, nil)
 	defer func() {
-		finishNow := time.Now()
-		if call := remote.UnaryCallFromContext(ctx); call != nil {
+		var call *remote.UnaryCall
+		if t.hasLifecycle {
+			call = remote.UnaryCallFromContext(ctx)
+		}
+		var finishNow time.Time
+		ri := recvMsg.RPCInfo()
+		if call != nil {
+			finishNow = time.Now()
+		}
+		if call != nil {
 			if p := recover(); p != nil {
 				// A panic inside the response path already consumed the reply;
 				// report it as internal so the default error handler cannot
 				// classify it as a retryable network failure (119).
-				err = kerrors.NewUnaryHandlerError(rpcinfo.ClientPanicToErr(ctx, p, recvMsg.RPCInfo(), false))
+				err = kerrors.NewUnaryHandlerError(rpcinfo.ClientPanicToErr(ctx, p, ri, false))
 				nctx = ctx
 			}
 			call.ReadEnd = finishNow
@@ -116,7 +134,11 @@ func (t *cliTransHandler) Read(ctx context.Context, conn net.Conn, recvMsg remot
 			}
 		}
 		t.ext.ReleaseBuffer(bufReader, err)
-		rpcinfo.RecordAt(ctx, recvMsg.RPCInfo(), stats.ReadFinish, err, finishNow)
+		if call != nil {
+			rpcinfo.RecordAt(ctx, ri, stats.ReadFinish, err, finishNow)
+		} else {
+			rpcinfo.Record(ctx, ri, stats.ReadFinish, err)
+		}
 	}()
 
 	t.ext.SetReadTimeout(ctx, conn, recvMsg.RPCInfo().Config(), recvMsg.RPCRole())

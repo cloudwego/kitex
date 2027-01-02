@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cloudwego/kitex/internal"
 	"github.com/cloudwego/kitex/pkg/discovery"
 	"github.com/cloudwego/kitex/pkg/remote/transmeta"
 	"github.com/cloudwego/kitex/pkg/rpcinfo"
@@ -340,5 +341,79 @@ func TestCorrectUnaryRPCInfoAddressAllocations(t *testing.T) {
 		CorrectUnaryRPCInfo(msg, conn, HeaderChangedRemoteAddr, true)
 	}); n != 0 {
 		t.Fatalf("current-equal rip allocated %v objects per call", n)
+	}
+}
+
+func TestRefreshUnaryRPCInfoClonesBorrowedRemoteAddr(t *testing.T) {
+	for _, role := range []RPCRole{Client, Server} {
+		name := "client"
+		if role == Server {
+			name = "server"
+		}
+		t.Run(name, func(t *testing.T) {
+			initial := utils.NewNetAddr("tcp", "127.0.0.1:8000")
+			peer := utils.NewNetAddr("tcp", "127.0.0.1:9000")
+			conn := &unaryAddressConn{addr: peer}
+			from := rpcinfo.NewEndpointInfo("before", "old-method", initial, nil)
+			to := remoteinfo.NewRemoteInfo(&rpcinfo.EndpointBasicInfo{}, "")
+			to.SetInstance(&unaryAddressInstance{addr: initial})
+			ri := rpcinfo.NewRPCInfo(from, to, rpcinfo.NewInvocation("", ""), rpcinfo.NewRPCConfig(), nil)
+			defer rpcinfo.PutRPCInfo(ri)
+
+			msg := NewMessageWithSharedHeaders(nil, ri, Call, role, true)
+			Headers(msg).SetString(transmeta.HeaderTransRemoteAddr, "10.0.0.11:8888")
+			RefreshUnaryRPCInfo(msg, conn)
+			endpoint := rpcinfo.EndpointInfo(to)
+			if role == Server {
+				endpoint = from
+			}
+			if got := endpoint.Address().String(); got != "10.0.0.11:8888" {
+				RecycleMessage(msg)
+				t.Fatalf("initial refreshed addr = %q, want 10.0.0.11:8888", got)
+			}
+			// Recycle and reuse the shared header block so its backing bytes are overwritten.
+			RecycleMessage(msg)
+			msg2 := NewMessageWithSharedHeaders(nil, ri, Call, role, true)
+			defer RecycleMessage(msg2)
+			Headers(msg2).SetString(transmeta.HeaderTransRemoteAddr, "192.168.99.99:7777")
+			if got := endpoint.Address().String(); got != "10.0.0.11:8888" {
+				t.Fatalf("refreshed addr mutated after recycle/overwrite: got %q, want 10.0.0.11:8888", got)
+			}
+		})
+	}
+}
+
+func TestUnaryCallContextUnwrapHelpers(t *testing.T) {
+	if !IsUnaryCallContextKey(internal.UnaryCallKey{}) {
+		t.Fatal("IsUnaryCallContextKey returned false for internal.UnaryCallKey")
+	}
+	if IsUnaryCallContextKey(struct{}{}) {
+		t.Fatal("IsUnaryCallContextKey returned true for unrelated key")
+	}
+	if p, ok := UnwrapUnaryCallParent(context.Background()); ok || p != nil {
+		t.Fatalf("UnwrapUnaryCallParent(Background) = (%v, %v), want (nil, false)", p, ok)
+	}
+	call := NewUnaryCall(nil)
+	parent := context.Background()
+	uc := WithUnaryCall(parent, call)
+	if p, ok := UnwrapUnaryCallParent(uc); !ok || p != parent {
+		t.Fatalf("UnwrapUnaryCallParent(unaryCallContext) = (%v, %v), want (%v, true)", p, ok, parent)
+	}
+	if p, ok := UnwrapServerFrameworkContext(uc); !ok || p != parent {
+		t.Fatalf("UnwrapServerFrameworkContext(unaryCallContext) = (%v, %v), want (%v, true)", p, ok, parent)
+	}
+	nilParentUC := &unaryCallContext{call: call}
+	if p, ok := UnwrapUnaryCallParent(nilParentUC); ok || p != nil {
+		t.Fatalf("UnwrapUnaryCallParent(nil parent) = (%v, %v), want (nil, false)", p, ok)
+	}
+	if p, ok := UnwrapServerFrameworkContext(nilParentUC); !ok || p != context.Background() {
+		t.Fatalf("UnwrapServerFrameworkContext(nil parent) = (%v, %v), want (Background, true)", p, ok)
+	}
+	ac := NewAttemptContext(parent, call, 0)
+	if p, ok := UnwrapUnaryCallParent(ac); ok || p != nil {
+		t.Fatalf("UnwrapUnaryCallParent(AttemptContext) = (%v, %v), want (nil, false)", p, ok)
+	}
+	if p, ok := UnwrapServerFrameworkContext(ac); ok || p != ac {
+		t.Fatalf("UnwrapServerFrameworkContext(AttemptContext) = (%v, %v), want (ac, false)", p, ok)
 	}
 }

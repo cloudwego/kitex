@@ -56,6 +56,15 @@ func (e event) Level() Level {
 	return e.level
 }
 
+// EventInfo returns the index and level of e, avoiding interface dispatch for
+// the standard event type.
+func EventInfo(e Event) (EventIndex, Level) {
+	if ev, ok := e.(event); ok {
+		return ev.idx, ev.level
+	}
+	return e.Index(), e.Level()
+}
+
 const (
 	_ EventIndex = iota
 	serverHandleStart

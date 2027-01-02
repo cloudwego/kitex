@@ -20,6 +20,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cloudwego/kitex/internal"
 	"github.com/cloudwego/kitex/pkg/discovery"
@@ -60,7 +61,10 @@ type remoteInfo struct {
 	sync.RWMutex
 	serviceName string
 	method      string
+	baseSnap    *rpcinfo.BasicInfoSnapshot
 	tags        map[string]string
+	tagsDirty   bool
+	hasAnyTag   atomic.Bool
 
 	instance discovery.Instance
 	tagLocks map[string]struct{}
@@ -71,10 +75,37 @@ func init() {
 }
 
 func newRemoteInfo() interface{} {
-	return &remoteInfo{
-		tags:     make(map[string]string),
-		tagLocks: make(map[string]struct{}),
+	return &remoteInfo{}
+}
+
+// ensureTagsCOWLocked materializes the mutable tag map on the first write.
+// Callers must hold ri.Lock().
+func (ri *remoteInfo) ensureTagsCOWLocked() {
+	if ri.tagsDirty {
+		if ri.tags == nil {
+			ri.tags = make(map[string]string)
+		}
+		return
 	}
+	tagCount := 0
+	if ri.baseSnap != nil {
+		tagCount = ri.baseSnap.TagCount()
+	}
+	if ri.tags == nil {
+		if tagCount > 0 {
+			ri.tags = make(map[string]string, tagCount+1)
+		} else {
+			ri.tags = make(map[string]string)
+		}
+	} else if len(ri.tags) > 0 {
+		for k := range ri.tags {
+			delete(ri.tags, k)
+		}
+	}
+	if ri.baseSnap != nil && tagCount > 0 {
+		ri.baseSnap.RangeTags(func(k, v string) { ri.tags[k] = v })
+	}
+	ri.tagsDirty = true
 }
 
 // GetInstance implements the RemoteInfo interface.
@@ -85,10 +116,15 @@ func (ri *remoteInfo) GetInstance() (ins discovery.Instance) {
 	return
 }
 
+func (ri *remoteInfo) refreshHasAnyTagLocked() {
+	ri.hasAnyTag.Store(ri.instance != nil || ri.tagsDirty || (ri.baseSnap != nil && ri.baseSnap.TagCount() > 0))
+}
+
 // SetInstance implements the RemoteInfo interface.
 func (ri *remoteInfo) SetInstance(ins discovery.Instance) {
 	ri.Lock()
 	ri.instance = ins
+	ri.refreshHasAnyTagLocked()
 	ri.Unlock()
 }
 
@@ -109,6 +145,9 @@ func (ri *remoteInfo) Method() string {
 
 // Tag implements the rpcinfo.EndpointInfo interface.
 func (ri *remoteInfo) Tag(key string) (value string, exist bool) {
+	if !ri.hasAnyTag.Load() {
+		return "", false
+	}
 	ri.RLock()
 	defer ri.RUnlock()
 
@@ -117,7 +156,11 @@ func (ri *remoteInfo) Tag(key string) (value string, exist bool) {
 			return
 		}
 	}
-	value, exist = ri.tags[key]
+	if ri.tagsDirty || ri.baseSnap == nil {
+		value, exist = ri.tags[key]
+		return
+	}
+	value, exist = ri.baseSnap.Tag(key)
 	return
 }
 
@@ -153,6 +196,9 @@ func (ri *remoteInfo) Address() net.Addr {
 // SetTagLock freezes key and prevents future SetTag calls from modifying it.
 func (ri *remoteInfo) SetTagLock(key string) {
 	ri.Lock()
+	if ri.tagLocks == nil {
+		ri.tagLocks = make(map[string]struct{})
+	}
 	ri.tagLocks[key] = struct{}{}
 	ri.Unlock()
 }
@@ -164,7 +210,9 @@ func (ri *remoteInfo) SetTag(key, value string) error {
 	if _, exist := ri.tagLocks[key]; exist {
 		return kerrors.ErrNotSupported
 	}
+	ri.ensureTagsCOWLocked()
 	ri.tags[key] = value
+	ri.hasAnyTag.Store(true)
 	return nil
 }
 
@@ -172,7 +220,9 @@ func (ri *remoteInfo) SetTag(key, value string) error {
 func (ri *remoteInfo) ForceSetTag(key, value string) {
 	ri.Lock()
 	defer ri.Unlock()
+	ri.ensureTagsCOWLocked()
 	ri.tags[key] = value
+	ri.hasAnyTag.Store(true)
 }
 
 // ImmutableView returns ri as an rpcinfo.EndpointInfo view.
@@ -186,11 +236,14 @@ func (ri *remoteInfo) zero() {
 	ri.serviceName = ""
 	ri.method = ""
 	ri.instance = nil
-	if len(ri.tags) > 0 {
+	ri.baseSnap = nil
+	if ri.tagsDirty || len(ri.tags) > 0 {
 		for k := range ri.tags {
 			delete(ri.tags, k)
 		}
 	}
+	ri.tagsDirty = false
+	ri.hasAnyTag.Store(false)
 	if len(ri.tagLocks) > 0 {
 		for k := range ri.tagLocks {
 			delete(ri.tagLocks, k)
@@ -218,14 +271,43 @@ func NewRemoteInfo(basicInfo *rpcinfo.EndpointBasicInfo, method string) RemoteIn
 	ri := remoteInfoPool.Get().(*remoteInfo)
 	ri.serviceName = basicInfo.ServiceName
 	ri.method = method
-	for k, v := range basicInfo.Tags {
-		ri.tags[k] = v
+	ri.baseSnap = nil
+	ri.tagsDirty = false
+	if len(basicInfo.Tags) > 0 {
+		if ri.tags == nil {
+			ri.tags = make(map[string]string, len(basicInfo.Tags))
+		}
+		for k, v := range basicInfo.Tags {
+			ri.tags[k] = v
+		}
+		ri.tagsDirty = true
+		ri.hasAnyTag.Store(true)
+	}
+	return ri
+}
+
+// NewRemoteInfoWithSnapshot creates a RemoteInfo whose default tags are read
+// through the immutable snapshot until the first write (copy-on-write).
+func NewRemoteInfoWithSnapshot(snap *rpcinfo.BasicInfoSnapshot, method string) RemoteInfo {
+	if snap == nil {
+		panic(errors.New("nil BasicInfoSnapshot"))
+	}
+	ri := remoteInfoPool.Get().(*remoteInfo)
+	ri.serviceName = snap.ServiceName()
+	ri.method = method
+	ri.baseSnap = snap
+	ri.tagsDirty = false
+	if snap.TagCount() > 0 {
+		ri.hasAnyTag.Store(true)
 	}
 	return ri
 }
 
 // AsRemoteInfo converts an rpcinfo.EndpointInfo into a RemoteInfo. Returns nil if impossible.
 func AsRemoteInfo(r rpcinfo.EndpointInfo) RemoteInfo {
+	if v, ok := r.(*remoteInfo); ok {
+		return v
+	}
 	if v, ok := r.(RemoteInfo); ok {
 		return v
 	}

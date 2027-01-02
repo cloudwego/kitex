@@ -58,6 +58,12 @@ func (c *TraceController) Append(col stats.Tracer) {
 
 // DoStart starts the tracers.
 func (c *TraceController) DoStart(ctx context.Context, ri RPCInfo) context.Context {
+	if len(c.tracers) == 0 {
+		if ri != nil {
+			Record(ctx, ri, stats.RPCStart, nil)
+		}
+		return ctx
+	}
 	defer c.tryRecover(ctx)
 	Record(ctx, ri, stats.RPCStart, nil)
 
@@ -69,6 +75,17 @@ func (c *TraceController) DoStart(ctx context.Context, ri RPCInfo) context.Conte
 
 // DoFinish calls the tracers in reversed order.
 func (c *TraceController) DoFinish(ctx context.Context, ri RPCInfo, err error) {
+	if len(c.tracers) == 0 {
+		if ri != nil {
+			Record(ctx, ri, stats.RPCFinish, err)
+			if err != nil {
+				if rpcStats := AsMutableRPCStats(ri.Stats()); rpcStats != nil {
+					rpcStats.SetError(err)
+				}
+			}
+		}
+		return
+	}
 	defer c.tryRecover(ctx)
 	Record(ctx, ri, stats.RPCFinish, err)
 	if err != nil {

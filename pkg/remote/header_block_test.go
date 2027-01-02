@@ -249,8 +249,25 @@ func TestNativeBlockDecodeFillsEntriesAndMetadata(t *testing.T) {
 	}
 }
 
+func TestNativeBlockFirstGrowOversizedNotRetained(t *testing.T) {
+	ti := newTransInfo().(*transInfo)
+	h := enableShared(ti, false)
+	h.SetString("huge", strings.Repeat("v", 2*headerBlockRetainedSize))
+	huge, _ := h.NativeBlock()
+	if len(huge) <= headerBlockRetainedSize {
+		t.Fatalf("expected oversized block > %d, got %d", headerBlockRetainedSize, len(huge))
+	}
+	if !ti.sharedBuffer.block.grown {
+		t.Fatal("expected first grow > headerBlockRetainedSize to mark grown=true")
+	}
+	ti.zero()
+	if ti.sharedBuffer.block.data != nil || ti.sharedBuffer.block.grown {
+		t.Fatalf("recycle retained oversized first-grow block: len=%d grown=%v", len(ti.sharedBuffer.block.data), ti.sharedBuffer.block.grown)
+	}
+}
+
 func TestNativeBlockSlotsIndexKnownFields(t *testing.T) {
-	keys := []string{"RPC_PERSIST_SERVICE_LEVEL", "RPC_PERSIST_ori_psm", "RPC_PERSIST_SAMPLE_REQUEST", "RPC_TRANSIT_secondary-acl-token", "Rpc-Persist-Lane-P-Did", "RPC_TRANSIT_EGRESS_SENT_TS", "sc", "crrst", "RPC_PERSIST_crrst", "K_ProcessAtTime", "rip", ttheader.GDPRToken, "serv_level", "scpu", "s_scpu", "mct", "mtt", "pss"}
+	keys := []string{"RPC_PERSIST_SERVICE_LEVEL", "RPC_PERSIST_ori_psm", "RPC_PERSIST_SAMPLE_REQUEST", "RPC_TRANSIT_secondary-acl-token", "Rpc-Persist-Lane-P-Did", "RPC_TRANSIT_EGRESS_SENT_TS", "sc", "crrst", "RPC_PERSIST_crrst", "K_ProcessAtTime", "rip", ttheader.GDPRToken, "serv_level", "scpu", "s_scpu", "mct", "mtt", "pss", "tc", "ti", "tvr", "to_env"}
 	if headerBlockSlots+2*headerBlockSlotCount != headerBlockHeadSize || headerBlockIntSlots+len(keys) > headerBlockSlotCount {
 		t.Fatal("slot table layout")
 	}
@@ -479,5 +496,104 @@ func TestBindArenaRequestBlockWithGrowInPlaceAndFallback(t *testing.T) {
 	}
 	if h.Int(3) != "caller-fb" || len(h.String("x-overflow")) != 10000 {
 		t.Fatal("headers corrupted after nil-fallback grow")
+	}
+}
+
+func TestBindArenaResponseBlockExtSlotsCompat(t *testing.T) {
+	ti := newTransInfo().(*transInfo)
+	h := enableShared(ti, true)
+	h.SetString("rip", "10.0.0.1:80")
+	h.SetString("tc", "c1")
+	h.SetString("ti", "idc1")
+	h.SetString("tvr", "vr1")
+	h.SetString("to_env", "prod")
+	src, _ := h.NativeBlock()
+	baseCount := len(nativeBlockEntries(src))
+
+	clearExtSlots := func(buf []byte) {
+		for s := headerBlockBaseSlotLimit; s < headerBlockBaseSlotLimit+4; s++ {
+			off := headerBlockSlots + 2*s
+			buf[off] = 0
+			buf[off+1] = 0
+		}
+	}
+
+	// 1. Legacy/old-SO fallback paths: BindArenaResponseBlock (default false) and
+	// BindArenaResponseBlockWithExtSlots(buf, false) must still find tc/ti/tvr/to_env
+	// and update them in place without creating duplicates.
+	for _, useExplicitFalse := range []bool{false, true} {
+		buf := append([]byte(nil), src...)
+		clearExtSlots(buf)
+		tiResp := newTransInfo().(*transInfo)
+		hr := enableShared(tiResp, true)
+		var bound bool
+		if useExplicitFalse {
+			bound = hr.BindArenaResponseBlockWithExtSlots(buf, false)
+		} else {
+			bound = hr.BindArenaResponseBlock(buf)
+		}
+		if !bound {
+			t.Fatalf("bind failed (explicitFalse=%v)", useExplicitFalse)
+		}
+		for k, want := range map[string]string{
+			"rip":    "10.0.0.1:80",
+			"tc":     "c1",
+			"ti":     "idc1",
+			"tvr":    "vr1",
+			"to_env": "prod",
+		} {
+			if got, ok := hr.StringValue(k); !ok || got != want {
+				t.Fatalf("legacy fallback %q = (%q, %v), want (%q, true)", k, got, ok, want)
+			}
+		}
+		hr.SetString("tc", "c2")
+		hr.SetStringPairs([]string{"ti", "idc2", "tvr", "vr2"})
+		if tiResp.shared.block.count != baseCount {
+			t.Fatalf("count grew on in-place update: got %d, want %d", tiResp.shared.block.count, baseCount)
+		}
+		if got := hr.String("tc"); got != "c2" {
+			t.Fatalf("updated tc = %q, want c2", got)
+		}
+		if got := hr.String("ti"); got != "idc2" {
+			t.Fatalf("updated ti = %q, want idc2", got)
+		}
+		if got := hr.String("tvr"); got != "vr2" {
+			t.Fatalf("updated tvr = %q, want vr2", got)
+		}
+	}
+
+	// 2. Authoritative new-SO mode: populated slots hit in O(1), and a cleared
+	// extended slot short-circuits without scanning entries.
+	authBuf := append([]byte(nil), src...)
+	tiAuth := newTransInfo().(*transInfo)
+	ha := enableShared(tiAuth, true)
+	if !ha.BindArenaResponseBlockWithExtSlots(authBuf, true) {
+		t.Fatal("BindArenaResponseBlockWithExtSlots(true) failed")
+	}
+	for k, want := range map[string]string{
+		"tc":     "c1",
+		"ti":     "idc1",
+		"tvr":    "vr1",
+		"to_env": "prod",
+	} {
+		if got, ok := ha.StringValue(k); !ok || got != want {
+			t.Fatalf("authoritative %q = (%q, %v), want (%q, true)", k, got, ok, want)
+		}
+	}
+
+	missBuf := append([]byte(nil), src...)
+	clearExtSlots(missBuf)
+	tiMiss := newTransInfo().(*transInfo)
+	hm := enableShared(tiMiss, true)
+	if !hm.BindArenaResponseBlockWithExtSlots(missBuf, true) {
+		t.Fatal("BindArenaResponseBlockWithExtSlots(true) miss-check bind failed")
+	}
+	for _, k := range []string{"tc", "ti", "tvr", "to_env"} {
+		if v, ok := hm.StringValue(k); ok || v != "" {
+			t.Fatalf("authoritative cleared slot %q = (%q, %v), want (\"\", false)", k, v, ok)
+		}
+	}
+	if got, ok := hm.StringValue("rip"); !ok || got != "10.0.0.1:80" {
+		t.Fatalf("rip = (%q, %v), want (10.0.0.1:80, true)", got, ok)
 	}
 }

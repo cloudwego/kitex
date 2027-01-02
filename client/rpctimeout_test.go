@@ -25,6 +25,7 @@ import (
 
 	"github.com/bytedance/gopkg/cloud/metainfo"
 
+	"github.com/cloudwego/kitex/internal/backward"
 	"github.com/cloudwego/kitex/internal/test"
 	"github.com/cloudwego/kitex/pkg/endpoint"
 	"github.com/cloudwego/kitex/pkg/kerrors"
@@ -344,12 +345,16 @@ func TestTimeoutWorkerBackwardIsolation(t *testing.T) {
 		close(done)
 		return nil
 	})
-	err := mw(base, nil, nil)
+	attempt := backward.Fork(base)
+	err := mw(attempt, nil, nil)
 	close(release)
 	select {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Fatal("worker did not finish")
+	}
+	if err == nil {
+		backward.Publish(attempt)
 	}
 	got := metainfo.RecvAllBackwardValues(ctx)
 	if err == nil || len(got) != 1 || got["prior"] != "keep" {

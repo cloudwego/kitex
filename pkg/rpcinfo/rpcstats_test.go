@@ -154,3 +154,14 @@ func Test_rpcStats_LastRecvSize(t *testing.T) {
 	test.Assert(t, stat.LastRecvSize() == 10)
 	test.Assert(t, stat.RecvSize() == 20)
 }
+
+func TestRPCStatsRecordSkipsDetailedEventsAtBaseLevel(t *testing.T) {
+	ctx := context.Background()
+	s := rpcinfo.NewRPCStats()
+	rpcinfo.AsMutableRPCStats(s).SetLevel(stats.LevelBase)
+	s.Record(ctx, stats.ReadStart, stats.StatusInfo, "should-skip")
+	test.Assert(t, s.GetEvent(stats.ReadStart) == nil)
+	s.Record(ctx, stats.RPCStart, stats.StatusInfo, "recorded")
+	test.Assert(t, s.GetEvent(stats.RPCStart) != nil)
+	test.Assert(t, s.GetEvent(stats.RPCStart).Info() == "recorded")
+}

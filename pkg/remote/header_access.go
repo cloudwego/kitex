@@ -127,7 +127,7 @@ func (a HeaderAccess) StringValueBorrowed(key string) (string, bool) {
 }
 
 func (a HeaderAccess) SetInt(id uint16, value string) { a.change(true, id, "", value, false) }
-func (a HeaderAccess) SetString(key, value string) { a.change(false, 0, key, value, false) }
+func (a HeaderAccess) SetString(key, value string)    { a.change(false, 0, key, value, false) }
 
 // SetStringPairs writes consecutive key/value string pairs in one
 // shared-block batch (single sync and single seal), preserving last-wins
@@ -149,7 +149,7 @@ func (a HeaderAccess) SetStringPairs(kvs []string) {
 }
 
 func (a HeaderAccess) DeleteInt(id uint16)     { a.change(true, id, "", "", true) }
-func (a HeaderAccess) DeleteString(key string)        { a.change(false, 0, key, "", true) }
+func (a HeaderAccess) DeleteString(key string) { a.change(false, 0, key, "", true) }
 
 // SetStringBytes writes a string header from a reusable byte buffer (for
 // example a stack [24]byte filled by strconv.AppendInt). The bytes are copied
@@ -273,11 +273,21 @@ func (a HeaderAccess) MergeStringNew(values map[string]string) bool {
 	}
 	s := ti.shared
 	s.sync()
+	if len(values) > headerBlockMaxEntries-s.block.count {
+		return false
+	}
+	total := 0
 	for key, value := range values {
-		if key == ttheader.GDPRToken || key == "RPC_TRANSIT_secondary-acl-token" {
-			s.block.seal()
+		if key == ttheader.GDPRToken || key == "RPC_TRANSIT_secondary-acl-token" ||
+			len(key) > 16<<20 || len(value) > 16<<20 {
 			return false
 		}
+		total += len(key) + len(value) + headerBlockEntrySize
+	}
+	if !s.block.ensure(total) {
+		return false
+	}
+	for key, value := range values {
 		if !s.appendNew(false, 0, key, value) {
 			s.block.seal()
 			return false
@@ -307,6 +317,59 @@ func (a HeaderAccess) SetIntPairs(pairs []IntHeaderPair) {
 		return
 	}
 	s := ti.shared
+	if len(pairs) > 0 {
+		s.sync()
+		b := &s.block
+		if b.count+len(pairs) <= headerBlockMaxEntries {
+			total := len(pairs) * headerBlockEntrySize
+			allSmallID := true
+			for _, p := range pairs {
+				if p.ID >= headerBlockIntSlots || len(p.Value) > 16<<20 {
+					allSmallID = false
+					break
+				}
+				total += len(p.Value)
+				if total > headerBlockMaxSize {
+					allSmallID = false
+					break
+				}
+			}
+			if allSmallID && b.ensure(total) {
+				_, intKind := s.kinds()
+				data := b.data
+				for _, p := range pairs {
+					at := int(binary.LittleEndian.Uint16(data[headerBlockSlots+2*int(p.ID):]))
+					var valueAt uint32
+					if at != 0 {
+						e := s.entry(at - 1)
+						if binary.LittleEndian.Uint32(e[4:]) == 0 && s.span(e[16:]) == p.Value {
+							continue
+						}
+						valueAt = b.put(p.Value)
+						binary.LittleEndian.PutUint32(e[4:], 0)
+						binary.LittleEndian.PutUint32(e[16:], valueAt)
+						binary.LittleEndian.PutUint32(e[20:], uint32(len(p.Value)))
+					} else {
+						var ok bool
+						valueAt, ok = b.append(intKind, p.ID, 0, "", p.Value, int(p.ID))
+						if !ok {
+							b.seal()
+							panic(sharedHeaderFull)
+						}
+					}
+					if !s.response && int(p.ID) < len(headerMetadataSlot) {
+						if metadata := headerMetadataSlot[p.ID]; metadata > 0 && metadata <= headerBlockMetadataFields {
+							b.setMetadata(int(metadata-1), valueAt, len(p.Value))
+						}
+					}
+				}
+				if b.seal() == nil {
+					panic(sharedHeaderFull)
+				}
+				return
+			}
+		}
+	}
 	s.beginIntBatch()
 	for _, p := range pairs {
 		if !s.addIntRaw(p.ID, p.Value) {
@@ -512,6 +575,85 @@ func (a HeaderAccess) RangeStringPrefix(prefixes []string, visit func(string, st
 	}
 }
 
+// RangeStringBorrowed visits each non-deleted string header without cloning
+// keys or values. On shared-block transports, key and value alias the underlying
+// block memory and must not be retained past the current request or across
+// mutations to this HeaderAccess.
+func (a HeaderAccess) RangeStringBorrowed(visit func(string, string) bool) {
+	if ti, ok := a.info.(*transInfo); ok {
+		if ti.shared != nil {
+			s := ti.shared
+			s.sync()
+			strKind, _ := s.kinds()
+			for i := 0; i < s.block.count; i++ {
+				e := s.entry(i)
+				if binary.LittleEndian.Uint32(e[4:]) == 0 && binary.LittleEndian.Uint16(e) == strKind {
+					if !visit(s.span(e[8:]), s.span(e[16:])) {
+						return
+					}
+				}
+			}
+			return
+		}
+		for key, value := range ti.strInfo {
+			if !visit(key, value) {
+				return
+			}
+		}
+		return
+	}
+	if a.info == nil {
+		return
+	}
+	for key, value := range legacyStr(a.info) {
+		if !visit(key, value) {
+			return
+		}
+	}
+}
+
+// RangeStringPrefixBorrowed visits non-deleted string headers matching any
+// prefix in prefixes without cloning keys or values. Callers must copy keys
+// and values before retaining them beyond the shared block's lifetime or
+// mutating this HeaderAccess.
+func (a HeaderAccess) RangeStringPrefixBorrowed(prefixes []string, visit func(string, string) bool) {
+	if ti, ok := a.info.(*transInfo); ok {
+		if ti.shared != nil {
+			s := ti.shared
+			s.sync()
+			strKind, _ := s.kinds()
+			for i := 0; i < s.block.count; i++ {
+				e := s.entry(i)
+				if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
+					continue
+				}
+				key := s.span(e[8:])
+				if !hasAnyPrefix(key, prefixes) {
+					continue
+				}
+				if !visit(key, s.span(e[16:])) {
+					return
+				}
+			}
+			return
+		}
+		for key, value := range ti.strInfo {
+			if hasAnyPrefix(key, prefixes) && !visit(key, value) {
+				return
+			}
+		}
+		return
+	}
+	if a.info == nil {
+		return
+	}
+	for key, value := range legacyStr(a.info) {
+		if hasAnyPrefix(key, prefixes) && !visit(key, value) {
+			return
+		}
+	}
+}
+
 func hasAnyPrefix(key string, prefixes []string) bool {
 	for _, prefix := range prefixes {
 		if strings.HasPrefix(key, prefix) {
@@ -657,71 +799,54 @@ type metaHit struct {
 // It writes hits directly into the retained scratch slice and returns the hit
 // count and per-category counts. totalBytes includes the 0-2 byte gap between
 // a contiguous key and its value so Pass 2 can copy each entry in one memmove.
-func (s *sharedFields) collectMetaHits() (hits []metaHit, n, np, nt, ns, totalBytes int, tooLarge bool) {
+func (s *sharedFields) collectMetaHits() (hits []metaHit, n, np, nt, ns, totalBytes int, minOff, maxEnd uint32, tooLarge bool) {
 	b := &s.block
 	strKind, _ := s.kinds()
 	data := b.data
 	dataLen := len(data)
 	count := b.count
 	if count <= 0 || count*headerBlockEntrySize > dataLen {
-		return nil, 0, 0, 0, 0, 0, false
+		return nil, 0, 0, 0, 0, 0, 0, 0, false
 	}
-	if cap(s.metaHits) < 128 {
-		s.metaHits = make([]metaHit, 0, 128)
+	minCap := 128
+	if count <= 256 && count > minCap {
+		minCap = count
+	}
+	if cap(s.metaHits) < minCap {
+		s.metaHits = make([]metaHit, 0, minCap)
 	}
 	hits = s.metaHits[:cap(s.metaHits)]
-	if count <= 64 && !b.metaMaskValid && !b.metaMaskExtValid {
-		b.metaMask = 0
-		for i := 0; i < count; i++ {
-			off := dataLen - (i+1)*headerBlockEntrySize
-			e := (*[24]byte)(data[off : off+headerBlockEntrySize])
-			if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e[0:]) != strKind {
-				continue
-			}
-			keyOff := binary.LittleEndian.Uint32(e[8:])
-			keySize := binary.LittleEndian.Uint32(e[12:])
-			if keySize <= 12 || uint64(keyOff)+uint64(keySize) > uint64(dataLen) {
-				continue
-			}
-			if _, _, ok := metaKeyCategoryBytes(data[keyOff : keyOff+keySize]); ok {
-				b.metaMask |= 1 << uint(i)
-			}
-		}
-		b.metaMaskValid = true
-		b.metaMaskCount = count
-	}
+	dataPtr := unsafe.Pointer(unsafe.SliceData(data))
+	minOff = ^uint32(0)
 	if count <= 256 && (b.metaMaskValid || b.metaMaskExtValid) {
-		for word := 0; word < 4 && !tooLarge; word++ {
+		words := (count + 63) >> 6
+		for word := 0; word < words && !tooLarge; word++ {
 			mask := b.metaMaskWord(word)
+			if word == words-1 {
+				if rem := count & 63; rem != 0 {
+					mask &= (uint64(1) << uint(rem)) - 1
+				}
+			}
 			for mask != 0 {
 				bit := bits.TrailingZeros64(mask)
 				mask &= mask - 1
 				i := word*64 + bit
-				if i >= count {
+				e := (*[24]byte)(unsafe.Add(dataPtr, uintptr(dataLen-(i+1)*headerBlockEntrySize)))
+				if binary.LittleEndian.Uint32(e[4:8]) != 0 || binary.LittleEndian.Uint16(e[0:2]) != strKind {
 					continue
 				}
-				off := dataLen - (i+1)*headerBlockEntrySize
-				e := (*[24]byte)(data[off : off+headerBlockEntrySize])
-				if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e[0:]) != strKind {
+				keyOff := binary.LittleEndian.Uint32(e[8:12])
+				keySize := binary.LittleEndian.Uint32(e[12:16])
+				if keySize <= 12 || uint64(keyOff)+uint64(keySize) > uint64(dataLen) {
 					continue
 				}
-				keyOff := binary.LittleEndian.Uint32(e[8:])
-				keySize := binary.LittleEndian.Uint32(e[12:])
-				valOff := binary.LittleEndian.Uint32(e[16:])
-				valSize := binary.LittleEndian.Uint32(e[20:])
-				if valSize == 0 || keySize <= 12 {
-					continue
-				}
-				keyEnd := uint64(keyOff) + uint64(keySize)
-				valEnd := uint64(valOff) + uint64(valSize)
-				if keyEnd > uint64(dataLen) || valEnd > uint64(dataLen) {
-					continue
-				}
-				category, prefix, ok := metaKeyCategoryBytes(data[keyOff:keyEnd])
+				category, prefix, ok := metaKeyCategoryBytes(unsafe.Slice((*byte)(unsafe.Add(dataPtr, uintptr(keyOff))), int(keySize)))
 				if !ok {
 					continue
 				}
-				if keySize <= uint32(prefix) {
+				valOff := binary.LittleEndian.Uint32(e[16:20])
+				valSize := binary.LittleEndian.Uint32(e[20:24])
+				if valSize == 0 || uint64(valOff)+uint64(valSize) > uint64(dataLen) || keySize <= uint32(prefix) {
 					continue
 				}
 				keyLen := keySize - uint32(prefix)
@@ -749,6 +874,18 @@ func (s *sharedFields) collectMetaHits() (hits []metaHit, n, np, nt, ns, totalBy
 				h.category = category
 				h.gap = gap
 				n++
+				if hitKeyOff < minOff {
+					minOff = hitKeyOff
+				}
+				if valOff < minOff {
+					minOff = valOff
+				}
+				if end := hitKeyOff + keyLen; end > maxEnd {
+					maxEnd = end
+				}
+				if end := valOff + valSize; end > maxEnd {
+					maxEnd = end
+				}
 				totalBytes += int(keyLen) + int(valSize)
 				if gap <= 2 {
 					totalBytes += int(gap)
@@ -764,29 +901,33 @@ func (s *sharedFields) collectMetaHits() (hits []metaHit, n, np, nt, ns, totalBy
 			}
 		}
 	} else {
-		for i := 0; i < count && !tooLarge; i++ {
-			off := dataLen - (i+1)*headerBlockEntrySize
-			e := (*[24]byte)(data[off : off+headerBlockEntrySize])
-			if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e[0:]) != strKind {
+		markBit := count <= 64 && !b.metaMaskValid && !b.metaMaskExtValid
+		if markBit {
+			b.metaMask = 0
+		}
+		for i := 0; i < count; i++ {
+			e := (*[24]byte)(unsafe.Add(dataPtr, uintptr(dataLen-(i+1)*headerBlockEntrySize)))
+			if binary.LittleEndian.Uint16(e[0:2]) != strKind {
 				continue
 			}
-			keyOff := binary.LittleEndian.Uint32(e[8:])
-			keySize := binary.LittleEndian.Uint32(e[12:])
-			valOff := binary.LittleEndian.Uint32(e[16:])
-			valSize := binary.LittleEndian.Uint32(e[20:])
-			if valSize == 0 || keySize <= 12 {
+			keyOff := binary.LittleEndian.Uint32(e[8:12])
+			keySize := binary.LittleEndian.Uint32(e[12:16])
+			if keySize <= 12 || uint64(keyOff)+uint64(keySize) > uint64(dataLen) {
 				continue
 			}
-			keyEnd := uint64(keyOff) + uint64(keySize)
-			valEnd := uint64(valOff) + uint64(valSize)
-			if keyEnd > uint64(dataLen) || valEnd > uint64(dataLen) {
-				continue
-			}
-			category, prefix, ok := metaKeyCategoryBytes(data[keyOff:keyEnd])
+			category, prefix, ok := metaKeyCategoryBytes(unsafe.Slice((*byte)(unsafe.Add(dataPtr, uintptr(keyOff))), int(keySize)))
 			if !ok {
 				continue
 			}
-			if keySize <= uint32(prefix) {
+			if markBit {
+				b.metaMask |= uint64(1) << uint(i)
+			}
+			if binary.LittleEndian.Uint32(e[4:8]) != 0 {
+				continue
+			}
+			valOff := binary.LittleEndian.Uint32(e[16:20])
+			valSize := binary.LittleEndian.Uint32(e[20:24])
+			if valSize == 0 || uint64(valOff)+uint64(valSize) > uint64(dataLen) || keySize <= uint32(prefix) {
 				continue
 			}
 			keyLen := keySize - uint32(prefix)
@@ -814,6 +955,18 @@ func (s *sharedFields) collectMetaHits() (hits []metaHit, n, np, nt, ns, totalBy
 			h.category = category
 			h.gap = gap
 			n++
+			if hitKeyOff < minOff {
+				minOff = hitKeyOff
+			}
+			if valOff < minOff {
+				minOff = valOff
+			}
+			if end := hitKeyOff + keyLen; end > maxEnd {
+				maxEnd = end
+			}
+			if end := valOff + valSize; end > maxEnd {
+				maxEnd = end
+			}
 			totalBytes += int(keyLen) + int(valSize)
 			if gap <= 2 {
 				totalBytes += int(gap)
@@ -827,12 +980,16 @@ func (s *sharedFields) collectMetaHits() (hits []metaHit, n, np, nt, ns, totalBy
 				ns++
 			}
 		}
+		if markBit && !tooLarge {
+			b.metaMaskValid = true
+			b.metaMaskCount = count
+		}
 	}
 	s.metaHits = hits[:0]
 	if tooLarge {
-		return nil, 0, 0, 0, 0, 0, true
+		return nil, 0, 0, 0, 0, 0, 0, 0, true
 	}
-	return hits[:n], n, np, nt, ns, totalBytes, false
+	return hits[:n], n, np, nt, ns, totalBytes, minOff, maxEnd, false
 }
 
 // ReadServerMetaInfo builds the server metainfo context straight from the
@@ -845,7 +1002,7 @@ func (a HeaderAccess) ReadServerMetaInfo(ctx context.Context) (context.Context, 
 	}
 	s := ti.shared
 	s.sync()
-	hits, n, np, nt, ns, totalBytes, tooLarge := s.collectMetaHits()
+	hits, n, np, nt, ns, totalBytes, minOff, maxEnd, tooLarge := s.collectMetaHits()
 	if tooLarge {
 		entries := a.AppendMetaEntriesScratch()
 		if len(entries) == 0 {
@@ -861,52 +1018,66 @@ func (a HeaderAccess) ReadServerMetaInfo(ctx context.Context) (context.Context, 
 		metaSlabSize    = 32 << 10
 		metaSlabMaxItem = 8 << 10
 	)
-	need := totalBytes
-	reserveTail := s.ownedArena == nil
-	if reserveTail {
-		need += 256
+	spanLen := 0
+	bulk := false
+	if minOff < maxEnd && int(maxEnd-minOff) <= metaSlabMaxItem && int(maxEnd-minOff) <= totalBytes+n*16+64 {
+		spanLen = int(maxEnd - minOff)
+		bulk = true
 	}
+	allocLen := totalBytes
+	if bulk {
+		allocLen = spanLen
+	}
+	need := allocLen
 	var buf []byte
 	if need <= metaSlabMaxItem {
 		if len(s.metaSlab) < need {
 			s.metaSlab = make([]byte, metaSlabSize)
 		}
-		buf = s.metaSlab[:totalBytes:need]
+		buf = s.metaSlab[:allocLen:need]
 		s.metaSlab = s.metaSlab[need:]
 	} else {
-		buf = make([]byte, totalBytes, need)
+		buf = make([]byte, allocLen, need)
 	}
 	if wireHeaderDiagEnabled {
 		wireHeaderStats.wireOwnedBytes.Add(uint64(totalBytes))
 	}
 	data := s.block.data
-	arena := unsafe.String(&buf[0], len(buf))
+	base := unsafe.Pointer(unsafe.SliceData(buf))
+	if bulk {
+		copy(buf, data[minOff:maxEnd])
+	}
 	if ok {
-		if reserveTail {
-			s.ownedArena = buf[totalBytes : totalBytes : totalBytes+256]
+		if np > 0 {
+			sink.MarkPersistentDeduped()
 		}
 		pi, tiIdx, si, pos := 0, 0, 0, 0
 		for i := 0; i < n; i++ {
 			h := &hits[i]
 			keyLen := int(h.keyLen)
 			valLen := int(h.valLen)
-			keyAt := pos
-			var valAt int
-			if h.gap <= 2 {
-				gap := int(h.gap)
-				span := keyLen + gap + valLen
-				copy(buf[pos:pos+span], data[h.keyOff:h.keyOff+uint32(span)])
-				valAt = pos + keyLen + gap
-				pos += span
+			var keyAt, valAt int
+			if bulk {
+				keyAt = int(h.keyOff - minOff)
+				valAt = int(h.valOff - minOff)
 			} else {
-				copy(buf[pos:pos+keyLen], data[h.keyOff:h.keyOff+uint32(keyLen)])
-				pos += keyLen
-				copy(buf[pos:pos+valLen], data[h.valOff:h.valOff+uint32(valLen)])
-				valAt = pos
-				pos += valLen
+				keyAt = pos
+				if h.gap <= 2 {
+					gap := int(h.gap)
+					span := keyLen + gap + valLen
+					copy(buf[pos:pos+span], data[h.keyOff:h.keyOff+uint32(span)])
+					valAt = pos + keyLen + gap
+					pos += span
+				} else {
+					copy(buf[pos:pos+keyLen], data[h.keyOff:h.keyOff+uint32(keyLen)])
+					pos += keyLen
+					copy(buf[pos:pos+valLen], data[h.valOff:h.valOff+uint32(valLen)])
+					valAt = pos
+					pos += valLen
+				}
 			}
-			key := arena[keyAt : keyAt+keyLen]
-			val := arena[valAt : valAt+valLen]
+			key := unsafe.String((*byte)(unsafe.Add(base, keyAt)), keyLen)
+			val := unsafe.String((*byte)(unsafe.Add(base, valAt)), valLen)
 			switch h.category {
 			case metainfo.CategoryPersistent:
 				sink.SetPersistent(pi, key, val)
@@ -939,24 +1110,29 @@ func (a HeaderAccess) ReadServerMetaInfo(ctx context.Context) (context.Context, 
 		h := &hits[i]
 		keyLen := int(h.keyLen)
 		valLen := int(h.valLen)
-		keyAt := pos
-		var valAt int
-		if h.gap <= 2 {
-			gap := int(h.gap)
-			span := keyLen + gap + valLen
-			copy(buf[pos:pos+span], data[h.keyOff:h.keyOff+uint32(span)])
-			valAt = pos + keyLen + gap
-			pos += span
+		var keyAt, valAt int
+		if bulk {
+			keyAt = int(h.keyOff - minOff)
+			valAt = int(h.valOff - minOff)
 		} else {
-			copy(buf[pos:pos+keyLen], data[h.keyOff:h.keyOff+uint32(keyLen)])
-			pos += keyLen
-			copy(buf[pos:pos+valLen], data[h.valOff:h.valOff+uint32(valLen)])
-			valAt = pos
-			pos += valLen
+			keyAt = pos
+			if h.gap <= 2 {
+				gap := int(h.gap)
+				span := keyLen + gap + valLen
+				copy(buf[pos:pos+span], data[h.keyOff:h.keyOff+uint32(span)])
+				valAt = pos + keyLen + gap
+				pos += span
+			} else {
+				copy(buf[pos:pos+keyLen], data[h.keyOff:h.keyOff+uint32(keyLen)])
+				pos += keyLen
+				copy(buf[pos:pos+valLen], data[h.valOff:h.valOff+uint32(valLen)])
+				valAt = pos
+				pos += valLen
+			}
 		}
 		entries[i] = metainfo.Entry{
-			Key:      arena[keyAt : keyAt+keyLen],
-			Value:    arena[valAt : valAt+valLen],
+			Key:      unsafe.String((*byte)(unsafe.Add(base, keyAt)), keyLen),
+			Value:    unsafe.String((*byte)(unsafe.Add(base, valAt)), valLen),
 			Category: h.category,
 		}
 	}
@@ -977,7 +1153,7 @@ func (a HeaderAccess) appendMetaEntries(dst []metainfo.Entry, clone bool) []meta
 			b.metaMask = 0
 			for i := 0; i < b.count; i++ {
 				e := s.entry(i)
-				if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
+				if binary.LittleEndian.Uint16(e) != strKind {
 					continue
 				}
 				if _, _, ok := metaKeyCategory(s.span(e[8:])); ok {
@@ -1029,7 +1205,7 @@ func (a HeaderAccess) appendMetaEntries(dst []metainfo.Entry, clone bool) []meta
 	// Clone path: collect matching entries and their exact payload size into
 	// the retained pointer-free scratch table, then copy only the stripped key
 	// and value into one arena chunk. The category prefix is never copied.
-	hits, n, _, _, _, totalBytes, tooLarge := s.collectMetaHits()
+	hits, n, _, _, _, totalBytes, _, _, tooLarge := s.collectMetaHits()
 	if tooLarge {
 		// Rare >64 KiB key/value outside the TTHeader block limits: use the
 		// per-entry owning path instead of truncating offsets.
@@ -1198,7 +1374,16 @@ func (a HeaderAccess) AppendStringPairsOwned(dst []string) []string {
 			if totalBytes <= 8192 {
 				var buf []byte
 				if totalBytes > 0 {
-					buf = make([]byte, totalBytes)
+					if totalBytes <= 2048 {
+						const ownedSlabSize = 4096
+						if len(s.ownedSlab) < totalBytes {
+							s.ownedSlab = make([]byte, ownedSlabSize)
+						}
+						buf = s.ownedSlab[:totalBytes:totalBytes]
+						s.ownedSlab = s.ownedSlab[totalBytes:]
+					} else {
+						buf = make([]byte, totalBytes)
+					}
 				}
 				pos := 0
 				for i := 0; i < count; i++ {
@@ -1323,12 +1508,8 @@ func (a HeaderAccess) DecodeTTHeader(ctx context.Context, in bufiox.Reader) (tth
 		return p, err
 	}
 	if a.info != nil {
-		if !reuse || intInfo == nil {
-			legacyPutInt(a.info, p.IntInfo)
-		}
-		if !reuse || strInfo == nil {
-			legacyPutStr(a.info, p.StrInfo)
-		}
+		legacyPutInt(a.info, p.IntInfo)
+		legacyPutStr(a.info, p.StrInfo)
 	}
 	return p, nil
 }
@@ -1356,43 +1537,79 @@ func (a HeaderAccess) AppendForwardSnapshot(snap *metainfo.ForwardMetaSnapshot) 
 	if !ok || ti.shared == nil || ti.shared.response {
 		return false
 	}
-	entries := snap.Entries()
-	if len(entries) == 0 {
-		return true
+	raw := snap.RawPersistent()
+	var entries []metainfo.Entry
+	if len(raw) == 0 {
+		entries = snap.Entries()
+		if len(entries) == 0 {
+			return true
+		}
 	}
 	s := ti.shared
 	s.sync()
 	b := &s.block
-	if len(entries) > headerBlockMaxEntries-b.count {
+	nEntries := len(entries)
+	if len(raw) > 0 {
+		nEntries = len(raw)
+	}
+	if nEntries > headerBlockMaxEntries-b.count {
 		return false
 	}
 	kind, _ := s.kinds()
 	// Native may have changed the block since the previous access. Only
 	// forward-prefixed strings can overlap this snapshot.
-	for i := 0; i < b.count; i++ {
-		e := s.entry(i)
-		if binary.LittleEndian.Uint16(e) != kind {
-			continue
-		}
-		key := s.span(e[8:])
-		if len(key) < 12 || key[:4] != "RPC_" ||
-			(!strings.HasPrefix(key, metainfo.PrefixPersistent) && !strings.HasPrefix(key, metainfo.PrefixTransient)) {
-			continue
-		}
-		for _, pair := range entries {
-			if pair.Key == key {
-				return false
+	skipConflict := b.count == 0 || !b.hasForwardMeta
+	if !skipConflict {
+		for i := 0; i < b.count; i++ {
+			e := s.entry(i)
+			if binary.LittleEndian.Uint32(e[12:]) < 12 || binary.LittleEndian.Uint16(e) != kind {
+				continue
+			}
+			key := s.span(e[8:])
+			if len(raw) > 0 {
+				if len(key) < len(metainfo.PrefixPersistent) || !strings.HasPrefix(key, metainfo.PrefixPersistent) {
+					continue
+				}
+				suffix := key[len(metainfo.PrefixPersistent):]
+				for _, pair := range raw {
+					if pair.Key == suffix {
+						return false
+					}
+				}
+				continue
+			}
+			if key[:4] != "RPC_" ||
+				(!strings.HasPrefix(key, metainfo.PrefixPersistent) && !strings.HasPrefix(key, metainfo.PrefixTransient)) {
+				continue
+			}
+			for _, pair := range entries {
+				if pair.Key == key {
+					return false
+				}
 			}
 		}
 	}
-	total := len(entries) * headerBlockEntrySize
-	for _, pair := range entries {
-		if len(pair.Key) > 16<<20 || len(pair.Value) > 16<<20 {
-			return false
+	total := nEntries * headerBlockEntrySize
+	if len(raw) > 0 {
+		const pfxLen = len(metainfo.PrefixPersistent)
+		for _, pair := range raw {
+			if pfxLen+len(pair.Key) > 16<<20 || len(pair.Value) > 16<<20 {
+				return false
+			}
+			total += pfxLen + len(pair.Key) + len(pair.Value)
+			if total > headerBlockMaxSize {
+				return false
+			}
 		}
-		total += len(pair.Key) + len(pair.Value)
-		if total > headerBlockMaxSize {
-			return false
+	} else {
+		for _, pair := range entries {
+			if len(pair.Key) > 16<<20 || len(pair.Value) > 16<<20 {
+				return false
+			}
+			total += len(pair.Key) + len(pair.Value)
+			if total > headerBlockMaxSize {
+				return false
+			}
 		}
 	}
 	if !b.ensure(total) {
@@ -1406,18 +1623,55 @@ func (a HeaderAccess) AppendForwardSnapshot(snap *metainfo.ForwardMetaSnapshot) 
 	dataLen := len(data)
 	dataEnd := b.dataEnd
 	count := b.count
-	trackShort := b.shortKeysKnown
 	trackMeta := b.metaMaskValid || b.metaMaskExtValid
-	if trackMeta && count+len(entries) > 256 {
+	if trackMeta && count+nEntries > 256 {
 		b.metaMaskValid = false
 		b.metaMaskExtValid = false
 		trackMeta = false
 	}
+	if len(raw) > 0 {
+		for _, pair := range raw {
+			keyAt := dataEnd
+			dataEnd += copy(data[keyAt:], metainfo.PrefixPersistent)
+			if len(pair.Key) != 0 {
+				dataEnd += copy(data[dataEnd:], pair.Key)
+			}
+			keyLen := len(metainfo.PrefixPersistent) + len(pair.Key)
+			valueAt := dataEnd
+			if len(pair.Value) != 0 {
+				dataEnd += copy(data[valueAt:], pair.Value)
+			}
+			count++
+			if trackMeta {
+				b.setMetaMaskBit(count - 1)
+				if count > 64 {
+					b.metaMaskValid = false
+				}
+			}
+			at := dataLen - count*headerBlockEntrySize
+			p := data[at : at+headerBlockEntrySize : at+headerBlockEntrySize]
+			binary.LittleEndian.PutUint16(p[0:], kind)
+			binary.LittleEndian.PutUint16(p[2:], 0)
+			binary.LittleEndian.PutUint32(p[4:], 0)
+			binary.LittleEndian.PutUint32(p[8:], uint32(keyAt))
+			binary.LittleEndian.PutUint32(p[12:], uint32(keyLen))
+			binary.LittleEndian.PutUint32(p[16:], uint32(valueAt))
+			binary.LittleEndian.PutUint32(p[20:], uint32(len(pair.Value)))
+			if slot := headerBlockPersistSlot(pair.Key); slot >= 0 {
+				binary.LittleEndian.PutUint16(data[headerBlockSlots+2*slot:], uint16(count))
+			}
+		}
+		b.dataEnd = dataEnd
+		b.count = count
+		b.hasForwardMeta = true
+		if trackMeta {
+			b.metaMaskCount = count
+		}
+		b.seal()
+		return true
+	}
 	for _, pair := range entries {
 		key, value := pair.Key, pair.Value
-		if trackShort && len(key) > 0 && len(key) <= 8 {
-			b.shortKeys |= shortKeyBit(key)
-		}
 		keyAt := dataEnd
 		if len(key) != 0 {
 			dataEnd += copy(data[keyAt:], key)
@@ -1428,9 +1682,7 @@ func (a HeaderAccess) AppendForwardSnapshot(snap *metainfo.ForwardMetaSnapshot) 
 		}
 		count++
 		if trackMeta {
-			if _, _, ok := metaKeyCategory(key); ok {
-				b.setMetaMaskBit(count - 1)
-			}
+			b.setMetaMaskBit(count - 1)
 			if count > 64 {
 				b.metaMaskValid = false
 			}
@@ -1455,11 +1707,34 @@ func (a HeaderAccess) AppendForwardSnapshot(snap *metainfo.ForwardMetaSnapshot) 
 	}
 	b.dataEnd = dataEnd
 	b.count = count
+	b.hasForwardMeta = true
 	if trackMeta {
 		b.metaMaskCount = count
 	}
 	b.seal()
 	return true
+}
+
+func headerBlockPersistSlot(suffix string) int {
+	switch len(suffix) {
+	case 5:
+		if suffix == "crrst" {
+			return headerBlockIntSlots + 8
+		}
+	case 7:
+		if suffix == "ori_psm" {
+			return headerBlockIntSlots + 1
+		}
+	case 13:
+		if suffix == "SERVICE_LEVEL" {
+			return headerBlockIntSlots
+		}
+	case 14:
+		if suffix == "SAMPLE_REQUEST" {
+			return headerBlockIntSlots + 2
+		}
+	}
+	return -1
 }
 
 // DecodeTTHeaderInfo is DecodeTTHeader for a transport that already consumed
@@ -1532,12 +1807,8 @@ func (a HeaderAccess) DecodeTTHeaderInfo(ctx context.Context, in bufiox.Reader, 
 		return p, err
 	}
 	if a.info != nil {
-		if !reuse || intInfo == nil {
-			legacyPutInt(a.info, p.IntInfo)
-		}
-		if !reuse || strInfo == nil {
-			legacyPutStr(a.info, p.StrInfo)
-		}
+		legacyPutInt(a.info, p.IntInfo)
+		legacyPutStr(a.info, p.StrInfo)
 	}
 	return p, nil
 }

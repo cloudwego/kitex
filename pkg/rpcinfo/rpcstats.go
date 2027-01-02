@@ -101,6 +101,10 @@ type rpcStats struct {
 	panicErr atomic.Pointer[any]
 
 	copied bool // true if rpcStats is from CopyForRetry
+	// dirty tracks whether any observable field changed since creation or the
+	// last Reset. Reset can then be an O(1) no-op for untouched pooled stats
+	// (notably the server handler's second reset after InitOrResetRPCInfoFunc).
+	dirty atomic.Bool
 }
 
 const ( // for event.state
@@ -138,27 +142,44 @@ func NewRPCStats() RPCStats {
 // Record implements the RPCStats interface.
 // It only record once for each event, it will ignore follow events with the same Index()
 func (r *rpcStats) Record(ctx context.Context, e stats.Event, status stats.Status, info string) {
-	r.RecordAt(ctx, e, status, info, time.Now())
+	idx, level := stats.EventInfo(e)
+	if level > r.level {
+		return
+	}
+	r.recordAt(idx, e, status, info, time.Now())
 }
 
 // RecordAt is Record with a caller-supplied boundary time. It lets a handler
 // share one time.Now() between the UnaryCall timestamp and the stats event.
 func (r *rpcStats) RecordAt(ctx context.Context, e stats.Event, status stats.Status, info string, now time.Time) {
-	if e.Level() > r.level {
+	idx, level := stats.EventInfo(e)
+	if level > r.level {
 		return
 	}
-	idx := e.Index()
-	p := &r.eventMap[idx].state
+	r.recordAt(idx, e, status, info, now)
+}
+
+func (r *rpcStats) recordAt(idx stats.EventIndex, e stats.Event, status stats.Status, info string, now time.Time) {
+	ev := &r.eventMap[idx]
+	p := &ev.state
 	if atomic.CompareAndSwapUint32(p, eventUnset, eventUpdating) ||
 		(r.copied && atomic.CompareAndSwapUint32(p, eventStale, eventUpdating)) {
-		ev := &r.eventMap[idx]
 		ev.event = e
 		ev.status = status
-		ev.info = info
+		if info != "" || ev.info != "" {
+			ev.info = info
+		}
 		ev.time = now.UnixNano()
 		atomic.StoreUint32(p, eventRecorded) // done, make it visible to GetEvent
+		r.markDirty()
 	} else {
 		// eventRecorded? panic?
+	}
+}
+
+func (r *rpcStats) markDirty() {
+	if !r.dirty.Load() {
+		r.dirty.Store(true)
 	}
 }
 
@@ -232,6 +253,7 @@ func (r *rpcStats) CopyForRetry() RPCStats {
 	nr := newRPCStats()
 	nr.level = r.level // it will be written before retry by client.Options
 	nr.copied = true   // for GetEvent when status=eventStale
+	nr.dirty.Store(true)
 
 	// RPCStart is the only internal event we need to keep
 	startIdx := int(stats.RPCStart.Index())
@@ -263,6 +285,7 @@ func CopyForRetryInto(dst MutableRPCStats, src RPCStats) {
 	d.Reset()
 	d.level = s.level
 	d.copied = true
+	d.dirty.Store(true)
 	startIdx := int(stats.RPCStart.Index())
 	userIdx := stats.PredefinedEventNum()
 	for i := 0; i < len(d.eventMap) && i < len(s.eventMap); i++ {
@@ -279,6 +302,7 @@ func CopyForRetryInto(dst MutableRPCStats, src RPCStats) {
 // This should be called by Ping-Pong APIs which only send once.
 func (r *rpcStats) SetSendSize(size uint64) {
 	atomic.StoreUint64(&r.sendSize, size)
+	r.markDirty()
 }
 
 // IncrSendSize increments send size.
@@ -286,12 +310,14 @@ func (r *rpcStats) SetSendSize(size uint64) {
 func (r *rpcStats) IncrSendSize(size uint64) {
 	atomic.AddUint64(&r.sendSize, size)
 	atomic.StoreUint64(&r.lastSendSize, size)
+	r.markDirty()
 }
 
 // SetRecvSize sets recv size.
 // This should be called by Ping-Pong APIs which only recv once.
 func (r *rpcStats) SetRecvSize(size uint64) {
 	atomic.StoreUint64(&r.recvSize, size)
+	r.markDirty()
 }
 
 // IncrRecvSize increments recv size.
@@ -299,23 +325,32 @@ func (r *rpcStats) SetRecvSize(size uint64) {
 func (r *rpcStats) IncrRecvSize(size uint64) {
 	atomic.AddUint64(&r.recvSize, size)
 	atomic.StoreUint64(&r.lastRecvSize, size)
+	r.markDirty()
 }
 
 // SetError sets error.
 func (r *rpcStats) SetError(err error) {
 	if err == nil {
-		r.err.Store(nil)
+		if r.err.Load() != nil {
+			r.err.Store(nil)
+			r.markDirty()
+		}
 	} else {
 		r.err.Store(&err)
+		r.markDirty()
 	}
 }
 
 // SetPanicked sets if panicked.
 func (r *rpcStats) SetPanicked(x any) {
 	if x == nil {
-		r.panicErr.Store(nil)
+		if r.panicErr.Load() != nil {
+			r.panicErr.Store(nil)
+			r.markDirty()
+		}
 	} else {
 		r.panicErr.Store(&x)
+		r.markDirty()
 	}
 }
 
@@ -327,6 +362,11 @@ func (r *rpcStats) SetLevel(level stats.Level) {
 // Reset resets the stats.
 func (r *rpcStats) Reset() {
 	r.level = 0
+	if !r.dirty.Load() {
+		return
+	}
+	r.dirty.Store(false)
+	r.copied = false
 	if r.err.Load() != nil {
 		r.err.Store(nil)
 	}

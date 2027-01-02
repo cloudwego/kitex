@@ -285,8 +285,11 @@ func (d *wireHeaderDecoder) store(kind, id uint16, fixed int, dynamic *uint16, k
 		} else {
 			*dynamic = ordinal
 		}
-		if isMeta && b.count <= 256 {
-			b.setMetaMaskBit(b.count - 1)
+		if isMeta {
+			b.hasForwardMeta = true
+			if b.count <= 256 {
+				b.setMetaMaskBit(b.count - 1)
+			}
 		}
 	}
 	entry := d.fields.entry(int(ordinal) - 1)

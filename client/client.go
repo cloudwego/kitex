@@ -73,8 +73,10 @@ type kClient struct {
 	eps     endpoint.UnaryEndpoint
 	sEps    cep.StreamEndpoint
 
-	opt *client.Options
-	lbf *lbcache.BalancerFactory
+	opt     *client.Options
+	cliSnap *rpcinfo.BasicInfoSnapshot
+	svrSnap *rpcinfo.BasicInfoSnapshot
+	lbf     *lbcache.BalancerFactory
 
 	inited bool
 	closed bool
@@ -135,6 +137,8 @@ func (kc *kClient) init() (err error) {
 	mw := kc.initMiddlewares(ctx)
 	kc.initDebugService()
 	kc.richRemoteOption()
+	kc.cliSnap = rpcinfo.NewBasicInfoSnapshot(kc.opt.Cli)
+	kc.svrSnap = rpcinfo.NewBasicInfoSnapshot(kc.opt.Svr)
 	if err = kc.buildInvokeChain(mw); err != nil {
 		return err
 	}
@@ -241,8 +245,20 @@ func (kc *kClient) initConnPool() error {
 	return nil
 }
 
+func (kc *kClient) needsUnaryLifecycleResolve() bool {
+	if kc.opt.Resolver == nil {
+		return false
+	}
+	if kc.opt.HostPortsResolver != nil && kc.opt.Balancer == nil {
+		if sr, ok := kc.opt.Resolver.(*discovery.SynthesizedResolver); ok && sr == kc.opt.HostPortsResolver {
+			return false
+		}
+	}
+	return true
+}
+
 func (kc *kClient) initLBCache() error {
-	if kc.opt.Proxy != nil && kc.opt.Resolver == nil {
+	if (kc.opt.Proxy != nil && kc.opt.Resolver == nil) || (kc.unaryLifecycle() != nil && !kc.needsUnaryLifecycleResolve()) {
 		return nil
 	}
 	onChange := discoveryEventHandler(discovery.ChangeEventName, kc.opt.Bus, kc.opt.Events)
@@ -317,6 +333,12 @@ func (kc *kClient) initMiddlewares(ctx context.Context) (mw middleware) {
 			mw.mws = append(mw.mws, newResolveMWBuilder(kc.lbf)(ctx))
 		}
 		mw.mws = append(mw.mws, newProxyMW(kc.opt.Proxy))
+	} else if kc.needsUnaryLifecycleResolve() {
+		if kc.opt.UnaryOptions.UnaryMiddlewareTimeout {
+			mw.mws = append(mw.mws, newResolveMWBuilder(kc.lbf)(ctx))
+		} else {
+			mw.mws = append(mw.mws, newUnaryLifecycleResolveMWBuilder(kc.lbf)(ctx))
+		}
 	}
 	mw.mws = append(mw.mws, newIOErrorHandleMW(kc.opt.ErrHandle, kc.unaryLifecycle() != nil))
 
@@ -328,6 +350,8 @@ func (kc *kClient) initMiddlewares(ctx context.Context) (mw middleware) {
 	}
 	if kc.unaryLifecycle() == nil {
 		mw.uMws = append(mw.uMws, rpcTimeoutMW(ctx))
+	} else {
+		mw.uMws = append(mw.uMws, unaryLifecycleGuardMW(kc.opt.UnaryOptions.UnaryMiddlewareTimeout, ctx))
 	}
 	kc.opt.UnaryOptions.InitMiddlewares(ctx)
 	mw.uMws = append(mw.uMws, kc.opt.UnaryOptions.UnaryMiddlewares...)
@@ -371,14 +395,6 @@ func applyCallOptions(ctx context.Context, cfg rpcinfo.MutableRPCConfig, svr rem
 	return ctx, nil
 }
 
-// needsRetryContext reports whether this call must add the retry context
-// wrapper. The retry container is the only reader of the wrapper's keys; a
-// nested call that inherits CtxReqOp from an outer call also needs its own
-// wrapper so it does not inherit the outer request's write state.
-func (kc *kClient) needsRetryContext(ctx context.Context) bool {
-	return kc.opt.UnaryOptions.RetryContainer != nil || ctx.Value(retry.CtxReqOp) != nil
-}
-
 // Call implements the Client interface .
 func (kc *kClient) Call(ctx context.Context, method string, request, response interface{}) (err error) {
 	// merge backup context if no metainfo found in ctx
@@ -387,7 +403,8 @@ func (kc *kClient) Call(ctx context.Context, method string, request, response in
 	validateForCall(ctx, kc.inited, kc.closed)
 	var ri rpcinfo.RPCInfo
 	var callOpts *callopt.CallOptions
-	ctx, ri, callOpts = kc.initRPCInfo(ctx, method, 0, nil, false)
+	var hasReqOp bool
+	ctx, ri, callOpts, hasReqOp = initRPCInfoWithSnap(ctx, method, kc.opt, kc.cliSnap, kc.svrSnap, kc.svcInfo, 0, nil, false)
 
 	ctx = kc.opt.TracerCtl.DoStart(ctx, ri)
 	var reportErr error
@@ -417,26 +434,26 @@ func (kc *kClient) Call(ctx context.Context, method string, request, response in
 	}
 
 	// Add necessary keys to context for isolation between kitex client method calls.
-	// Only the retry container reads these keys; without a container the extra
-	// context wrapper is pure overhead. A nested call that inherits CtxReqOp
-	// from an outer call still needs its own wrapper.
-	if kc.needsRetryContext(ctx) {
+	// External middleware may read CtxReqOp even without a retry container.
+	if !hasReqOp {
 		ctx = retry.PrepareRetryContext(ctx)
 	}
 
+	retryContainer := kc.opt.UnaryOptions.RetryContainer
 	if mi := ri.Invocation().MethodInfo(); mi == nil {
 		err = kerrors.ErrNonExistentMethod(kc.svcInfo.ServiceName, method)
 	} else if mi.StreamingMode() != serviceinfo.StreamingNone && mi.StreamingMode() != serviceinfo.StreamingUnary {
 		err = kerrors.ErrNotUnaryMethod(kc.svcInfo.ServiceName, method)
-	} else if kc.opt.UnaryOptions.RetryContainer == nil {
-		// call without retry policy
+	} else if retryContainer == nil ||
+		((callOptRetry == nil || !callOptRetry.Enable) && !retryContainer.HasRetryerFor(ctx, ri)) {
+		// call without retry policy (or no retryer applies to this method)
 		err = kc.eps(ctx, request, response)
 		if err == nil {
 			recycleRI = true
 		}
 	} else {
 		var lastRI rpcinfo.RPCInfo
-		lastRI, recycleRI, err = kc.opt.UnaryOptions.RetryContainer.WithRetryIfNeeded(ctx, callOptRetry, kc.rpcCallWithRetry(ri, method), ri, request, response)
+		lastRI, recycleRI, err = retryContainer.WithRetryIfNeeded(ctx, callOptRetry, kc.rpcCallWithRetry(ri, method), ri, request, response)
 		if ri != lastRI {
 			// reset ri of ctx to lastRI
 			ctx = rpcinfo.NewCtxWithRPCInfo(ctx, lastRI)
@@ -458,7 +475,7 @@ func (kc *kClient) rpcCallWithRetry(ri rpcinfo.RPCInfo, method string) retry.RPC
 		currCallTimes := int(atomic.AddInt32(&callTimes, 1))
 		cRI := ri
 		if currCallTimes > 1 {
-			ctx, cRI, _ = kc.initRPCInfo(ctx, method, currCallTimes-1, ri, false)
+			ctx, cRI, _, _ = initRPCInfoWithSnap(ctx, method, kc.opt, kc.cliSnap, kc.svrSnap, kc.svcInfo, currCallTimes-1, ri, false)
 			ctx = metainfo.WithPersistentValue(ctx, retry.TransitKey, strconv.Itoa(currCallTimes-1))
 			if prevRI.Load() == nil {
 				prevRI.Store(ri)
@@ -543,12 +560,6 @@ func (kc *kClient) invokeHandleEndpoint() (endpoint.Endpoint, error) {
 			// Notice, recycle and decode may race if decode exec in another goroutine.
 			// No race now, it is ok to recycle. Or recvMsg recycle depend on recv err
 			remote.RecycleMessage(recvMsg)
-			if p := recover(); p != nil {
-				if !remote.IsUnaryThrift(ri) {
-					panic(p)
-				}
-				err = kerrors.NewUnaryHandlerError(rpcinfo.ClientPanicToErr(ctx, p, ri, false))
-			}
 		}()
 		cli, err := remotecli.NewClient(ctx, ri, transPipl, kc.opt.RemoteOpt)
 		if err != nil {
@@ -798,7 +809,19 @@ func purifyProtocol(cfg rpcinfo.MutableRPCConfig, tp transport.Protocol, streamC
 func initRPCInfo(ctx context.Context, method string, opt *client.Options, svcInfo *serviceinfo.ServiceInfo,
 	retryTimes int, firstRI rpcinfo.RPCInfo, streamCall bool,
 ) (context.Context, rpcinfo.RPCInfo, *callopt.CallOptions) {
-	rmt := remoteinfo.NewRemoteInfo(opt.Svr, method)
+	ctx, ri, callOpts, _ := initRPCInfoWithSnap(ctx, method, opt, nil, nil, svcInfo, retryTimes, firstRI, streamCall)
+	return ctx, ri, callOpts
+}
+
+func initRPCInfoWithSnap(ctx context.Context, method string, opt *client.Options, cliSnap, svrSnap *rpcinfo.BasicInfoSnapshot,
+	svcInfo *serviceinfo.ServiceInfo, retryTimes int, firstRI rpcinfo.RPCInfo, streamCall bool,
+) (context.Context, rpcinfo.RPCInfo, *callopt.CallOptions, bool) {
+	var rmt remoteinfo.RemoteInfo
+	if svrSnap != nil {
+		rmt = remoteinfo.NewRemoteInfoWithSnapshot(svrSnap, method)
+	} else {
+		rmt = remoteinfo.NewRemoteInfo(opt.Svr, method)
+	}
 	// Unary attempts inline everything except To(), which stays a RemoteInfo
 	// because discovery and retry mutate it. Streaming keeps the old component
 	// graph. Retry reuses the inline type so atomic.Value sees one concrete type.
@@ -808,7 +831,11 @@ func initRPCInfo(ctx context.Context, method string, opt *client.Options, svcInf
 	var rpcStats rpcinfo.MutableRPCStats
 	if inline {
 		ri = rpcinfo.NewClientRPCInfoWithInlineFields(rmt.ImmutableView())
-		rpcinfo.AsMutableEndpointInfo(ri.From()).ResetFromBasicInfo(opt.Cli)
+		if cliSnap != nil {
+			rpcinfo.ResetEndpointFromSnapshot(rpcinfo.AsMutableEndpointInfo(ri.From()), cliSnap)
+		} else {
+			rpcinfo.AsMutableEndpointInfo(ri.From()).ResetFromBasicInfo(opt.Cli)
+		}
 		cfg = rpcinfo.AsMutableRPCConfig(ri.Config())
 		cfg.CopyFrom(opt.Configs)
 		rpcStats = rpcinfo.AsMutableRPCStats(ri.Stats())
@@ -839,7 +866,7 @@ func initRPCInfo(ctx context.Context, method string, opt *client.Options, svcInf
 	}
 
 	if inline {
-		ink := ri.Invocation().(rpcinfo.InvocationSetter)
+		ink := rpcinfo.AsInvocationSetter(ri.Invocation())
 		ink.SetSeqID(rpcinfo.NextSeqID())
 		ink.SetServiceName(svcInfo.ServiceName)
 		ink.SetMethodName(method)
@@ -855,7 +882,7 @@ func initRPCInfo(ctx context.Context, method string, opt *client.Options, svcInf
 		)
 	}
 
-	inkSetter := ri.Invocation().(rpcinfo.InvocationSetter)
+	inkSetter := rpcinfo.AsInvocationSetter(ri.Invocation())
 	// set ServiceInfo to judge whether it's combine service in ttheader codec.
 	inkSetter.SetExtra(rpcinfo.InvocationServiceInfoKey, svcInfo)
 	if mi != nil {
@@ -887,7 +914,12 @@ func initRPCInfo(ctx context.Context, method string, opt *client.Options, svcInf
 		cfg.SetStreamRecvTimeoutConfig(sopt.RecvTimeoutConfig)
 	}
 
-	ctx = rpcinfo.NewCtxWithClientRPCInfo(ctx, ri)
+	hasReqOp := retryTimes == 0 && !streamCall
+	if hasReqOp {
+		ctx = rpcinfo.NewCtxWithClientRPCInfoAndReqOp(ctx, ri)
+	} else {
+		ctx = rpcinfo.NewCtxWithClientRPCInfo(ctx, ri)
+	}
 
 	if callOpts != nil {
 		if callOpts.CompressorName != "" {
@@ -906,5 +938,5 @@ func initRPCInfo(ctx context.Context, method string, opt *client.Options, svcInf
 		}
 	}
 
-	return ctx, ri, callOpts
+	return ctx, ri, callOpts, hasReqOp
 }

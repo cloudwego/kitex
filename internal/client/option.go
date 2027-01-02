@@ -71,6 +71,7 @@ type UnaryOptions struct {
 	// middlewares
 	UnaryMiddlewares        []endpoint.UnaryMiddleware
 	UnaryMiddlewareBuilders []endpoint.UnaryMiddlewareBuilder
+	UnaryMiddlewareTimeout  bool
 
 	// retry policy
 	RetryMethodPolicies map[string]retry.Policy
@@ -166,6 +167,7 @@ type Options struct {
 	PoolCfg          *connpool2.IdleConfig
 	ErrHandle        func(context.Context, error) error
 	Targets          string
+	HostPortsResolver *discovery.SynthesizedResolver
 	CBSuite          *circuitbreak.CBSuite
 	Timeouts         rpcinfo.TimeoutProvider
 

@@ -48,9 +48,11 @@ type DuplexBoundHandler interface {
 // TransPipeline contains TransHandlers.
 type TransPipeline struct {
 	netHdlr TransHandler
+	svrHdlr ServerTransHandler
 
-	inboundHdrls  []InboundHandler
-	outboundHdrls []OutboundHandler
+	inboundHdrls            []InboundHandler
+	outboundHdrls           []OutboundHandler
+	requestContextDecorator RequestContextDecorator
 }
 
 var (
@@ -66,6 +68,9 @@ func newTransPipeline() *TransPipeline {
 func NewTransPipeline(netHdlr TransHandler) *TransPipeline {
 	transPl := newTransPipeline()
 	transPl.netHdlr = netHdlr
+	if svrHdlr, ok := netHdlr.(ServerTransHandler); ok {
+		transPl.svrHdlr = svrHdlr
+	}
 	netHdlr.SetPipeline(transPl)
 	return transPl
 }
@@ -80,6 +85,12 @@ func (p *TransPipeline) AddInboundHandler(hdlr InboundHandler) *TransPipeline {
 func (p *TransPipeline) AddOutboundHandler(hdlr OutboundHandler) *TransPipeline {
 	p.outboundHdrls = append(p.outboundHdrls, hdlr)
 	return p
+}
+
+// SetRequestContextDecorator installs the per-server Proxyless request context
+// decorator. It must be called before the pipeline serves requests.
+func (p *TransPipeline) SetRequestContextDecorator(decorate RequestContextDecorator) {
+	p.requestContextDecorator = decorate
 }
 
 // Write implements the OutboundHandler interface.
@@ -102,8 +113,8 @@ func (p *TransPipeline) OnActive(ctx context.Context, conn net.Conn) (context.Co
 			return ctx, err
 		}
 	}
-	if netHdlr, ok := p.netHdlr.(ServerTransHandler); ok {
-		return netHdlr.OnActive(ctx, conn)
+	if p.svrHdlr != nil {
+		return p.svrHdlr.OnActive(ctx, conn)
 	}
 	return ctx, nil
 }
@@ -125,8 +136,8 @@ func (p *TransPipeline) OnRead(ctx context.Context, conn net.Conn) error {
 			return err
 		}
 	}
-	if netHdlr, ok := p.netHdlr.(ServerTransHandler); ok {
-		return netHdlr.OnRead(ctx, conn)
+	if p.svrHdlr != nil {
+		return p.svrHdlr.OnRead(ctx, conn)
 	}
 	return nil
 }
@@ -157,7 +168,8 @@ func (p *TransPipeline) OnMessage(ctx context.Context, args, result Message) (co
 	// value. Decorate the server request context here, above those wrappers,
 	// so middleware and the handler see the single-layer aggregate directly
 	// instead of walking the context chain.
-	if decorate := RequestContextDecorator; decorate != nil && args != nil && args.RPCRole() == Server {
+	if decorate := p.requestContextDecorator; decorate != nil && args != nil &&
+		args.RPCRole() == Server && IsProxylessMessage(args) {
 		ctx = decorate(ctx)
 	}
 	return p.netHdlr.OnMessage(ctx, args, result)

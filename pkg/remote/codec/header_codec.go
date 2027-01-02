@@ -19,7 +19,6 @@ package codec
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/cloudwego/gopkg/protocol/ttheader"
 
@@ -114,12 +113,14 @@ func (t ttHeader) decodeVerified(ctx context.Context, message remote.Message, in
 }
 
 func (t ttHeader) apply(ctx context.Context, message remote.Message, param ttheader.DecodeParam) {
-	if call := remote.UnaryCallFromContext(ctx); call != nil {
-		wire := remote.UnaryWire{SeqID: param.SeqID, ProtocolID: uint16(param.ProtocolID), Flags: uint16(param.Flags)}
-		if message.RPCRole() == remote.Server {
-			call.RequestWire = wire
-		} else {
-			call.ResponseWire = wire
+	if remote.IsProxylessMessage(message) {
+		if call := remote.UnaryCallForMessage(ctx, message); call != nil {
+			wire := remote.UnaryWire{SeqID: param.SeqID, ProtocolID: uint16(param.ProtocolID), Flags: uint16(param.Flags)}
+			if message.RPCRole() == remote.Server {
+				call.RequestWire = wire
+			} else {
+				call.ResponseWire = wire
+			}
 		}
 	}
 	setFlags(param.Flags, message)
@@ -165,11 +166,11 @@ func readStrKVInfoSink(idx *int, buf []byte, set func(string, string)) (has bool
 
 func getFlags(message remote.Message) ttheader.HeaderFlags {
 	var headerFlags ttheader.HeaderFlags
-	if message.Tags() != nil && message.Tags()[HeaderFlagsKey] != nil {
-		if hfs, ok := message.Tags()[HeaderFlagsKey].(ttheader.HeaderFlags); ok {
+	if v, ok := remote.PeekMessageTag(message, HeaderFlagsKey); ok && v != nil {
+		if hfs, ok := v.(ttheader.HeaderFlags); ok {
 			headerFlags = hfs
 		} else {
-			klog.Warnf("KITEX: the type of headerFlags is invalid, %T", message.Tags()[HeaderFlagsKey])
+			klog.Warnf("KITEX: the type of headerFlags is invalid, %T", v)
 		}
 	}
 	return headerFlags
@@ -250,30 +251,34 @@ func fillBasicInfoOfTTHeader(msg remote.Message) {
 				// NetAddr would lose the IPString() fast path in the tracer.
 				current := msg.RPCInfo().From().Address()
 				if current == nil || current.Network() != "tcp" || current.String() != v {
-					fi.SetAddress(utils.NewNetAddr("tcp", strings.Clone(v)))
+					owned := v
+					if headers.SharedFields() {
+						owned, _ = headers.StringValue(transmeta.HeaderTransRemoteAddr)
+					}
+					if owned != "" {
+						fi.SetAddress(utils.NewNetAddr("tcp", owned))
+					}
 				}
 			}
-			// Borrowed reads: RPCInfo retains these three short fields, so
-			// clone just the field itself. The owning accessors would
-			// materialize the whole 3.5 KiB wire header section
-			// (sharedFields.wireSpan) for ~60 B of values.
-			if v, ok := headers.IntValueBorrowed(transmeta.FromService); ok && v != "" {
-				fi.SetServiceName(strings.Clone(v))
+			// Owned reads copy only these short fields into ownedArena so
+			// RPCInfo never retains borrowed RX ring memory.
+			if v, ok := headers.IntValue(transmeta.FromService); ok && v != "" {
+				fi.SetServiceName(v)
 			}
-			if v, ok := headers.IntValueBorrowed(transmeta.FromMethod); ok && v != "" {
-				fi.SetMethod(strings.Clone(v))
+			if v, ok := headers.IntValue(transmeta.FromMethod); ok && v != "" {
+				fi.SetMethod(v)
 			}
 		}
-		if ink, ok := msg.RPCInfo().Invocation().(rpcinfo.InvocationSetter); ok {
-			if svcName, ok := headers.StringValueBorrowed(transmeta.HeaderIDLServiceName); ok {
-				ink.SetServiceName(strings.Clone(svcName))
+		if ink := rpcinfo.AsInvocationSetter(msg.RPCInfo().Invocation()); ink != nil {
+			if svcName, ok := headers.StringValue(transmeta.HeaderIDLServiceName); ok {
+				ink.SetServiceName(svcName)
 			}
 		}
 	} else {
 		ti := remoteinfo.AsRemoteInfo(msg.RPCInfo().To())
 		if ti != nil {
-			if v, ok := headers.StringValueBorrowed(transmeta.HeaderTransRemoteAddr); ok && v != "" {
-				ti.SetRemoteAddr(utils.NewNetAddr("tcp", strings.Clone(v)))
+			if v, ok := headers.StringValue(transmeta.HeaderTransRemoteAddr); ok && v != "" {
+				ti.SetRemoteAddr(utils.NewNetAddr("tcp", v))
 			}
 		}
 	}

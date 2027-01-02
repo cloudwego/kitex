@@ -70,7 +70,7 @@ func getIDLSvcName(ri rpcinfo.RPCInfo) string {
 	idlSvcName := ri.Invocation().ServiceName()
 	// for combine service, idlSvcName may not be the same as server's service name
 	var isCombineService bool
-	if svcInfo != nil {
+	if svcInfo != nil && len(svcInfo.Extra) > 0 {
 		val, exists := svcInfo.Extra["combine_service"]
 		if exists {
 			isCombineService, _ = val.(bool)
@@ -90,7 +90,22 @@ func (ch *clientTTHeaderHandler) ReadMeta(ctx context.Context, msg remote.Messag
 	}
 	ri := msg.RPCInfo()
 	headers := remote.Headers(msg)
-
+	if !headers.SharedFields() {
+		strInfo := msg.TransInfo().TransStrInfo()
+		bizErr, err := ParseBizStatusErr(strInfo)
+		if err != nil {
+			return ctx, err
+		}
+		if setter := rpcinfo.AsInvocationSetter(ri.Invocation()); setter != nil && bizErr != nil {
+			setter.SetBizStatusErr(bizErr)
+		}
+		if val, ok := strInfo[transmeta.HeaderConnectionReadyToReset]; ok {
+			if ei := rpcinfo.AsTaggable(ri.To()); ei != nil {
+				ei.SetTag(rpcinfo.ConnResetTag, val)
+			}
+		}
+		return ctx, nil
+	}
 	// The peer's drain signal remains valid even if biz-status is malformed.
 	if val := ReadConnResetTag(headers); val != "" {
 		if ei := rpcinfo.AsTaggable(ri.To()); ei != nil {
@@ -105,7 +120,7 @@ func (ch *clientTTHeaderHandler) ReadMeta(ctx context.Context, msg remote.Messag
 		if err != nil {
 			return ctx, err
 		}
-		if setter, ok := ri.Invocation().(rpcinfo.InvocationSetter); ok && bizErr != nil {
+		if setter := rpcinfo.AsInvocationSetter(ri.Invocation()); setter != nil && bizErr != nil {
 			setter.SetBizStatusErr(bizErr)
 		}
 	}
@@ -180,11 +195,15 @@ func (sh *serverTTHeaderHandler) ReadMeta(ctx context.Context, msg remote.Messag
 
 	ci := rpcinfo.AsMutableEndpointInfo(ri.From())
 	if ci != nil {
-		if v := headers.Int(transmeta.FromService); v != "" {
-			ci.SetServiceName(v)
+		if v, ok := headers.IntValueBorrowed(transmeta.FromService); ok && v != "" && ri.From().ServiceName() != v {
+			if owned, ok := headers.IntValue(transmeta.FromService); ok {
+				ci.SetServiceName(owned)
+			}
 		}
-		if v := headers.Int(transmeta.FromMethod); v != "" {
-			ci.SetMethod(v)
+		if v, ok := headers.IntValueBorrowed(transmeta.FromMethod); ok && v != "" && ri.From().Method() != v {
+			if owned, ok := headers.IntValue(transmeta.FromMethod); ok {
+				ci.SetMethod(owned)
+			}
 		}
 	}
 

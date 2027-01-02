@@ -1,8 +1,8 @@
 cloud.google.com/go v0.26.0/go.mod h1:aQUYkXzVsufM+DwF1aE+0xfcU+56JwCaLick0ClmMTw=
 github.com/BurntSushi/toml v0.3.1/go.mod h1:xHWCNGjB5oqiDr8zfno3MHue2Ht5sIBksp03qcyfWMU=
 github.com/bytedance/gopkg v0.1.1/go.mod h1:576VvJ+eJgyCzdjS+c4+77QF3p7ubbtiKARP3TxducM=
-github.com/bytedance/gopkg v0.2.0-proxyless.1 h1:CFW8Mjr4ZlphthR5uUyWUY1MuuAO7xPvOnb5o+jcII8=
-github.com/bytedance/gopkg v0.2.0-proxyless.1/go.mod h1:v1zWfPm21Fb+OsyXN2VAHdL6TBb2L88anLQgdyje6R4=
+github.com/bytedance/gopkg v0.2.0-proxyless.2 h1:XjzRt10ihEVFml3Y8orGNWoNtRXr6gB3ke60Q0dLo54=
+github.com/bytedance/gopkg v0.2.0-proxyless.2/go.mod h1:v1zWfPm21Fb+OsyXN2VAHdL6TBb2L88anLQgdyje6R4=
 github.com/bytedance/sonic v1.15.0 h1:/PXeWFaR5ElNcVE84U0dOHjiMHQOwNIx3K4ymzh/uSE=
 github.com/bytedance/sonic v1.15.0/go.mod h1:tFkWrPz0/CUCLEF4ri4UkHekCIcdnkqXw9VduqpJh0k=
 github.com/bytedance/sonic/loader v0.5.0 h1:gXH3KVnatgY7loH5/TkeVyXPfESoqSBSBEiDd5VjlgE=
@@ -20,8 +20,8 @@ github.com/cloudwego/fastpb v0.0.6/go.mod h1:Bho7aAKBUtT9RPD2cNVkTdx4yQumfSv3If7
 github.com/cloudwego/frugal v0.3.1 h1:dx+jacEWSChinpzpaaJnsdT9ANlMsw6+sNkajeOzh1U=
 github.com/cloudwego/frugal v0.3.1/go.mod h1:pMk46fFyAwUbW7q7lfdK7c6HsD6bWtu6/3Vhz63CgsY=
 github.com/cloudwego/gopkg v0.1.4/go.mod h1:FQuXsRWRsSqJLsMVd5SYzp8/Z1y5gXKnVvRrWUOsCMI=
-github.com/cloudwego/gopkg v0.3.0-proxyless.1 h1:gQgY/jlC+FnZCkH7YqkA0aBpjkT3A+cOzzvHfzMn8/M=
-github.com/cloudwego/gopkg v0.3.0-proxyless.1/go.mod h1:iqZNetS3J3j33O5A55zl8PRtYSEuY15/vYbxAcU/J+I=
+github.com/cloudwego/gopkg v0.3.0-proxyless.2 h1:B7WxtRlgofd/eboOElNwWL799u9hqaMYhOHwqYr9u2U=
+github.com/cloudwego/gopkg v0.3.0-proxyless.2/go.mod h1:m9A6L6YZR0FRwcZdLeTG51w1PPZz/XYrpTTKw0Ri2FQ=
 github.com/cloudwego/localsession v0.2.2 h1:BRY94LTQaF+EWwMmvKRrErWHHD+FS8vfg45PiKiDFgE=
 github.com/cloudwego/localsession v0.2.2/go.mod h1:m3izfxrLeRyayZ0B3aPWB6Y8CVoj7zCXuxa6IuQndfc=
 github.com/cloudwego/netpoll v0.7.2 h1:4qDBGQ6CG2SvEXhZSDxMdtqt/NLDxjAVk0PC/biKiJo=

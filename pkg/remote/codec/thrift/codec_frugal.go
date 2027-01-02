@@ -26,6 +26,7 @@ import (
 
 	"github.com/cloudwego/kitex/internal/utils/safemcache"
 	"github.com/cloudwego/kitex/pkg/remote"
+	"github.com/cloudwego/kitex/pkg/remote/codec"
 	"github.com/cloudwego/kitex/pkg/remote/codec/perrors"
 )
 
@@ -46,17 +47,45 @@ func frugalAvailable(data interface{}) bool {
 func frugalMarshal(out bufiox.Writer, methodName string, msgType remote.MessageType,
 	seqID int32, data interface{},
 ) error {
+	return frugalMarshalWithSize(out, nil, methodName, msgType, seqID, data, -1)
+}
+
+func frugalMarshalWithSize(out bufiox.Writer, fdw codec.FastDirectWriteBuffer, methodName string, msgType remote.MessageType,
+	seqID int32, data interface{}, objectLen int,
+) error {
 	// calculate and malloc message buffer
 	msgBeginLen := thrift.Binary.MessageBeginLength(methodName)
-	objectLen := frugal.EncodedSize(data)
-	buf, err := out.Malloc(msgBeginLen + objectLen)
+	if objectLen < 0 {
+		var ok bool
+		objectLen, ok = takePreparedPayloadSize(out)
+		if !ok {
+			objectLen = frugal.EncodedSize(data)
+		}
+	}
+	var (
+		buf []byte
+		err error
+	)
+	if fdw != nil {
+		buf, err = fdw.Malloc(msgBeginLen + objectLen)
+	} else {
+		buf, err = out.Malloc(msgBeginLen + objectLen)
+	}
 	if err != nil {
 		return perrors.NewProtocolErrorWithMsg(fmt.Sprintf("thrift marshal, Malloc failed: %s", err.Error()))
+	}
+	offset := thrift.Binary.WriteMessageBegin(buf, methodName, thrift.TMessageType(msgType), seqID)
+	if fdw != nil {
+		mallocLen := fdw.WrittenLen()
+		_, err = frugal.EncodeObject(buf[offset:], fdw, data)
+		if err != nil {
+			return perrors.NewProtocolErrorWithMsg(fmt.Sprintf("thrift marshal, Encode failed: %s", err.Error()))
+		}
+		return fdw.MallocAck(mallocLen)
 	}
 	mallocLen := out.WrittenLen()
 
 	// encode message
-	offset := thrift.Binary.WriteMessageBegin(buf, methodName, thrift.TMessageType(msgType), seqID)
 	nw, _ := out.(remote.NocopyWrite)
 	_, err = frugal.EncodeObject(buf[offset:], nw, data)
 	if err != nil {

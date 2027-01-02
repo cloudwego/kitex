@@ -3,6 +3,7 @@ package remote
 import (
 	"context"
 	"encoding/binary"
+	"math/bits"
 	"unsafe"
 
 	"github.com/bytedance/gopkg/cloud/metainfo"
@@ -30,6 +31,9 @@ type sharedFields struct {
 	// whole wire section; returned strings stay immutable after reset because
 	// their backing array lives as long as any substring references it.
 	ownedArena []byte
+	// ownedSlab is an independent 4 KiB noscan slab backing ownedArena
+	// (capped at 256 B per slice) and small AppendStringPairsOwned buffers.
+	ownedSlab []byte
 	// metaSlab is a bounded reusable noscan byte slab used by ReadServerMetaInfo
 	// to amortize per-request string arena allocations across pooled messages.
 	metaSlab []byte
@@ -49,7 +53,11 @@ func (s *sharedFields) reset() {
 	s.strBatch = false
 	s.strBatchFailed = false
 	s.strIndex = nil
-	s.ownedArena = nil
+	if cap(s.ownedArena) <= 256 && cap(s.ownedArena)-len(s.ownedArena) > 0 {
+		s.ownedArena = s.ownedArena[len(s.ownedArena):len(s.ownedArena):cap(s.ownedArena)]
+	} else {
+		s.ownedArena = nil
+	}
 	s.metaHits = s.metaHits[:0]
 	for i := range s.metaEntries {
 		s.metaEntries[i] = metainfo.Entry{}
@@ -83,6 +91,8 @@ func (s *sharedFields) bindNative(data []byte, infoSize int, shortKeys, metaMask
 	}
 	b.data = data
 	b.native = true
+	b.extSlotsUnreliable = true
+	b.hasForwardMeta = count > 0
 	b.used = true
 	b.grown = false
 	b.dataEnd = dataEnd
@@ -97,11 +107,17 @@ func (s *sharedFields) bindNative(data []byte, infoSize int, shortKeys, metaMask
 	b.metaMaskExtValid = metaMaskExtValid && count <= 256
 	b.metaMaskCount = count
 	b.idlServiceEntry = 0
+	b.idlServiceKnown = false
 	if idlServiceEntryValid && idlServiceEntry >= 0 && idlServiceEntry < count && count < 65536 {
 		b.idlServiceEntry = uint16(idlServiceEntry + 1)
+		b.idlServiceKnown = true
 	}
 	s.strIndex = nil
-	s.ownedArena = nil
+	if cap(s.ownedArena) <= 256 && cap(s.ownedArena)-len(s.ownedArena) > 0 {
+		s.ownedArena = s.ownedArena[len(s.ownedArena):len(s.ownedArena):cap(s.ownedArena)]
+	} else {
+		s.ownedArena = nil
+	}
 	return true
 }
 
@@ -114,6 +130,9 @@ func (s *sharedFields) sync() {
 	}
 	if b.count != oldCount {
 		b.idlServiceEntry = 0
+		b.idlServiceKnown = false
+		b.hasForwardMeta = true
+		b.extSlotsUnreliable = true
 	}
 	if b.metaMaskValid || b.metaMaskExtValid {
 		// The native writer appends entries; fold the new indices into the
@@ -127,7 +146,7 @@ func (s *sharedFields) sync() {
 			// positions and only the newly appended entries need folding.
 			for j := b.metaMaskCount; j < b.count; j++ {
 				e := s.entry(j)
-				if binary.LittleEndian.Uint32(e[4:]) != 0 || binary.LittleEndian.Uint16(e) != strKind {
+				if binary.LittleEndian.Uint16(e) != strKind {
 					continue
 				}
 				if _, _, ok := metaKeyCategory(s.span(e[8:])); ok {
@@ -213,14 +232,23 @@ func (s *sharedFields) owned(p []byte) string {
 		// keep it alive on their own. Growing in place with copy() would
 		// duplicate bytes that are never read again; switch to a fresh
 		// independent chunk instead.
-		nextCap := cap(s.ownedArena) * 2
-		if nextCap < 256 {
-			nextCap = 256
+		if size <= 256 {
+			const ownedSlabSize = 4096
+			if len(s.ownedSlab) < 256 {
+				s.ownedSlab = make([]byte, ownedSlabSize)
+			}
+			s.ownedArena = s.ownedSlab[:0:256]
+			s.ownedSlab = s.ownedSlab[256:]
+		} else {
+			nextCap := cap(s.ownedArena) * 2
+			if nextCap < 256 {
+				nextCap = 256
+			}
+			if nextCap < size {
+				nextCap = size
+			}
+			s.ownedArena = make([]byte, 0, nextCap)
 		}
-		if nextCap < size {
-			nextCap = size
-		}
-		s.ownedArena = make([]byte, 0, nextCap)
 	}
 	start := len(s.ownedArena)
 	s.ownedArena = append(s.ownedArena, data[offset:offset+size]...)
@@ -243,63 +271,124 @@ func shortKeyBit(key string) uint64 {
 }
 
 func (s *sharedFields) find(integer bool, id uint16, key string) []byte {
-	if integer && id < headerBlockIntSlots && len(s.block.data) != 0 {
-		at := int(binary.LittleEndian.Uint16(s.block.data[headerBlockSlots+2*int(id):]))
+	if integer {
+		return s.findInt(id)
+	}
+	return s.findString(key)
+}
+
+func (s *sharedFields) findInt(id uint16) []byte {
+	b := &s.block
+	if b.count == 0 || len(b.data) == 0 {
+		return nil
+	}
+	if id < headerBlockIntSlots {
+		at := int(binary.LittleEndian.Uint16(b.data[headerBlockSlots+2*int(id):]))
 		if at != 0 {
 			return s.entry(at - 1)
 		}
 		return nil
 	}
-	strKind, intKind := s.kinds()
-	kind := strKind
-	if integer {
-		kind = intKind
-	}
-	if !integer && len(s.block.data) != 0 {
-		// Fixed string keys keep a slot in the block head; hit it before the
-		// linear scan. The slot table stores the latest entry per key.
-		if slot := headerBlockStringSlot(key); slot >= headerBlockIntSlots {
-			if at := int(binary.LittleEndian.Uint16(s.block.data[headerBlockSlots+2*slot:])); at == 0 {
-				return nil
-			} else {
-				e := s.entry(at - 1)
-				if binary.LittleEndian.Uint16(e) == kind && s.span(e[8:]) == key {
-					return e
-				}
-				return nil
-			}
+	_, intKind := s.kinds()
+	for i := b.count - 1; i >= 0; i-- {
+		e := s.entry(i)
+		if binary.LittleEndian.Uint16(e) == intKind && binary.LittleEndian.Uint16(e[2:]) == id {
+			return e
 		}
 	}
-	if !integer && key == idlServiceHeaderKey && len(s.block.data) != 0 && s.block.idlServiceEntry != 0 {
-		idx := int(s.block.idlServiceEntry) - 1
-		if idx < s.block.count {
-			e := s.entry(idx)
-			if binary.LittleEndian.Uint16(e) == kind && s.span(e[8:]) == key {
+	return nil
+}
+
+func (s *sharedFields) findString(key string) []byte {
+	b := &s.block
+	if b.count == 0 || len(b.data) == 0 {
+		return nil
+	}
+	strKind, _ := s.kinds()
+	// Fixed string keys keep a slot in the block head; hit it before the
+	// linear scan. The slot table stores the latest entry per key.
+	if slot := headerBlockStringSlot(key); slot >= headerBlockIntSlots {
+		if at := int(binary.LittleEndian.Uint16(b.data[headerBlockSlots+2*slot:])); at != 0 {
+			e := s.entry(at - 1)
+			if binary.LittleEndian.Uint16(e) == strKind && s.span(e[8:]) == key {
 				return e
 			}
+			return nil
+		}
+		if slot < headerBlockBaseSlotLimit || !b.extSlotsUnreliable {
+			return nil
 		}
 	}
-	if !integer && s.strIndex != nil && s.strIndex.total == s.block.count {
+	isIDL := key == idlServiceHeaderKey
+	if isIDL {
+		if b.idlServiceEntry != 0 {
+			idx := int(b.idlServiceEntry) - 1
+			if idx < b.count {
+				e := s.entry(idx)
+				if binary.LittleEndian.Uint16(e) == strKind && s.span(e[8:]) == key {
+					return e
+				}
+			}
+		} else if b.idlServiceKnown {
+			return nil
+		}
+	}
+	if s.strIndex != nil && s.strIndex.total == b.count {
 		return s.strIndex.find(s, key)
 	}
-	if !integer && s.block.shortKeysKnown && len(key) > 0 && len(key) <= 8 && s.block.shortKeys&shortKeyBit(key) == 0 {
+	if b.shortKeysKnown && len(key) > 0 && len(key) <= 8 && b.shortKeys&shortKeyBit(key) == 0 {
 		if wireHeaderDiagEnabled {
 			wireHeaderStats.shortKeyMisses.Add(1)
+		}
+		return nil
+	}
+	klen := uint32(len(key))
+	// Non-RPC_ keys can never have a metaMask bit set, so skip all metainfo
+	// entries in O(words) when the mask covers the full block.
+	skipMeta := (len(key) < 12 || key[:4] != "RPC_") &&
+		b.count <= 256 && ((b.count <= 64 && b.metaMaskValid) || b.metaMaskExtValid)
+	if skipMeta {
+		for word := (b.count - 1) >> 6; word >= 0; word-- {
+			inv := ^b.metaMaskWord(word)
+			if word == (b.count-1)>>6 {
+				if rem := b.count & 63; rem != 0 {
+					inv &= (uint64(1) << uint(rem)) - 1
+				}
+			}
+			for inv != 0 {
+				bit := 63 - bits.LeadingZeros64(inv)
+				inv &^= uint64(1) << uint(bit)
+				i := word*64 + bit
+				e := s.entry(i)
+				if binary.LittleEndian.Uint32(e[12:]) == klen && binary.LittleEndian.Uint16(e) == strKind && s.span(e[8:]) == key {
+					if isIDL && i < 65535 {
+						b.idlServiceEntry = uint16(i + 1)
+						b.idlServiceKnown = true
+					}
+					return e
+				}
+			}
+		}
+		if isIDL {
+			b.idlServiceKnown = true
 		}
 		return nil
 	}
 	// Scan backwards: the block appends entries in wire order and a duplicate
 	// key must resolve to the last occurrence, matching the full TTHeader
 	// decoder and the fixed slot table (which also stores the latest entry).
-	for i := s.block.count - 1; i >= 0; i-- {
+	for i := b.count - 1; i >= 0; i-- {
 		e := s.entry(i)
-		if binary.LittleEndian.Uint16(e) == kind &&
-			((integer && binary.LittleEndian.Uint16(e[2:]) == id) || (!integer && s.span(e[8:]) == key)) {
-			if !integer && key == idlServiceHeaderKey && i < 65535 {
-				s.block.idlServiceEntry = uint16(i + 1)
+		if binary.LittleEndian.Uint32(e[12:]) == klen && binary.LittleEndian.Uint16(e) == strKind && s.span(e[8:]) == key {
+			if isIDL && i < 65535 {
+				b.idlServiceEntry = uint16(i + 1)
+				b.idlServiceKnown = true
 			}
 			return e
 		}
+	}
+	if isIDL {
+		b.idlServiceKnown = true
 	}
 	return nil
 }
@@ -388,44 +477,108 @@ func (s *sharedFields) setStringPairs(kvs []string) bool {
 	s.sync()
 	b := &s.block
 	strKind, _ := s.kinds()
+	pairCount := len(kvs) / 2
+	if pairCount > 0 && b.count+pairCount <= headerBlockMaxEntries {
+		total := pairCount * headerBlockEntrySize
+		valid := true
+		for i := 0; i+1 < len(kvs); i += 2 {
+			kl, vl := len(kvs[i]), len(kvs[i+1])
+			if kl > 16<<20 || vl > 16<<20 {
+				valid = false
+				break
+			}
+			total += kl + vl
+			if total > headerBlockMaxSize {
+				valid = false
+				break
+			}
+		}
+		if valid && b.ensure(total) {
+			data := b.data
+			for i := 0; i+1 < len(kvs); i += 2 {
+				key, value := kvs[i], kvs[i+1]
+				slot := headerBlockStringSlot(key)
+				var e []byte
+				if slot >= headerBlockIntSlots && (slot < headerBlockBaseSlotLimit || !b.extSlotsUnreliable) {
+					if at := int(binary.LittleEndian.Uint16(data[headerBlockSlots+2*slot:])); at != 0 {
+						cand := s.entry(at - 1)
+						if binary.LittleEndian.Uint16(cand) == strKind && s.span(cand[8:]) == key {
+							e = cand
+						}
+					}
+				} else {
+					e = s.findString(key)
+				}
+				if e != nil && binary.LittleEndian.Uint32(e[4:]) == 0 && s.span(e[16:]) == value {
+					continue
+				}
+				var valueAt uint32
+				if e == nil {
+					var ok bool
+					valueAt, ok = b.append(strKind, 0, 0, key, value, slot)
+					if !ok {
+						return false
+					}
+				} else {
+					valueAt = b.put(value)
+					binary.LittleEndian.PutUint32(e[4:], 0)
+					binary.LittleEndian.PutUint32(e[16:], valueAt)
+					binary.LittleEndian.PutUint32(e[20:], uint32(len(value)))
+				}
+				if !s.response {
+					metadata := uint8(0)
+					if slot == headerBlockIntSlots+11 {
+						metadata = 16
+					} else if slot == headerBlockIntSlots+3 {
+						metadata = 17
+					}
+					if metadata > 0 && metadata <= headerBlockMetadataFields {
+						b.setMetadata(int(metadata-1), valueAt, len(value))
+					}
+				}
+			}
+			return b.seal() != nil
+		}
+	}
 	for i := 0; i+1 < len(kvs); i += 2 {
 		key, value := kvs[i], kvs[i+1]
 		if len(key) > 16<<20 || len(value) > 16<<20 {
 			return false
 		}
-		e := s.find(false, 0, key)
+		slot := headerBlockStringSlot(key)
+		e := s.findString(key)
 		active := e != nil && binary.LittleEndian.Uint32(e[4:]) == 0
 		if active && s.span(e[16:]) == value {
 			continue
 		}
+		var valueAt uint32
 		if e == nil {
-			if _, ok := b.append(strKind, 0, 0, key, value, headerBlockStringSlot(key)); !ok {
+			var ok bool
+			if valueAt, ok = b.append(strKind, 0, 0, key, value, slot); !ok {
 				return false
 			}
-			e = s.entry(b.count - 1)
 		} else {
 			before := len(b.data)
 			if !b.ensure(len(value)) {
 				return false
 			}
 			if len(b.data) != before {
-				e = s.find(false, 0, key)
+				e = s.findString(key)
 			}
-			offset := b.put(value)
+			valueAt = b.put(value)
 			binary.LittleEndian.PutUint32(e[4:], 0)
-			binary.LittleEndian.PutUint32(e[16:], offset)
+			binary.LittleEndian.PutUint32(e[16:], valueAt)
 			binary.LittleEndian.PutUint32(e[20:], uint32(len(value)))
 		}
 		if !s.response {
 			metadata := uint8(0)
-			if key == ttheader.GDPRToken {
+			if slot == headerBlockIntSlots+11 {
 				metadata = 16
-			}
-			if key == "RPC_TRANSIT_secondary-acl-token" {
+			} else if slot == headerBlockIntSlots+3 {
 				metadata = 17
 			}
 			if metadata > 0 && metadata <= headerBlockMetadataFields {
-				b.setMetadata(int(metadata-1), binary.LittleEndian.Uint32(e[16:]), len(value))
+				b.setMetadata(int(metadata-1), valueAt, len(value))
 			}
 		}
 	}

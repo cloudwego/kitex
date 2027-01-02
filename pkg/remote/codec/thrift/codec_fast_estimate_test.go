@@ -54,6 +54,7 @@ func (m *sizeFastMsg) FastRead([]byte) (int, error) { return 0, nil }
 // the direct response path relies on to discard an oversized reservation. The
 // scratch path always mallocs the exact used size, so its ack is a no-op.
 type ackWriter struct {
+	remote.ByteBuffer
 	buf []byte
 	wl  int
 }
@@ -112,7 +113,7 @@ func (w *ackWriter) WriteDirect(buf []byte, remainCap int) error {
 	return nil
 }
 
-func (w *ackWriter) Bytes() []byte { return w.buf[:w.wl] }
+func (w *ackWriter) rawBytes() []byte { return w.buf[:w.wl] }
 
 func (w *ackWriter) FastMarshalDirectSafe() {}
 
@@ -122,15 +123,18 @@ var (
 )
 
 // unmarkedWriter implements NocopyWrite without opting into the direct path.
-type unmarkedWriter struct{ w *ackWriter }
+type unmarkedWriter struct {
+	remote.ByteBuffer
+	w *ackWriter
+}
 
 func (w *unmarkedWriter) Malloc(n int) ([]byte, error) { return w.w.Malloc(n) }
 func (w *unmarkedWriter) WriteBinary(bs []byte) (int, error) {
 	return w.w.WriteBinary(bs)
 }
-func (w *unmarkedWriter) WrittenLen() int           { return w.w.WrittenLen() }
-func (w *unmarkedWriter) Flush() error              { return nil }
-func (w *unmarkedWriter) MallocAck(n int) error     { return w.w.MallocAck(n) }
+func (w *unmarkedWriter) WrittenLen() int       { return w.w.WrittenLen() }
+func (w *unmarkedWriter) Flush() error          { return nil }
+func (w *unmarkedWriter) MallocAck(n int) error { return w.w.MallocAck(n) }
 func (w *unmarkedWriter) WriteDirect(b []byte, r int) error {
 	return w.w.WriteDirect(b, r)
 }
@@ -140,15 +144,15 @@ var _ remote.NocopyWrite = (*unmarkedWriter)(nil)
 func marshalFastMsg(t *testing.T, msg thrift.FastCodec) []byte {
 	t.Helper()
 	w := newAckWriter()
-	if err := fastMarshal(w, "size", remote.Reply, 7, msg); err != nil {
+	if err := fastMarshal(w, "size", remote.Reply, 7, msg, true); err != nil {
 		t.Fatalf("fastMarshal: %v", err)
 	}
-	return append([]byte(nil), w.Bytes()...)
+	return append([]byte(nil), w.rawBytes()...)
 }
 
 func resetFastMarshalHints() {
 	fastMarshalHints = sync.Map{}
-	fastMarshalRecent.Store(nil)
+	fastMarshalTable.Store(nil)
 	atomic.StoreInt64(&fastMarshalHits, 0)
 	atomic.StoreInt64(&fastMarshalFallbacks, 0)
 	atomic.StoreInt64(&fastMarshalRetries, 0)
@@ -227,10 +231,10 @@ func TestFastMarshalDirectFallsBackOnGrowth(t *testing.T) {
 
 func marshalFastMsgErr(msg thrift.FastCodec) ([]byte, error) {
 	w := newAckWriter()
-	if err := fastMarshal(w, "size", remote.Reply, 7, msg); err != nil {
+	if err := fastMarshal(w, "size", remote.Reply, 7, msg, true); err != nil {
 		return nil, err
 	}
-	return append([]byte(nil), w.Bytes()...), nil
+	return append([]byte(nil), w.rawBytes()...), nil
 }
 
 // TestFastMarshalDirectRecoversAfterLarge covers the P2 regression: a
@@ -245,19 +249,19 @@ func TestFastMarshalDirectRecoversAfterLarge(t *testing.T) {
 		marshalFastMsg(t, &sizeFastMsg{n: small})
 		before := atomic.LoadInt64(&fastMarshalHits)
 		marshalFastMsg(t, &sizeFastMsg{n: large})
-		for i := 0; i < 32; i++ {
+		for i := 0; i < 8*fastMarshalBaseRecoverHits; i++ {
 			got := marshalFastMsg(t, &sizeFastMsg{n: small})
 			if want := thrift.Binary.MessageBeginLength("size") + small; len(got) != want {
 				t.Fatalf("large=%d small response = %d bytes, want %d", large, len(got), want)
 			}
 		}
 		hits := atomic.LoadInt64(&fastMarshalHits) - before
-		if hits < 32 {
-			t.Fatalf("large=%d: small responses hit %d/32 times after the large response", large, hits)
+		if hits < 8*fastMarshalBaseRecoverHits {
+			t.Fatalf("large=%d: small responses hit %d/%d times after the large response", large, hits, 8*fastMarshalBaseRecoverHits)
 		}
 		key := reflect.TypeOf(&sizeFastMsg{})
-		if h, ok := fastMarshalHint(key); !ok || h > 4*small {
-			t.Fatalf("large=%d: hint = %d, want <= %d", large, h, 4*small)
+		if _, h, ok := fastMarshalHint(key); !ok || h > fastMarshalMinDecaySize {
+			t.Fatalf("large=%d: hint = %d, want <= %d", large, h, fastMarshalMinDecaySize)
 		}
 	}
 }
@@ -313,10 +317,10 @@ func TestFastMarshalDirectRequiresVerifiedWriter(t *testing.T) {
 	msg := &nocopyStringMsg{s: string(bytes.Repeat([]byte("y"), 32<<10))}
 	encode := func() []byte {
 		w := &unmarkedWriter{w: newAckWriter()}
-		if err := fastMarshal(w, "size", remote.Reply, 7, msg); err != nil {
+		if err := fastMarshal(w, "size", remote.Reply, 7, msg, true); err != nil {
 			t.Fatalf("fastMarshal: %v", err)
 		}
-		return append([]byte(nil), w.w.Bytes()...)
+		return append([]byte(nil), w.w.rawBytes()...)
 	}
 	first := encode()
 	second := encode()
@@ -326,7 +330,424 @@ func TestFastMarshalDirectRequiresVerifiedWriter(t *testing.T) {
 	if hits := atomic.LoadInt64(&fastMarshalHits); hits != 0 {
 		t.Fatalf("unmarked NocopyWrite used direct path %d times", hits)
 	}
-	if h, ok := fastMarshalHint(reflect.TypeOf(msg)); ok {
+	if _, h, ok := fastMarshalHint(reflect.TypeOf(msg)); ok {
 		t.Fatalf("unmarked NocopyWrite stored direct hint %d", h)
+	}
+}
+
+func TestFastMarshalDirectSmallSteadyAnd8KiBDecay(t *testing.T) {
+	setFastMarshalMode(t, true)
+	resetFastMarshalHints()
+	const small = 1024
+	key := reflect.TypeOf(&sizeFastMsg{})
+	for i := 0; i < 64; i++ {
+		marshalFastMsg(t, &sizeFastMsg{n: small})
+	}
+	e, hint, ok := fastMarshalHint(key)
+	if !ok || hint <= 0 {
+		t.Fatalf("hint missing after steady small: ok=%v hint=%d", ok, hint)
+	}
+	if got := atomic.LoadInt32(&e.smallStreak); got != 0 {
+		t.Fatalf("steady small streak = %d, want 0", got)
+	}
+	const large = 16 << 10
+	marshalFastMsg(t, &sizeFastMsg{n: large})
+	for i := 0; i < fastMarshalBaseRecoverHits; i++ {
+		marshalFastMsg(t, &sizeFastMsg{n: small})
+	}
+	e, hint, ok = fastMarshalHint(key)
+	if !ok || hint > fastMarshalMinDecaySize {
+		t.Fatalf("hint = %d after >8KiB decay, want <= %d", hint, fastMarshalMinDecaySize)
+	}
+	if got := atomic.LoadInt32(&e.smallStreak); got != 0 {
+		t.Fatalf("decayed streak = %d, want 0", got)
+	}
+}
+
+// capAckWriter models a writer backed by a pre-allocated reusable block (like
+// ingressio.writeBuffer's 256 KiB block) and implements the optional
+// fastMarshalDirectCapWriter extension.
+type capAckWriter struct {
+	*ackWriter
+	blockCap    int
+	extraAllocs int
+}
+
+func newCapAckWriter() *capAckWriter {
+	return &capAckWriter{ackWriter: newAckWriter(), blockCap: 256 << 10}
+}
+
+func (w *capAckWriter) DirectFreeCap() int {
+	if rem := w.blockCap - w.wl; rem > 0 {
+		return rem
+	}
+	return 0
+}
+
+func (w *capAckWriter) Malloc(n int) ([]byte, error) {
+	if n > 0 && w.wl+n > w.blockCap {
+		w.extraAllocs++
+	}
+	return w.ackWriter.Malloc(n)
+}
+
+var _ fastMarshalDirectCapWriter = (*capAckWriter)(nil)
+
+// exactFastMarshal builds the expected wire bytes without any estimate path.
+func exactFastMarshal(t *testing.T, msg thrift.FastCodec) []byte {
+	t.Helper()
+	begin := thrift.Binary.MessageBeginLength("size")
+	buf := make([]byte, begin+msg.BLength())
+	off := thrift.Binary.WriteMessageBegin(buf, "size", thrift.TMessageType(remote.Reply), 7)
+	if n := msg.FastWriteNocopy(buf[off:], nil); n != msg.BLength() {
+		t.Fatalf("exact encode wrote %d bytes, want %d", n, msg.BLength())
+	}
+	return buf
+}
+
+// TestFastMarshalDirectCapWriterZeroPanicBimodal covers Layer 1: a writer that
+// advertises its zero-cost free capacity serves a bimodal workload (including
+// the cold first request and zero-copy linked strings) with zero retries,
+// zero fallbacks and zero cross-block allocations.
+func TestFastMarshalDirectCapWriterZeroPanicBimodal(t *testing.T) {
+	setFastMarshalMode(t, true)
+	resetFastMarshalHints()
+	w := newCapAckWriter()
+	const (
+		small = 1024
+		large = 24 << 10
+	)
+	smallStr := string(bytes.Repeat([]byte("a"), small))
+	largeStr := string(bytes.Repeat([]byte("b"), large))
+	for i := 0; i < 1000; i++ {
+		size := small
+		if i%10 >= 7 {
+			size = large
+		}
+		var msg thrift.FastCodec
+		if i%2 == 0 {
+			msg = &sizeFastMsg{n: size}
+		} else if size == small {
+			msg = &nocopyStringMsg{s: smallStr}
+		} else {
+			msg = &nocopyStringMsg{s: largeStr}
+		}
+		w.wl = 0
+		if err := fastMarshal(w, "size", remote.Reply, 7, msg, true); err != nil {
+			t.Fatalf("iteration %d: fastMarshal: %v", i, err)
+		}
+		got := append([]byte(nil), w.rawBytes()...)
+		want := exactFastMarshal(t, msg)
+		if !bytes.Equal(got, want) {
+			t.Fatalf("iteration %d: output differs: got %d bytes, want %d bytes", i, len(got), len(want))
+		}
+	}
+	if n := atomic.LoadInt64(&fastMarshalRetries); n != 0 {
+		t.Fatalf("retries = %d, want 0", n)
+	}
+	if n := atomic.LoadInt64(&fastMarshalFallbacks); n != 0 {
+		t.Fatalf("fallbacks = %d, want 0", n)
+	}
+	if w.extraAllocs != 0 {
+		t.Fatalf("extraAllocs = %d, want 0", w.extraAllocs)
+	}
+	for _, msg := range []thrift.FastCodec{&sizeFastMsg{}, &nocopyStringMsg{}} {
+		e, hint, ok := fastMarshalHint(reflect.TypeOf(msg))
+		if !ok || hint <= 0 {
+			t.Fatalf("%T hint missing after bimodal run: ok=%v hint=%d", msg, ok, hint)
+		}
+		if got := atomic.LoadInt32(&e.smallStreak); got != 0 {
+			t.Fatalf("%T smallStreak = %d, want 0", msg, got)
+		}
+	}
+}
+
+// TestFastMarshalDirectCapWriterLargeDecaysToFreeCap covers the handoff
+// between Layer 1 and Layer 2: after an oversized response crosses the block,
+// an adaptive streak halves the hint back to the writer's free capacity and
+// stops there instead of decaying all the way to the observed 1 KiB payload.
+func TestFastMarshalDirectCapWriterLargeDecaysToFreeCap(t *testing.T) {
+	setFastMarshalMode(t, true)
+	resetFastMarshalHints()
+	w := newCapAckWriter()
+	const (
+		blockCap = 256 << 10
+		small    = 1024
+	)
+	encode := func(msg thrift.FastCodec) []byte {
+		w.wl = 0
+		if err := fastMarshal(w, "size", remote.Reply, 7, msg, true); err != nil {
+			t.Fatalf("fastMarshal: %v", err)
+		}
+		got := append([]byte(nil), w.rawBytes()...)
+		if want := exactFastMarshal(t, msg); !bytes.Equal(got, want) {
+			t.Fatalf("output differs: got %d bytes, want %d bytes", len(got), len(want))
+		}
+		return got
+	}
+	encode(&sizeFastMsg{n: 400 << 10})
+	for i := 0; i < fastMarshalBaseRecoverHits; i++ {
+		encode(&sizeFastMsg{n: small})
+	}
+	key := reflect.TypeOf(&sizeFastMsg{})
+	_, hint, ok := fastMarshalHint(key)
+	if !ok {
+		t.Fatalf("hint missing")
+	}
+	if hint > blockCap {
+		t.Fatalf("hint = %d after decay, want <= %d", hint, blockCap)
+	}
+	if hint < blockCap-128 {
+		t.Fatalf("hint = %d decayed below free cap, want >= %d", hint, blockCap-128)
+	}
+	allocsBefore := w.extraAllocs
+	retries := atomic.LoadInt64(&fastMarshalRetries)
+	encode(&sizeFastMsg{n: 40 << 10})
+	encode(&sizeFastMsg{n: small})
+	if got := atomic.LoadInt64(&fastMarshalRetries); got != retries {
+		t.Fatalf("40 KiB response retried: %d -> %d", retries, got)
+	}
+	if w.extraAllocs != allocsBefore {
+		t.Fatalf("post-decay extraAllocs = %d -> %d, want no cross-block spill", allocsBefore, w.extraAllocs)
+	}
+}
+
+// TestFastMarshalDirectCapWriterNearBlockNoSpill verifies that a payload near
+// freePayload (where payload + slack > freePayload) stays within the pre-allocated
+// block and does not spill subsequent responses into extra allocations.
+func TestFastMarshalDirectCapWriterNearBlockNoSpill(t *testing.T) {
+	setFastMarshalMode(t, true)
+	resetFastMarshalHints()
+	w := newCapAckWriter()
+	const (
+		nearBlock = 254 << 10
+		small     = 1024
+		mid       = 100 << 10
+	)
+	encode := func(msg thrift.FastCodec) {
+		w.wl = 0
+		if err := fastMarshal(w, "size", remote.Reply, 7, msg, true); err != nil {
+			t.Fatalf("fastMarshal: %v", err)
+		}
+		got := append([]byte(nil), w.rawBytes()...)
+		if want := exactFastMarshal(t, msg); !bytes.Equal(got, want) {
+			t.Fatalf("output differs for payload %d: got %d bytes, want %d bytes", msg.BLength(), len(got), len(want))
+		}
+	}
+	encode(&sizeFastMsg{n: nearBlock})
+	encode(&sizeFastMsg{n: small})
+	encode(&sizeFastMsg{n: mid})
+	if w.extraAllocs != 0 {
+		t.Fatalf("extraAllocs = %d, want 0", w.extraAllocs)
+	}
+	if n := atomic.LoadInt64(&fastMarshalRetries); n != 0 {
+		t.Fatalf("retries = %d, want 0", n)
+	}
+	if n := atomic.LoadInt64(&fastMarshalFallbacks); n != 0 {
+		t.Fatalf("fallbacks = %d, want 0", n)
+	}
+}
+
+// TestFastMarshalDirectConcurrentDecay verifies that concurrent goroutines
+// hitting small responses still deterministically trigger hint decay without
+// skipping the threshold on counter races.
+func TestFastMarshalDirectConcurrentDecay(t *testing.T) {
+	setFastMarshalMode(t, true)
+	resetFastMarshalHints()
+	const (
+		large = 64 << 10
+		small = 1024
+	)
+	w0 := newAckWriter()
+	if err := fastMarshal(w0, "size", remote.Reply, 7, &sizeFastMsg{n: large}, true); err != nil {
+		t.Fatal(err)
+	}
+	const goroutines = 16
+	iters := 4 * fastMarshalBaseRecoverHits
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for g := 0; g < goroutines; g++ {
+		go func() {
+			defer wg.Done()
+			w := newAckWriter()
+			msg := &sizeFastMsg{n: small}
+			for i := 0; i < iters; i++ {
+				w.wl = 0
+				if err := fastMarshal(w, "size", remote.Reply, 7, msg, true); err != nil {
+					t.Errorf("fastMarshal: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	key := reflect.TypeOf(&sizeFastMsg{})
+	_, hint, ok := fastMarshalHint(key)
+	if !ok || hint > fastMarshalMinDecaySize {
+		t.Fatalf("hint after concurrent small hits = %d (ok=%v), want <= %d", hint, ok, fastMarshalMinDecaySize)
+	}
+}
+
+// TestFastMarshalDirectBimodalRetryBackoff covers Layer 2 on writers without
+// free capacity: a bounds-panic retry after a decay backs off recoverHits so a
+// bimodal workload converges to near-zero retries without manual tuning.
+func TestFastMarshalDirectBimodalRetryBackoff(t *testing.T) {
+	setFastMarshalMode(t, true)
+	resetFastMarshalHints()
+	w := newAckWriter()
+	const (
+		small = 1024
+		large = 24 << 10
+	)
+	encode := func(msg thrift.FastCodec) {
+		w.wl = 0
+		if err := fastMarshal(w, "size", remote.Reply, 7, msg, true); err != nil {
+			t.Fatalf("fastMarshal: %v", err)
+		}
+		got := append([]byte(nil), w.rawBytes()...)
+		if want := exactFastMarshal(t, msg); !bytes.Equal(got, want) {
+			t.Fatalf("output differs for payload %d: got %d bytes, want %d bytes", msg.BLength(), len(got), len(want))
+		}
+	}
+	for round := 0; round < 20; round++ {
+		for i := 0; i < 40; i++ {
+			encode(&sizeFastMsg{n: small})
+		}
+		encode(&sizeFastMsg{n: large})
+	}
+	key := reflect.TypeOf(&sizeFastMsg{})
+	e, _, ok := fastMarshalHint(key)
+	if !ok {
+		t.Fatalf("hint missing")
+	}
+	if got := atomic.LoadInt32(&e.recoverHits); got <= fastMarshalBaseRecoverHits {
+		t.Fatalf("recoverHits = %d, want > %d", got, fastMarshalBaseRecoverHits)
+	}
+	if got := atomic.LoadInt64(&fastMarshalRetries); got > 3 {
+		t.Fatalf("retries = %d, want <= 3", got)
+	}
+}
+
+// TestFastMarshalDirectCapWriterOversizeAnd2MiBNoThrash verifies that:
+// (a) >fastMarshalMaxEstimate (2 MiB) retries never falsely double recoverHits, and
+// (b) on a 256 KiB cap writer, spilling hints (500 KiB / 1 MiB) decay back inside
+// the primary block in <= 16 small hits (ahead of ingressio's writeSmallStreak).
+func TestFastMarshalDirectCapWriterOversizeAnd2MiBNoThrash(t *testing.T) {
+	setFastMarshalMode(t, true)
+	resetFastMarshalHints()
+	w := newCapAckWriter()
+	const (
+		blockCap = 256 << 10
+		small    = 1024
+	)
+	encode := func(msg thrift.FastCodec) {
+		w.wl = 0
+		if err := fastMarshal(w, "size", remote.Reply, 7, msg, true); err != nil {
+			t.Fatalf("fastMarshal: %v", err)
+		}
+		got := append([]byte(nil), w.rawBytes()...)
+		if want := exactFastMarshal(t, msg); !bytes.Equal(got, want) {
+			t.Fatalf("output differs for payload %d: got %d bytes, want %d bytes", msg.BLength(), len(got), len(want))
+		}
+	}
+	key := reflect.TypeOf(&sizeFastMsg{})
+	// Repeat 2 MiB + small responses; recoverHits must stay at base (32).
+	for round := 0; round < 6; round++ {
+		encode(&sizeFastMsg{n: 2 << 20})
+		for i := 0; i < 16; i++ {
+			encode(&sizeFastMsg{n: small})
+		}
+	}
+	e, hint, ok := fastMarshalHint(key)
+	if !ok {
+		t.Fatal("hint missing")
+	}
+	if got := atomic.LoadInt32(&e.recoverHits); got != fastMarshalBaseRecoverHits {
+		t.Fatalf("2 MiB retries doubled recoverHits: got %d, want %d", got, fastMarshalBaseRecoverHits)
+	}
+	if hint > blockCap {
+		t.Fatalf("hint after 16 small hits = %d, want <= %d", hint, blockCap)
+	}
+	allocsBefore := w.extraAllocs
+	encode(&sizeFastMsg{n: small})
+	if w.extraAllocs != allocsBefore {
+		t.Fatalf("post-decay extraAllocs = %d -> %d, want 0", allocsBefore, w.extraAllocs)
+	}
+	// Fresh 500 KiB spill decays back within 16 small hits even if recoverHits is maxed.
+	atomic.StoreInt32(&e.recoverHits, fastMarshalMaxRecoverHits)
+	encode(&sizeFastMsg{n: 500 << 10})
+	for i := 0; i < 16; i++ {
+		encode(&sizeFastMsg{n: small})
+	}
+	_, hint, ok = fastMarshalHint(key)
+	if !ok || hint > blockCap {
+		t.Fatalf("500 KiB spill did not decay within 16 hits: hint=%d ok=%v", hint, ok)
+	}
+}
+
+func TestFastMarshalDirectDecayDoesNotClobberConcurrentGrow(t *testing.T) {
+	setFastMarshalMode(t, true)
+	resetFastMarshalHints()
+	e := newFastMarshalEntry(reflect.TypeOf(&sizeFastMsg{}))
+	atomic.StoreInt64(&e.value, 512<<10)
+	atomic.StoreInt32(&e.smallStreak, fastMarshalBaseRecoverHits-1)
+	// Simulate a concurrent grow raising e.value from stale hint (512 KiB) to 900 KiB.
+	atomic.StoreInt64(&e.value, 900<<10)
+	noteFastMarshalHit(nil, e, 512<<10, 512<<10, 1024, 0, 0)
+	if got := atomic.LoadInt64(&e.value); got != 900<<10 {
+		t.Fatalf("stale decay clobbered concurrent grow: got %d, want %d", got, 900<<10)
+	}
+}
+
+type fastMarshalTestWriter interface {
+	remote.ByteBuffer
+}
+
+func BenchmarkFastMarshalDirectBimodal(b *testing.B) {
+	const (
+		small = 1024
+		large = 24 << 10
+	)
+	benches := []struct {
+		name   string
+		writer func() fastMarshalTestWriter
+		reset  func(w fastMarshalTestWriter)
+	}{
+		{
+			name:   "CapWriter_256K",
+			writer: func() fastMarshalTestWriter { return newCapAckWriter() },
+			reset:  func(w fastMarshalTestWriter) { w.(*capAckWriter).wl = 0 },
+		},
+		{
+			name:   "NoCapWriter",
+			writer: func() fastMarshalTestWriter { return newAckWriter() },
+			reset:  func(w fastMarshalTestWriter) { w.(*ackWriter).wl = 0 },
+		},
+	}
+	smallMsg := &sizeFastMsg{n: small}
+	largeMsg := &sizeFastMsg{n: large}
+	for _, bc := range benches {
+		b.Run(bc.name, func(b *testing.B) {
+			fastMarshalDirectOnce = sync.Once{}
+			fastMarshalDirectEnabled = false
+			b.Setenv("KITEX_FAST_MARSHAL_DIRECT", "1")
+			resetFastMarshalHints()
+			w := bc.writer()
+			before := atomic.LoadInt64(&fastMarshalRetries)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				bc.reset(w)
+				msg := smallMsg
+				if i&7 == 7 {
+					msg = largeMsg
+				}
+				if err := fastMarshal(w, "size", remote.Reply, 7, msg, true); err != nil {
+					b.Fatal(err)
+				}
+			}
+			retries := atomic.LoadInt64(&fastMarshalRetries) - before
+			b.ReportMetric(float64(retries)/float64(b.N), "retries/op")
+		})
 	}
 }

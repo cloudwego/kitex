@@ -1287,22 +1287,6 @@ func Test_initRPCInfoWithStreamClientCallOption(t *testing.T) {
 	test.Assert(t, ri.Config().StreamRecvTimeout() == callOptTimeout)
 }
 
-func TestNeedsRetryContext(t *testing.T) {
-	svcInfo := mocks.ServiceInfo()
-	cliIntf, err := NewClient(svcInfo, WithDestService("testService"))
-	test.Assert(t, err == nil, err)
-	cli := cliIntf.(*kcFinalizerClient)
-
-	test.Assert(t, !cli.needsRetryContext(context.Background()))
-
-	op := int32(retry.OpNo)
-	inherited := context.WithValue(context.Background(), retry.CtxReqOp, &op)
-	test.Assert(t, cli.needsRetryContext(inherited))
-
-	cli.opt.InitRetryContainer()
-	test.Assert(t, cli.needsRetryContext(context.Background()))
-}
-
 func Test_initRPCInfoInlineSeqID(t *testing.T) {
 	svcInfo := mocks.ServiceInfo()
 	cliIntf, err := NewClient(svcInfo, WithDestService("testService"))

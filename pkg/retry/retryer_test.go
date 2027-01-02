@@ -800,6 +800,27 @@ func TestPrepareRetryContext(t *testing.T) {
 	test.Assert(t, *ctx.Value(CtxReqOp).(*int32) == OpDone)
 }
 
+func TestClientRPCInfoContextReqOp(t *testing.T) {
+	// Outer CtxReqOp from a caller context must be shadowed cleanly.
+	outer := PrepareRetryContext(context.Background())
+	*outer.Value(CtxReqOp).(*int32) = OpDone
+
+	ri := rpcinfo.NewRPCInfo(nil, nil, nil, nil, nil)
+	root := rpcinfo.NewCtxWithClientRPCInfoAndReqOp(outer, ri)
+	test.Assert(t, rpcinfo.ClientCtxHasReqOp(root))
+	test.Assert(t, rpcinfo.GetRPCInfo(root) == ri)
+	test.Assert(t, *root.Value(CtxReqOp).(*int32) == OpNo)
+
+	// Retry child without ownReqOp shares the root attempt's reqOp pointer while replacing RPCInfo.
+	retryRI := rpcinfo.NewRPCInfo(nil, nil, nil, nil, nil)
+	child := rpcinfo.NewCtxWithClientRPCInfo(root, retryRI)
+	test.Assert(t, !rpcinfo.ClientCtxHasReqOp(child))
+	test.Assert(t, rpcinfo.GetRPCInfo(child) == retryRI)
+	*child.Value(CtxReqOp).(*int32) = OpDone
+	test.Assert(t, *root.Value(CtxReqOp).(*int32) == OpDone)
+	test.Assert(t, *outer.Value(CtxReqOp).(*int32) == OpDone)
+}
+
 var gctx context.Context // make sure the return value of PrepareRetryContext escapes
 
 func BenchmarkPrepareRetryContext(b *testing.B) {

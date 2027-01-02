@@ -112,12 +112,21 @@ type BizStatusError struct {
 }
 
 // FromBizStatusError converts err to BizStatusErrorIface.
-func FromBizStatusError(err error) (bizErr BizStatusErrorIface, ok bool) {
+func FromBizStatusError(err error) (BizStatusErrorIface, bool) {
 	if err == nil {
-		return
+		return nil, false
 	}
-	ok = errors.As(err, &bizErr)
-	return
+	if bizErr, ok := err.(BizStatusErrorIface); ok {
+		return bizErr, true
+	}
+	return fromBizStatusErrorSlow(err)
+}
+
+//go:noinline
+func fromBizStatusErrorSlow(err error) (BizStatusErrorIface, bool) {
+	var bizErr BizStatusErrorIface
+	ok := errors.As(err, &bizErr)
+	return bizErr, ok
 }
 
 // NewBizStatusError returns BizStatusErrorIface by passing in code and msg.

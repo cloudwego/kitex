@@ -128,6 +128,54 @@ func TestServerRun(t *testing.T) {
 	test.Assert(t, atomic.LoadInt32(&shutdownHook) == 1)
 }
 
+func TestServerRunAfterStopHookOrder(t *testing.T) {
+	muShutdownHooks.Lock()
+	savedShutdown := append(Hooks(nil), onShutdown...)
+	muShutdownHooks.Unlock()
+	muAfterStopHooks.Lock()
+	savedAfter := append(Hooks(nil), onAfterStop...)
+	muAfterStopHooks.Unlock()
+	t.Cleanup(func() {
+		muShutdownHooks.Lock()
+		onShutdown = savedShutdown
+		muShutdownHooks.Unlock()
+		muAfterStopHooks.Lock()
+		onAfterStop = savedAfter
+		muAfterStopHooks.Unlock()
+	})
+
+	svr, _ := NewTestServer()
+	err := svr.RegisterService(mocks.ServiceInfo(), mocks.MyServiceHandler())
+	test.Assert(t, err == nil)
+
+	var mu sync.Mutex
+	var order []string
+	internal := svr.(*server)
+	RegisterShutdownHook(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if internal.svr != nil {
+			order = append(order, "shutdown")
+		}
+	})
+	RegisterAfterStopHook(func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if internal.svr == nil {
+			order = append(order, "after")
+		}
+	})
+
+	goWaitAndStop(t, svr)
+	err = svr.Run()
+	test.Assert(t, err == nil, err)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(order) < 2 || order[0] != "shutdown" || order[1] != "after" {
+		t.Fatalf("hook order = %v, want [shutdown after]", order)
+	}
+}
+
 func TestReusePortServerRun(t *testing.T) {
 	addr := getAddrForListener()
 	var opts []Option

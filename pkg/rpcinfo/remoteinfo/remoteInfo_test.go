@@ -202,3 +202,72 @@ func TestRecycleRace(t *testing.T) {
 	}()
 	wg.Wait()
 }
+
+func TestHasAnyTagFastPathAndConcurrency(t *testing.T) {
+	// Empty NewRemoteInfo and NewRemoteInfoWithSnapshot must report missing tags.
+	empty := remoteinfo.NewRemoteInfo(&rpcinfo.EndpointBasicInfo{ServiceName: "svc"}, "M")
+	if v, ok := empty.Tag("k"); ok || v != "" {
+		t.Fatalf("empty NewRemoteInfo.Tag = (%q, %v), want (\"\", false)", v, ok)
+	}
+	snapEmpty := rpcinfo.NewBasicInfoSnapshot(&rpcinfo.EndpointBasicInfo{ServiceName: "svc"})
+	fromSnapEmpty := remoteinfo.NewRemoteInfoWithSnapshot(snapEmpty, "M")
+	if v, ok := fromSnapEmpty.Tag("k"); ok || v != "" {
+		t.Fatalf("empty snapshot Tag = (%q, %v), want (\"\", false)", v, ok)
+	}
+	// Non-empty BasicInfoSnapshot sets hasAnyTag.
+	snapWithTag := rpcinfo.NewBasicInfoSnapshot(&rpcinfo.EndpointBasicInfo{ServiceName: "svc", Tags: map[string]string{"cluster": "c1"}})
+	fromSnap := remoteinfo.NewRemoteInfoWithSnapshot(snapWithTag, "M")
+	if v, ok := fromSnap.Tag("cluster"); !ok || v != "c1" {
+		t.Fatalf("snapshot Tag = (%q, %v), want (\"c1\", true)", v, ok)
+	}
+	// SetTag / ForceSetTag activate hasAnyTag.
+	test.Assert(t, empty.SetTag("a", "1") == nil)
+	if v, ok := empty.Tag("a"); !ok || v != "1" {
+		t.Fatalf("SetTag Tag = (%q, %v), want (\"1\", true)", v, ok)
+	}
+	fromSnapEmpty.ForceSetTag("b", "2")
+	if v, ok := fromSnapEmpty.Tag("b"); !ok || v != "2" {
+		t.Fatalf("ForceSetTag Tag = (%q, %v), want (\"2\", true)", v, ok)
+	}
+	// SetInstance(nonNil) -> SetInstance(nil) refreshes hasAnyTag back to false when no tags exist.
+	riInst := remoteinfo.NewRemoteInfo(&rpcinfo.EndpointBasicInfo{ServiceName: "svc"}, "M")
+	ins := discovery.NewInstance("tcp", "127.0.0.1:8080", 1, map[string]string{"env": "ppe"})
+	riInst.SetInstance(ins)
+	if v, ok := riInst.Tag("env"); !ok || v != "ppe" {
+		t.Fatalf("instance Tag = (%q, %v), want (\"ppe\", true)", v, ok)
+	}
+	riInst.SetInstance(nil)
+	if v, ok := riInst.Tag("env"); ok || v != "" {
+		t.Fatalf("after SetInstance(nil) Tag = (%q, %v), want (\"\", false)", v, ok)
+	}
+	// Recycle resets hasAnyTag cleanly.
+	fromSnap.(internal.Reusable).Recycle()
+	reused := remoteinfo.NewRemoteInfo(&rpcinfo.EndpointBasicInfo{ServiceName: "svc2"}, "M2")
+	if v, ok := reused.Tag("cluster"); ok || v != "" {
+		t.Fatalf("recycled empty Tag = (%q, %v), want (\"\", false)", v, ok)
+	}
+	// Concurrent Tag() + SetTag() / SetInstance() under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 200; j++ {
+				_, _ = reused.Tag("env")
+				_, _ = reused.Tag("x")
+			}
+		}()
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				if (id+j)%2 == 0 {
+					reused.SetInstance(ins)
+				} else {
+					reused.SetInstance(nil)
+				}
+				_ = reused.SetTag("x", "y")
+			}
+		}(i)
+	}
+	wg.Wait()
+}

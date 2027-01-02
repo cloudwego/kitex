@@ -19,6 +19,7 @@ import (
 	"github.com/cloudwego/kitex/pkg/discovery"
 	"github.com/cloudwego/kitex/pkg/endpoint"
 	"github.com/cloudwego/kitex/pkg/kerrors"
+	"github.com/cloudwego/kitex/pkg/loadbalance"
 	"github.com/cloudwego/kitex/pkg/remote"
 	thriftcodec "github.com/cloudwego/kitex/pkg/remote/codec/thrift"
 	"github.com/cloudwego/kitex/pkg/remote/trans"
@@ -1017,13 +1018,308 @@ func TestUnaryLifecycleExplicitTargets(t *testing.T) {
 
 	// mesh_proxy instances must not be captured as explicit targets.
 	mesh := discovery.NewInstance("mesh_proxy", "mesh-proxy:1", discovery.DefaultWeight, nil)
-	cli = unaryClientWithProtocol(t, addr, h, transport.TTHeaderFramed, client.WithResolver(staticMeshResolver{inst: mesh}))
+	meshCalls := new(atomic.Int32)
+	cli = unaryClientWithProtocol(t, addr, h, transport.TTHeaderFramed, client.WithResolver(countingStaticResolver{name: "explicit-mesh-proxy", inst: mesh, calls: meshCalls}))
 	if _, err := cli.EchoPingPong(context.Background(), &kt.Request{Message: "mesh"}); err != nil {
 		t.Fatal(err)
+	}
+	if meshCalls.Load() == 0 {
+		t.Fatal("custom mesh_proxy resolver was not invoked")
 	}
 	if got, _ := explicit.Load().(string); got != "" {
 		t.Fatalf("mesh_proxy leaked into ExplicitHostPort: %q", got)
 	}
+}
+
+type countingStaticResolver struct {
+	name  string
+	inst  discovery.Instance
+	calls *atomic.Int32
+}
+
+func (r countingStaticResolver) Target(context.Context, rpcinfo.EndpointInfo) string {
+	if r.name != "" {
+		return r.name
+	}
+	return "counting-static"
+}
+func (r countingStaticResolver) Resolve(context.Context, string) (discovery.Result, error) {
+	if r.calls != nil {
+		r.calls.Add(1)
+	}
+	return discovery.Result{Cacheable: true, CacheKey: r.Name(), Instances: []discovery.Instance{r.inst}}, nil
+}
+func (r countingStaticResolver) Diff(string, discovery.Result, discovery.Result) (discovery.Change, bool) {
+	return discovery.Change{}, false
+}
+func (r countingStaticResolver) Name() string {
+	if r.name != "" {
+		return r.name
+	}
+	return "counting-static"
+}
+
+type seqPicker struct {
+	insts []discovery.Instance
+	idx   *atomic.Int32
+}
+
+func (p seqPicker) Next(context.Context, interface{}) discovery.Instance {
+	i := int(p.idx.Add(1) - 1)
+	if i >= len(p.insts) {
+		return p.insts[len(p.insts)-1]
+	}
+	return p.insts[i]
+}
+
+type seqBalancer struct {
+	pickInst func(discovery.Result) discovery.Instance
+}
+
+func (b seqBalancer) GetPicker(res discovery.Result) loadbalance.Picker {
+	return funcPicker(func() discovery.Instance { return b.pickInst(res) })
+}
+func (b seqBalancer) Name() string { return "seq-balancer" }
+
+type funcPicker func() discovery.Instance
+
+func (p funcPicker) Next(context.Context, interface{}) discovery.Instance { return p() }
+
+type seqResolver struct {
+	insts []discovery.Instance
+	calls *atomic.Int32
+}
+
+func (r seqResolver) Target(context.Context, rpcinfo.EndpointInfo) string { return "seq" }
+func (r seqResolver) Resolve(context.Context, string) (discovery.Result, error) {
+	if r.calls != nil {
+		r.calls.Add(1)
+	}
+	return discovery.Result{Cacheable: true, CacheKey: "seq", Instances: r.insts}, nil
+}
+func (r seqResolver) Diff(string, discovery.Result, discovery.Result) (discovery.Change, bool) {
+	return discovery.Change{}, false
+}
+func (r seqResolver) Name() string { return "seq-resolver" }
+
+type seqPickBalancer struct {
+	idx *atomic.Int32
+}
+
+func (b seqPickBalancer) GetPicker(res discovery.Result) loadbalance.Picker {
+	return seqPicker{insts: res.Instances, idx: b.idx}
+}
+func (b seqPickBalancer) Name() string { return "seq-pick-balancer" }
+
+func TestUnaryLifecycleCustomResolverAndBalancer(t *testing.T) {
+	addr, _ := startUnaryServer(t, &unaryHooks{})
+	var fixed, explicit atomic.Value
+	capture := func() *unaryHooks {
+		return &unaryHooks{prepare: func(_ context.Context, c *remote.UnaryCall) error {
+			fixed.Store(c.FixedTargets)
+			explicit.Store(c.ExplicitHostPort)
+			return nil
+		}}
+	}
+
+	t.Run("custom_resolver", func(t *testing.T) {
+		var calls atomic.Int32
+		customAddr := "127.0.0.1:29001"
+		r := countingStaticResolver{
+			name:  "custom-resolver",
+			inst:  discovery.NewInstance("tcp", customAddr, discovery.DefaultWeight, nil),
+			calls: &calls,
+		}
+		cli := unaryClientWithProtocol(t, addr, capture(), transport.TTHeaderFramed, client.WithResolver(r))
+		if _, err := cli.EchoPingPong(context.Background(), &kt.Request{Message: "r"}); err != nil {
+			t.Fatal(err)
+		}
+		if calls.Load() == 0 {
+			t.Fatal("custom resolver was not invoked")
+		}
+		if got, _ := explicit.Load().(string); got != customAddr {
+			t.Fatalf("ExplicitHostPort = %q, want %q", got, customAddr)
+		}
+	})
+
+	t.Run("combine_instance_not_explicit", func(t *testing.T) {
+		r := countingStaticResolver{
+			name: "combine-instance",
+			inst: discovery.NewInstance("combine", "combine-proxy:1", discovery.DefaultWeight, nil),
+		}
+		cli := unaryClientWithProtocol(t, addr, capture(), transport.TTHeaderFramed, client.WithResolver(r))
+		if _, err := cli.EchoPingPong(context.Background(), &kt.Request{Message: "combine"}); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := explicit.Load().(string); got != "" {
+			t.Fatalf("combine instance leaked into ExplicitHostPort: %q", got)
+		}
+	})
+
+	t.Run("hostports_without_lb_keeps_fixed_targets", func(t *testing.T) {
+		cli := unaryClientWithProtocol(t, addr, capture(), transport.TTHeaderFramed,
+			client.WithHostPorts("127.0.0.1:29001", "127.0.0.1:29002"))
+		if _, err := cli.EchoPingPong(context.Background(), &kt.Request{Message: "hp"}); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := fixed.Load().(string); got != "127.0.0.1:29001,127.0.0.1:29002" {
+			t.Fatalf("FixedTargets = %q", got)
+		}
+		if got, _ := explicit.Load().(string); got != "" {
+			t.Fatalf("ExplicitHostPort = %q, want empty", got)
+		}
+	})
+
+	t.Run("hostports_with_lb_runs_resolve", func(t *testing.T) {
+		lb := seqBalancer{pickInst: func(res discovery.Result) discovery.Instance {
+			if len(res.Instances) < 2 {
+				return nil
+			}
+			return res.Instances[1]
+		}}
+		cli := unaryClientWithProtocol(t, addr, capture(), transport.TTHeaderFramed,
+			client.WithHostPorts("127.0.0.1:29001", "127.0.0.1:29002"),
+			client.WithLoadBalancer(lb))
+		if _, err := cli.EchoPingPong(context.Background(), &kt.Request{Message: "hp-lb"}); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := explicit.Load().(string); got != "127.0.0.1:29002" {
+			t.Fatalf("ExplicitHostPort = %q, want 127.0.0.1:29002", got)
+		}
+	})
+
+	t.Run("callopt_hostport_skips_resolve", func(t *testing.T) {
+		var calls atomic.Int32
+		r := countingStaticResolver{
+			name:  "callopt-override",
+			inst:  discovery.NewInstance("tcp", "127.0.0.1:29001", discovery.DefaultWeight, nil),
+			calls: &calls,
+		}
+		cli := unaryClientWithProtocol(t, addr, capture(), transport.TTHeaderFramed, client.WithResolver(r))
+		ctx := client.NewCtxWithCallOptions(context.Background(), []callopt.Option{callopt.WithHostPort("127.0.0.1:29009")})
+		if _, err := cli.EchoPingPong(ctx, &kt.Request{Message: "override"}); err != nil {
+			t.Fatal(err)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("resolver invoked %d times despite callopt.WithHostPort", calls.Load())
+		}
+		if got, _ := explicit.Load().(string); got != "127.0.0.1:29009" {
+			t.Fatalf("ExplicitHostPort = %q, want 127.0.0.1:29009", got)
+		}
+	})
+
+	t.Run("resolver_then_hostports_wins", func(t *testing.T) {
+		var calls atomic.Int32
+		r := countingStaticResolver{
+			name:  "resolver-then-hp",
+			inst:  discovery.NewInstance("tcp", "127.0.0.1:29001", discovery.DefaultWeight, nil),
+			calls: &calls,
+		}
+		cli := unaryClientWithProtocol(t, addr, capture(), transport.TTHeaderFramed,
+			client.WithResolver(r),
+			client.WithHostPorts("127.0.0.1:29005"))
+		if _, err := cli.EchoPingPong(context.Background(), &kt.Request{Message: "r-then-hp"}); err != nil {
+			t.Fatal(err)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("overwritten resolver invoked %d times", calls.Load())
+		}
+		if got, _ := fixed.Load().(string); got != "127.0.0.1:29005" {
+			t.Fatalf("FixedTargets = %q, want 127.0.0.1:29005", got)
+		}
+		if got, _ := explicit.Load().(string); got != "" {
+			t.Fatalf("ExplicitHostPort = %q, want empty", got)
+		}
+	})
+
+	t.Run("hostports_then_resolver_wins", func(t *testing.T) {
+		var calls atomic.Int32
+		r := countingStaticResolver{
+			name:  "hp-then-resolver",
+			inst:  discovery.NewInstance("tcp", "127.0.0.1:29007", discovery.DefaultWeight, nil),
+			calls: &calls,
+		}
+		cli := unaryClientWithProtocol(t, addr, capture(), transport.TTHeaderFramed,
+			client.WithHostPorts("127.0.0.1:29005"),
+			client.WithResolver(r))
+		if _, err := cli.EchoPingPong(context.Background(), &kt.Request{Message: "hp-then-r"}); err != nil {
+			t.Fatal(err)
+		}
+		if calls.Load() == 0 {
+			t.Fatal("custom resolver overriding WithHostPorts was not invoked")
+		}
+		if got, _ := explicit.Load().(string); got != "127.0.0.1:29007" {
+			t.Fatalf("ExplicitHostPort = %q, want 127.0.0.1:29007", got)
+		}
+	})
+
+	t.Run("resolve_retry_switches_target_across_attempts", func(t *testing.T) {
+		var seq []string
+		var mu sync.Mutex
+		record := func(s string) {
+			mu.Lock()
+			seq = append(seq, s)
+			mu.Unlock()
+		}
+		var attempt atomic.Int32
+		var pickIdx atomic.Int32
+		h := &unaryHooks{
+			prepare: func(_ context.Context, c *remote.UnaryCall) error {
+				n := attempt.Add(1)
+				record("prepare:" + c.ExplicitHostPort)
+				if n == 1 {
+					return kerrors.ErrGetConnection
+				}
+				remoteinfo.AsRemoteInfo(c.Request.RPCInfo().To()).SetInstance(discovery.NewInstance("tcp", addr, 1, nil))
+				return nil
+			},
+		}
+		r := seqResolver{insts: []discovery.Instance{
+			discovery.NewInstance("tcp", "127.0.0.1:29011", discovery.DefaultWeight, nil),
+			discovery.NewInstance("tcp", "127.0.0.1:29012", discovery.DefaultWeight, nil),
+		}}
+		cli, err := testservice.NewClient("meshlib.test",
+			client.WithUnaryLifecycle(h),
+			client.WithTransportProtocol(transport.TTHeaderFramed),
+			client.WithRPCTimeout(time.Second),
+			client.WithResolver(r),
+			client.WithLoadBalancer(seqPickBalancer{idx: &pickIdx}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cli.EchoPingPong(context.Background(), &kt.Request{Message: "retry"}); err != nil {
+			t.Fatal(err)
+		}
+		want := "prepare:127.0.0.1:29011,prepare:127.0.0.1:29012"
+		if got := strings.Join(seq, ","); got != want {
+			t.Fatalf("attempt sequence = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("default_client_no_resolve_or_lbcache", func(t *testing.T) {
+		var sawInstance atomic.Bool
+		h := &unaryHooks{prepare: func(_ context.Context, c *remote.UnaryCall) error {
+			if c.ExplicitHostPort != "" || c.FixedTargets != "" {
+				sawInstance.Store(true)
+			}
+			remoteinfo.AsRemoteInfo(c.Request.RPCInfo().To()).SetInstance(discovery.NewInstance("tcp", addr, 1, nil))
+			return nil
+		}}
+		cli, err := testservice.NewClient("meshlib.test",
+			client.WithUnaryLifecycle(h),
+			client.WithTransportProtocol(transport.TTHeaderFramed),
+			client.WithRPCTimeout(time.Second))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cli.EchoPingPong(context.Background(), &kt.Request{Message: "default"}); err != nil {
+			t.Fatal(err)
+		}
+		if sawInstance.Load() {
+			t.Fatal("default proxyless client unexpectedly populated target fields")
+		}
+	})
 }
 
 // TestUnaryCallRecycleClearsTargets verifies a pooled UnaryCall never leaks the
@@ -1571,5 +1867,159 @@ func TestUnaryPeerRejectionBeforeEncodingOnPoolHit(t *testing.T) {
 	}
 	if checks.Load() != 3 || finishes.Load() != 3 || codec.writes.Load() != 2 || handler.calls.Load() != 2 {
 		t.Fatalf("checks=%d finishes=%d writes=%d calls=%d", checks.Load(), finishes.Load(), codec.writes.Load(), handler.calls.Load())
+	}
+}
+
+// TestUnaryLifecycleWorkerHandlerCanceledNotMappedToTimeout ensures that when a
+// worker-pooled attempt (!PrepareOnCaller) has a live parent and unexpired RPC
+// budget, a context.Canceled error returned directly by the prepare/handler
+// is not misclassified as ErrRPCTimeout.
+func TestUnaryLifecycleWorkerHandlerCanceledNotMappedToTimeout(t *testing.T) {
+	addr := governedSilentServer(t)
+	h := &unaryHooks{
+		prepareOnCaller: false,
+		prepare: func(_ context.Context, c *remote.UnaryCall) error {
+			remoteinfo.AsRemoteInfo(c.Request.RPCInfo().To()).SetInstance(discovery.NewInstance("tcp", addr, 1, nil))
+			return context.Canceled
+		},
+	}
+	cli, err := testservice.NewClient("meshlib.test",
+		client.WithUnaryLifecycle(h),
+		client.WithTransportProtocol(transport.TTHeaderFramed),
+		client.WithRPCTimeout(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = cli.EchoPingPong(context.Background(), &kt.Request{Message: "canceled"})
+	if !errors.Is(err, context.Canceled) || kerrors.IsTimeoutError(err) {
+		t.Fatalf("worker handler context.Canceled mapped to %v, must not look like ErrRPCTimeout", err)
+	}
+}
+
+type ringTestLifecycle struct {
+	*unaryHooks
+	invoke func(context.Context, rpcinfo.RPCInfo, *remote.UnaryCall, remote.Codec,
+		[]remote.MetaHandler, []remote.StreamingMetaHandler, bool, remote.PayloadCodec) (bool, error)
+}
+
+func (r *ringTestLifecycle) InvokeRing(ctx context.Context, ri rpcinfo.RPCInfo, call *remote.UnaryCall,
+	codec remote.Codec, metaHandlers []remote.MetaHandler,
+	streamingMetaHandlers []remote.StreamingMetaHandler, shortConn bool,
+	payloadCodec remote.PayloadCodec) (bool, error) {
+	return r.invoke(ctx, ri, call, codec, metaHandlers, streamingMetaHandlers, shortConn, payloadCodec)
+}
+
+func TestUnaryLifecycleRingSkipsAttemptContextAndPreservesUnaryCallIsolation(t *testing.T) {
+	outer := remote.NewUnaryCall(&unaryHooks{finish: func(context.Context, *remote.UnaryCall) error {
+		return errors.New("outer call was finished by the inner client")
+	}})
+	defer outer.Recycle()
+	outer.Started = true
+	parent := context.WithValue(context.Background(), struct{ name string }{"trace"}, "outer-span")
+	outerCtx := remote.WithUnaryCall(parent, outer)
+
+	var invokes, finishes, prepares atomic.Int32
+	hooks := &unaryHooks{
+		prepare: func(context.Context, *remote.UnaryCall) error {
+			prepares.Add(1)
+			return nil
+		},
+		finish: func(ctx context.Context, call *remote.UnaryCall) error {
+			finishes.Add(1)
+			if call == outer || remote.UnaryCallFromContext(ctx) != call {
+				return errors.New("ClientFinish observed the wrong UnaryCall")
+			}
+			if _, ok := ctx.(*remote.AttemptContext); ok {
+				return errors.New("ring path built an AttemptContext")
+			}
+			if p, ok := ctx.(interface{ Parent() context.Context }); ok {
+				parent := p.Parent()
+				if parent == nil || parent.Value(struct{ name string }{"trace"}) != "outer-span" {
+					return errors.New("ring context parent lost caller values")
+				}
+				if remote.UnaryCallFromContext(parent) == call {
+					return errors.New("ring context parent exposed the inner UnaryCall")
+				}
+			} else {
+				return errors.New("ring context did not expose its parent")
+			}
+			return nil
+		},
+	}
+	lifecycle := &ringTestLifecycle{
+		unaryHooks: hooks,
+		invoke: func(ctx context.Context, ri rpcinfo.RPCInfo, call *remote.UnaryCall, codec remote.Codec,
+			metaHandlers []remote.MetaHandler, streamingMetaHandlers []remote.StreamingMetaHandler,
+			shortConn bool, payloadCodec remote.PayloadCodec) (bool, error) {
+			invokes.Add(1)
+			if call.Attempt != nil {
+				t.Error("ring path allocated AttemptContext")
+			}
+			if _, ok := ctx.(*remote.AttemptContext); ok {
+				t.Error("ring InvokeRing received AttemptContext")
+			}
+			if got := remote.UnaryCallFromContext(ctx); got != call || got == outer {
+				t.Error("ring ctx resolved the outer UnaryCall instead of the inner call")
+			}
+			p, ok := ctx.(interface{ Parent() context.Context })
+			if !ok || p.Parent() == nil || p.Parent().Value(struct{ name string }{"trace"}) != "outer-span" {
+				t.Error("ring ctx parent did not preserve caller values")
+			} else if remote.UnaryCallFromContext(p.Parent()) == call {
+				t.Error("ring ctx parent exposed the inner UnaryCall")
+			}
+			if ctx.Value(struct{ name string }{"trace"}) != "outer-span" {
+				t.Error("ring ctx lost parent values")
+			}
+			call.Started = true
+			return true, nil
+		},
+	}
+	cli, err := testservice.NewClient("meshlib.test",
+		client.WithUnaryLifecycle(lifecycle),
+		client.WithTransportProtocol(transport.TTHeaderFramed),
+		client.WithRPCTimeout(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cli.EchoPingPong(outerCtx, &kt.Request{Message: "ring"}); err != nil {
+		t.Fatalf("ring call failed: %v", err)
+	}
+	if invokes.Load() != 1 || finishes.Load() != 1 || prepares.Load() != 0 {
+		t.Fatalf("callbacks invoke=%d finish=%d prepare=%d", invokes.Load(), finishes.Load(), prepares.Load())
+	}
+	if outer.Finished || outer.Err != nil {
+		t.Fatalf("outer call mutated: finished=%v err=%v", outer.Finished, outer.Err)
+	}
+}
+
+func TestAttemptContextClosedOnHandedOff(t *testing.T) {
+	addr, _ := startUnaryServer(t, nil)
+	var captured *remote.AttemptContext
+	hooks := &unaryHooks{
+		prepareOnCaller: false,
+		prepare: func(ctx context.Context, call *remote.UnaryCall) error {
+			captured = call.Attempt
+			return nil
+		},
+	}
+	cli := unaryClient(t, addr, hooks)
+	parent, cancel := context.WithCancel(context.Background())
+	if _, err := cli.EchoPingPong(parent, &kt.Request{Message: "handoff"}); err != nil {
+		t.Fatalf("call failed: %v", err)
+	}
+	if captured == nil {
+		t.Fatal("expected non-nil AttemptContext on handed-off non-ring call")
+	}
+	done := captured.Done()
+	if done == parent.Done() {
+		t.Fatal("expected AttemptContext to be initialized before return")
+	}
+	cancel()
+	// If actx.Close() ran, parentStop() detached captured from parent, so
+	// canceling parent after return must not cancel captured's own channel.
+	select {
+	case <-done:
+		t.Fatal("AttemptContext was not closed on handed-off return: parent cancel closed Done()")
+	case <-time.After(20 * time.Millisecond):
 	}
 }

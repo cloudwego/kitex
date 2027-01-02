@@ -25,6 +25,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bytedance/gopkg/cloud/metainfo"
+
 	"github.com/cloudwego/kitex/internal/backward"
 	"github.com/cloudwego/kitex/pkg/circuitbreak"
 	"github.com/cloudwego/kitex/pkg/kerrors"
@@ -89,6 +91,7 @@ func (r *failureRetryer) Do(ctx context.Context, rpcCall RPCCallFunc, firstRI rp
 	var callCosts strings.Builder
 	var cRI rpcinfo.RPCInfo
 	cbKey, _ := r.cbContainer.cbCtl.GetKey(ctx, req)
+	isolate := retryTimes > 0 && metainfo.HasBackwardValues(ctx)
 	defer func() {
 		if panicInfo := recover(); panicInfo != nil {
 			err = panicToErr(ctx, panicInfo, firstRI)
@@ -97,7 +100,8 @@ func (r *failureRetryer) Do(ctx context.Context, rpcCall RPCCallFunc, firstRI rp
 	startTime := time.Now()
 	var curResp interface{}
 	var attemptCtx context.Context
-	newRespFunc := getNewRespFunc(firstRI.Invocation().MethodInfo())
+	var firstCallCost time.Duration
+	mi := firstRI.Invocation().MethodInfo()
 	for i := 0; i <= retryTimes; i++ {
 		var callStart time.Time
 		if i == 0 {
@@ -115,17 +119,33 @@ func (r *failureRetryer) Do(ctx context.Context, rpcCall RPCCallFunc, firstRI rp
 				break
 			}
 			callStart = time.Now()
-			callCosts.WriteByte(',')
 		}
 		callTimes++
 		if r.cbContainer.enablePercentageLimit {
 			// record stat before call since requests may be slow, making the limiter more accurate
 			recordRetryStat(cbKey, r.cbContainer.cbPanel, callTimes)
 		}
-		curResp = newRespFunc()
-		attemptCtx = backward.Fork(ctx)
+		if mi.OneWay() {
+			curResp = nil
+		} else {
+			curResp = mi.NewResult()
+		}
+		if isolate {
+			attemptCtx = backward.Fork(ctx)
+		} else {
+			attemptCtx = ctx
+		}
 		cRI, err = rpcCall(attemptCtx, r, req, curResp)
-		callCosts.WriteString(strconv.FormatInt(time.Since(callStart).Microseconds(), 10))
+		cost := time.Since(callStart)
+		if i == 0 {
+			firstCallCost = cost
+		} else {
+			if callCosts.Len() == 0 {
+				callCosts.WriteString(strconv.FormatInt(firstCallCost.Microseconds(), 10))
+			}
+			callCosts.WriteByte(',')
+			callCosts.WriteString(strconv.FormatInt(cost.Microseconds(), 10))
+		}
 
 		if !r.cbContainer.enablePercentageLimit && r.cbContainer.cbStat {
 			circuitbreak.RecordStat(ctx, req, nil, err, cbKey, r.cbContainer.cbCtl, r.cbContainer.cbPanel)
@@ -134,7 +154,9 @@ func (r *failureRetryer) Do(ctx context.Context, rpcCall RPCCallFunc, firstRI rp
 			break
 		}
 	}
-	backward.Publish(attemptCtx)
+	if isolate {
+		backward.Publish(attemptCtx)
+	}
 	shallowCopyResults(curResp, resp)
 	recordRetryInfo(cRI, callTimes, callCosts.String())
 	if err == nil && callTimes == 1 {

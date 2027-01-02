@@ -46,8 +46,13 @@ func (readErrorLifecycle) DecorateErrorReply(_ context.Context, call *remote.Una
 // lifecycle is configured, and records the encoded exception message.
 type lifecycleCodec struct {
 	MockCodec
-	encoded   remote.Message
-	encodeErr error
+	encoded     bool
+	encodedType remote.MessageType
+	encodedData interface{}
+	encodedTags map[string]interface{}
+	encodedSC   string
+	encodedRIP  string
+	encodeErr   error
 }
 
 func (c *lifecycleCodec) PrepareUnaryWire(context.Context, remote.Message, *remote.UnaryCall) error {
@@ -55,7 +60,16 @@ func (c *lifecycleCodec) PrepareUnaryWire(context.Context, remote.Message, *remo
 }
 
 func (c *lifecycleCodec) Encode(ctx context.Context, msg remote.Message, out remote.ByteBuffer) error {
-	c.encoded = msg
+	c.encoded = true
+	c.encodedType = msg.MessageType()
+	c.encodedData = msg.Data()
+	c.encodedTags = make(map[string]interface{}, len(msg.Tags()))
+	for k, v := range msg.Tags() {
+		c.encodedTags[k] = v
+	}
+	h := remote.Headers(msg)
+	c.encodedSC = h.String("sc")
+	c.encodedRIP = h.String("rip")
 	return c.encodeErr
 }
 
@@ -116,14 +130,13 @@ func TestSvrTransHandlerMapsReadError(t *testing.T) {
 	}}
 	err = svrHandler.OnRead(ctx, conn)
 	test.Assert(t, err != nil)
-	test.Assert(t, codec.encoded != nil)
-	test.Assert(t, codec.encoded.MessageType() == remote.Exception)
-	transErr, ok := codec.encoded.Data().(*remote.TransError)
+	test.Assert(t, codec.encoded)
+	test.Assert(t, codec.encodedType == remote.Exception)
+	transErr, ok := codec.encodedData.(*remote.TransError)
 	test.Assert(t, ok)
 	test.Assert(t, transErr.TypeID() == 1303)
-	h := remote.Headers(codec.encoded)
-	test.Assert(t, h.String("sc") == "1303")
-	test.Assert(t, h.String("rip") == "127.0.0.1:4567")
+	test.Assert(t, codec.encodedSC == "1303")
+	test.Assert(t, codec.encodedRIP == "127.0.0.1:4567")
 }
 
 func runReadErrorHandler(t *testing.T, codec *lifecycleCodec, lifecycle remote.UnaryLifecycle, method string) error {
@@ -171,10 +184,10 @@ func TestSvrTransHandlerMapsProtocolTransError(t *testing.T) {
 	if !lifecycle.mapped {
 		t.Fatal("ProtocolError TransError skipped the mapper")
 	}
-	if codec.encoded == nil {
+	if !codec.encoded {
 		t.Fatal("no reply encoded")
 	}
-	transErr, ok := codec.encoded.Data().(*remote.TransError)
+	transErr, ok := codec.encodedData.(*remote.TransError)
 	if !ok || transErr.TypeID() != 1303 || !strings.HasPrefix(transErr.Error(), "error_code=1303 ") {
 		t.Fatalf("encoded reply = %v, want 1303 with mesh prefix", transErr)
 	}
@@ -190,10 +203,10 @@ func TestSvrTransHandlerKeepsUnknownMethodTransError(t *testing.T) {
 	if lifecycle.mapped {
 		t.Fatal("UnknownMethod TransError was mapped")
 	}
-	if codec.encoded == nil {
+	if !codec.encoded {
 		t.Fatal("no reply encoded")
 	}
-	transErr, ok := codec.encoded.Data().(*remote.TransError)
+	transErr, ok := codec.encodedData.(*remote.TransError)
 	if !ok || transErr.TypeID() != remote.UnknownMethod {
 		t.Fatalf("encoded reply = %v, want type %d", transErr, remote.UnknownMethod)
 	}
@@ -206,13 +219,13 @@ func TestSvrTransHandlerMarksEarlyException(t *testing.T) {
 	}
 	lifecycle := &protocolErrorLifecycle{}
 	_ = runReadErrorHandler(t, codec, lifecycle, "")
-	if codec.encoded == nil {
+	if !codec.encoded {
 		t.Fatal("no reply encoded")
 	}
-	if codec.encoded.MessageType() != remote.Exception || codec.encoded.Tags()[remote.EarlyException] != true {
-		t.Fatalf("early reply type=%v tags=%v", codec.encoded.MessageType(), codec.encoded.Tags())
+	if codec.encodedType != remote.Exception || codec.encodedTags[remote.EarlyException] != true {
+		t.Fatalf("early reply type=%v tags=%v", codec.encodedType, codec.encodedTags)
 	}
-	transErr, ok := codec.encoded.Data().(*remote.TransError)
+	transErr, ok := codec.encodedData.(*remote.TransError)
 	if !ok || transErr.TypeID() != 1303 {
 		t.Fatalf("early reply = %v, want 1303", transErr)
 	}

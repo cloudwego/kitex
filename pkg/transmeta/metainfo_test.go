@@ -293,3 +293,56 @@ func TestMetainfoPropagation(t *testing.T) {
 	test.Assert(t, getMetainfoPropagationMode(context.Background()) == MetainfoPropagationSingleHop,
 		"nil provider should fall back to process default, effective=", getMetainfoPropagationMode(context.Background()))
 }
+
+func TestSharedMetainfoServerReadEmptyHeadersUsesInlineSendStore(t *testing.T) {
+	cfg := rpcinfo.NewRPCConfig()
+	rpcinfo.AsMutableRPCConfig(cfg).SetPayloadCodec(serviceinfo.Thrift)
+	ri := rpcinfo.NewRPCInfo(nil, nil, rpcinfo.NewInvocation("", ""), cfg, rpcinfo.NewRPCStats())
+	msg := remote.NewMessageWithSharedHeaders(nil, ri, remote.Call, remote.Server, true)
+	defer remote.RecycleMessage(msg)
+
+	ctx, err := MetainfoServerHandler.ReadMeta(context.Background(), msg)
+	test.Assert(t, err == nil, err)
+	metainfo.SendBackwardValues(ctx, "k1", "v1", "k2", "v2", "k3", "v3")
+	all := metainfo.AllBackwardValuesToSend(ctx)
+	test.Assert(t, len(all) == 3 && all["k1"] == "v1" && all["k3"] == "v3", all)
+
+	sharedAllocs := testing.AllocsPerRun(200, func() {
+		c, err := MetainfoServerHandler.ReadMeta(context.Background(), msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		metainfo.SendBackwardValue(c, "pat", "100")
+		metainfo.SendBackwardValue(c, "k2", "v2")
+		metainfo.SendBackwardValue(c, "k3", "v3")
+	})
+
+	plainMsg := remote.NewMessage(nil, ri, remote.Call, remote.Server)
+	defer remote.RecycleMessage(plainMsg)
+	plainAllocs := testing.AllocsPerRun(200, func() {
+		c, err := MetainfoServerHandler.ReadMeta(context.Background(), plainMsg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		metainfo.SendBackwardValue(c, "pat", "100")
+		metainfo.SendBackwardValue(c, "k2", "v2")
+		metainfo.SendBackwardValue(c, "k3", "v3")
+	})
+	if sharedAllocs > 2 {
+		t.Fatalf("shared empty ReadMeta + 3 SendBackwardValue allocs = %v, want <= 2", sharedAllocs)
+	}
+	if plainAllocs <= sharedAllocs {
+		t.Fatalf("expected shared (%v) < plain (%v) allocs", sharedAllocs, plainAllocs)
+	}
+}
+
+func BenchmarkMetainfoServerWriteMetaNonProxyless(b *testing.B) {
+	ri := rpcinfo.NewRPCInfo(nil, nil, rpcinfo.NewInvocation("", ""), rpcinfo.NewRPCConfig(), rpcinfo.NewRPCStats())
+	msg := remote.NewMessage(nil, ri, remote.Reply, remote.Server)
+	ctx := metainfo.WithBackwardValuesToSend(context.Background())
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_, _ = MetainfoServerHandler.WriteMeta(ctx, msg)
+	}
+}

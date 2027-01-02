@@ -32,6 +32,15 @@ func RegisterShutdownHook(h func()) {
 	onShutdown.add(h)
 }
 
+// RegisterAfterStopHook adds a hook executed after the underlying transport
+// server has stopped and been cleared. Non-Proxyless servers leave the hook
+// list empty, so the Stop path pays no extra work.
+func RegisterAfterStopHook(h func()) {
+	muAfterStopHooks.Lock()
+	defer muAfterStopHooks.Unlock()
+	onAfterStop.add(h)
+}
+
 // Hooks is a collection of func.
 type Hooks []func()
 
@@ -42,8 +51,10 @@ func (h *Hooks) add(g func()) {
 
 // Server hooks
 var (
-	onServerStart   Hooks      // Hooks executes after the server starts.
-	muStartHooks    sync.Mutex // onServerStart 's mutex
-	onShutdown      Hooks      // Hooks executes when the server is shutdown gracefully.
-	muShutdownHooks sync.Mutex // onShutdown 's mutex
+	onServerStart    Hooks      // Hooks executes after the server starts.
+	muStartHooks     sync.Mutex // onServerStart 's mutex
+	onShutdown       Hooks      // Hooks executes when the server is shutdown gracefully.
+	muShutdownHooks  sync.Mutex // onShutdown 's mutex
+	onAfterStop      Hooks      // Hooks executes after the transport server stops.
+	muAfterStopHooks sync.Mutex // onAfterStop 's mutex
 )

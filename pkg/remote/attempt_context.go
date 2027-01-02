@@ -79,6 +79,12 @@ func (a *AttemptContext) SetDeadline(timeout time.Duration) {
 	a.dl = dl
 }
 
+// ClearDeadline restores the attempt deadline to the caller's original
+// deadline when ClientPrepare clears an unlocked RPC timeout.
+func (a *AttemptContext) ClearDeadline() {
+	a.dl = a.parentDL
+}
+
 // Deadline implements context.Context.
 func (a *AttemptContext) Deadline() (time.Time, bool) { return a.dl, !a.dl.IsZero() }
 
@@ -245,11 +251,15 @@ func (a *AttemptContext) ClearCancelHook() {
 // Close stops the parent watch and clears the hook. It is called once the
 // attempt has finished.
 func (a *AttemptContext) Close() {
-	a.ClearCancelHook()
 	a.mu.Lock()
+	a.cancelHook, a.cancelConn = nil, nil
+	done := a.hookDone
 	stop := a.parentStop
 	a.parentStop = nil
 	a.mu.Unlock()
+	if done != nil {
+		<-done
+	}
 	if stop != nil {
 		stop()
 	}
@@ -316,6 +326,10 @@ func UnaryMetaValue(values, lifetime context.Context, key any) any {
 	}
 	return nil
 }
+
+// UnaryCallValue resolves the attempt's call without walking the context
+// value chain.
+func (a *AttemptContext) UnaryCallValue() *UnaryCall { return a.call }
 
 // Value implements context.Context: the attempt's UnaryCall first, then the
 // parent chain.

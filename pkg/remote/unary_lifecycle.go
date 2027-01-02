@@ -59,6 +59,19 @@ type UnaryLifecycle interface {
 	ServerComplete(context.Context, *UnaryCall) error
 }
 
+type UnaryIngressPreDecode interface {
+	HasPreDecode(call *UnaryCall) bool
+	ServerPreDecode(ctx context.Context, call *UnaryCall) (replaceBody []byte, skipDecode bool, err error)
+}
+
+type PayloadReplacer interface {
+	ReplacePayload(body []byte)
+}
+
+type UnaryPayloadHeaderPeeker interface {
+	PeekUnaryRequestHeader(ctx context.Context, msg Message, in ByteBuffer) (ok bool, err error)
+}
+
 // UnaryLifecyclePrepareOnCaller is an optional extension for lifecycles whose
 // ClientPrepare is safe to run on the calling goroutine even when the RPC
 // timeout is locked. Implementations must keep ClientPrepare context-aware:
@@ -170,6 +183,12 @@ type UnaryCall struct {
 	// ChangedFieldsKnown is true; an older SO does not report the mask.
 	ChangedFields      HeaderChangeMask
 	ChangedFieldsKnown bool
+	// GovernedRPCTimeout holds a per-call timeout discovered during
+	// ClientPrepare when the configured RPC timeout is nonpositive (including
+	// a locked zero). When positive, the unary client prefers it over the
+	// static UnaryLifecycleDefaultTimeout fallback without mutating a locked
+	// RPCConfig.
+	GovernedRPCTimeout time.Duration
 	// FusedBegin is set when the transport already parsed TTHeader and ran
 	// ingress BEGIN natively. ServerBegin then skips the CGO begin call and
 	// applies this result instead. fusedBegin backs the pointer so the pooled
@@ -200,6 +219,8 @@ type UnaryCall struct {
 	ResponseWireProtocol transport.Protocol
 	Started              bool
 	Finished             bool
+	RequestHeaderPeeked  bool
+	RequestBodyReplaced  bool
 	// WriteDeferred means the transport owns the write result and completes
 	// the lifecycle after the send resolves. The request epilogue must not
 	// complete, recycle or reset this call.
@@ -221,8 +242,9 @@ type UnaryCall struct {
 	Lifecycle    UnaryLifecycle
 	// ConnReuse caches conn.(UnaryConnReuse) captured on OnRead so
 	// deferred completion/recycle avoids re-asserting net.Conn.
-	ConnReuse UnaryConnReuse
-	dialer    Dialer
+	ConnReuse       UnaryConnReuse
+	ConnInlineReuse UnaryConnInlineReuse
+	dialer          Dialer
 	// ctxCarrier backs the context.Context returned by WithUnaryCall. It is a
 	// per-request node so an old context keeps its immutable parent chain
 	// after the pooled call is recycled and reused.
@@ -273,6 +295,10 @@ func (u *unaryCallContext) Err() error {
 	}
 	return u.parent.Err()
 }
+
+// Parent returns the context this carrier wraps so lifecycle layers can
+// unwrap back to the caller context without losing UnaryCallFromContext.
+func (u *unaryCallContext) Parent() context.Context { return u.parent }
 
 // UnaryCallValue resolves the call in O(1) while the carrier is active.
 func (u *unaryCallContext) UnaryCallValue() *UnaryCall {
@@ -355,10 +381,27 @@ type UnaryConnReuse interface {
 	ReturnMessage(Message) bool
 }
 
+// UnaryConnInlineReuse is an optional extension of UnaryConnReuse for
+// worker-local non-atomic reuse slots. Callers MUST invoke these methods
+// ONLY on the connection's owning worker goroutine (sync OnRead defer or
+// CompleteDeferredWriteInline), NEVER from an async completion dispatcher.
+type UnaryConnInlineReuse interface {
+	ReturnUnaryCallInline(call *UnaryCall)
+	ReturnMessageInline(msg Message) bool
+}
+
 func NewUnaryCall(h UnaryLifecycle) *UnaryCall {
+	return NewUnaryCallWithBegin(h, time.Time{})
+}
+
+func NewUnaryCallWithBegin(h UnaryLifecycle, begin time.Time) *UnaryCall {
 	c := unaryCallPool.Get().(*UnaryCall)
 	c.Lifecycle = h
-	c.Begin = time.Now()
+	if !begin.IsZero() {
+		c.Begin = begin
+	} else {
+		c.Begin = time.Now()
+	}
 	return c
 }
 
@@ -389,11 +432,72 @@ func UnaryCallFromContext(ctx context.Context) *UnaryCall {
 	if uc, ok := ctx.(*unaryCallContext); ok {
 		return uc.UnaryCallValue()
 	}
+	if ac, ok := ctx.(*AttemptContext); ok {
+		return ac.UnaryCallValue()
+	}
 	if fc, ok := ctx.(unaryCallValueProvider); ok {
 		return fc.UnaryCallValue()
 	}
 	c, _ := ctx.Value(internal.UnaryCallKey{}).(*UnaryCall)
 	return c
+}
+
+// IsUnaryCallContextKey reports whether key is the internal UnaryCall context key.
+func IsUnaryCallContextKey(key any) bool {
+	_, ok := key.(internal.UnaryCallKey)
+	return ok
+}
+
+// UnwrapUnaryCallParent returns the parent context wrapped by a pure
+// unaryCallContext carrier (which has no deadline or cancellation of its own).
+// AttemptContext and other contexts return (nil, false).
+func UnwrapUnaryCallParent(ctx context.Context) (context.Context, bool) {
+	if u, ok := ctx.(*unaryCallContext); ok && u.parent != nil {
+		return u.parent, true
+	}
+	return nil, false
+}
+
+type serverConnParentUnwrapper interface {
+	UnwrapServerConnParent() (context.Context, bool)
+}
+
+// UnwrapServerFrameworkContext strips one pure-framework server context layer
+// (unaryCallContext or a serverConnContext carrying only RPCInfo/ServiceSearcher)
+// whose values are already snapshotted by the aggregate request context.
+func UnwrapServerFrameworkContext(ctx context.Context) (context.Context, bool) {
+	if u, ok := ctx.(*unaryCallContext); ok {
+		if u.parent == nil {
+			return context.Background(), true
+		}
+		return u.parent, true
+	}
+	if s, ok := ctx.(serverConnParentUnwrapper); ok {
+		if p, ok2 := s.UnwrapServerConnParent(); ok2 {
+			if p == nil {
+				return context.Background(), true
+			}
+			return p, true
+		}
+	}
+	return ctx, false
+}
+
+// SetMessageUnaryCall caches call on msg when msg is the standard *message so
+// downstream codecs/handlers avoid context walks and interface assertions.
+func SetMessageUnaryCall(msg Message, call *UnaryCall) {
+	if m, ok := msg.(*message); ok {
+		m.unaryCall = call
+	}
+}
+
+// UnaryCallForMessage returns the cached UnaryCall on msg, falling back to
+// UnaryCallFromContext when msg is nil, unpopulated, or a custom Message.
+func UnaryCallForMessage(ctx context.Context, msg Message) *UnaryCall {
+	if m, ok := msg.(*message); ok && m.unaryCall != nil {
+		return m.unaryCall
+	}
+	return UnaryCallFromContext(ctx)
 }
 
 // UnaryCallActiveFlag returns the per-request active flag shared with the
@@ -541,7 +645,7 @@ func RefreshUnaryRPCInfo(msg Message, conn net.Conn) {
 			changed = current == nil || current.Network() != "tcp" || current.String() != v
 		}
 		if changed {
-			addr = utils.NewNetAddr("tcp", v)
+			addr = utils.NewNetAddr("tcp", strings.Clone(v))
 		}
 	}
 	if msg.RPCRole() == Server {
@@ -591,18 +695,22 @@ func CorrectUnaryRPCInfo(msg Message, conn net.Conn, changed HeaderChangeMask, k
 	// decoder prefilled from the wire header. The Byted handler later maps a
 	// missing service name to its "none" default.
 	if changed&HeaderChangedFromService != 0 {
-		if v, ok := headers.IntValue(transmeta.FromService); ok {
+		if v, ok := headers.IntValueBorrowed(transmeta.FromService); ok {
 			if ri.From().ServiceName() != v {
-				_ = from.SetServiceName(v)
+				if owned, ok := headers.IntValue(transmeta.FromService); ok {
+					_ = from.SetServiceName(owned)
+				}
 			}
 		} else if ri.From().ServiceName() != "" {
 			_ = from.SetServiceName("")
 		}
 	}
 	if changed&HeaderChangedFromMethod != 0 {
-		if v, ok := headers.IntValue(transmeta.FromMethod); ok {
+		if v, ok := headers.IntValueBorrowed(transmeta.FromMethod); ok {
 			if ri.From().Method() != v {
-				_ = from.SetMethod(v)
+				if owned, ok := headers.IntValue(transmeta.FromMethod); ok {
+					_ = from.SetMethod(owned)
+				}
 			}
 		} else if ri.From().Method() != "" {
 			_ = from.SetMethod("")

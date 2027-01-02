@@ -25,6 +25,7 @@ import (
 
 	"github.com/cloudwego/kitex/pkg/klog"
 	"github.com/cloudwego/kitex/pkg/remote"
+	"github.com/cloudwego/kitex/pkg/remote/codec/perrors"
 )
 
 const marshalThriftBufferSize = 1024
@@ -75,12 +76,26 @@ func (c thriftCodec) marshalThriftData(ctx context.Context, data interface{}) ([
 
 func checkThriftSize(consumed, expected int) error {
 	if consumed != expected {
-		return remote.NewTransErrorWithMsg(remote.ProtocolError, fmt.Sprintf("Thrift response body consumed %d of %d bytes", consumed, expected))
+		return remote.NewTransErrorWithMsg(remote.ProtocolError, fmt.Sprintf("Thrift body consumed %d of %d bytes", consumed, expected))
 	}
 	return nil
 }
 
-func unmarshalThriftException(in bufiox.Reader, dataLen int) error {
+func unmarshalThriftException(in bufiox.Reader) error {
+	d := thrift.NewSkipDecoder(in)
+	defer d.Release()
+	b, err := d.Next(thrift.STRUCT)
+	if err != nil {
+		return err
+	}
+	ex := thrift.NewApplicationException(thrift.UNKNOWN_APPLICATION_EXCEPTION, "")
+	if _, err := ex.FastRead(b); err != nil {
+		return perrors.NewProtocolErrorWithErrMsg(err, fmt.Sprintf("thrift unmarshal Exception failed: %s", err.Error()))
+	}
+	return remote.NewTransError(ex.TypeId(), ex)
+}
+
+func unmarshalThriftExceptionBounded(in bufiox.Reader, dataLen int) error {
 	var b []byte
 	var err error
 	if dataLen > 0 {
@@ -132,6 +147,20 @@ func (c thriftCodec) decodeThriftData(ctx context.Context, trans bufiox.Reader, 
 		return fastUnmarshal(trans, data, dataLen, checkSize)
 	}
 	if typecodec.Apache {
+		if checkSize {
+			if dataLen <= 0 {
+				return remote.NewTransErrorWithMsg(remote.ProtocolError, "missing Thrift body")
+			}
+			buf, err := trans.Next(dataLen)
+			if err != nil {
+				return remote.NewTransError(remote.ProtocolError, err)
+			}
+			br := bufiox.NewBytesReader(buf)
+			if err := apacheUnmarshal(br, data); err != nil {
+				return err
+			}
+			return checkThriftSize(br.ReadLen(), dataLen)
+		}
 		return apacheUnmarshal(trans, data)
 	}
 	// try fallback to fastcodec or frugal even though CodecType=Basic or EnableSkipDecoder not set

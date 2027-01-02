@@ -20,9 +20,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime/debug"
 	"time"
 
-	"github.com/cloudwego/kitex/internal/backward"
 	"github.com/cloudwego/kitex/pkg/endpoint"
 	"github.com/cloudwego/kitex/pkg/kerrors"
 	"github.com/cloudwego/kitex/pkg/klog"
@@ -55,7 +55,11 @@ func makeTimeoutErr(ctx context.Context, start time.Time, timeout time.Duration)
 		}
 	}
 	if ddl, ok := ctx.Deadline(); !ok {
-		errMsg = fmt.Sprintf("%s, %s", errMsg, "unknown error: context deadline not set?")
+		if timeout <= 0 {
+			errMsg = fmt.Sprintf("%s, %s", errMsg, "unknown error: context deadline not set?")
+		} else {
+			errMsg = fmt.Sprintf("%s, elapsed=%v", errMsg, time.Since(start))
+		}
 	} else {
 		// Go's timer implementation is not so accurate,
 		// so if we need to check ctx deadline earlier than our timeout, we should consider the accuracy
@@ -116,27 +120,81 @@ func rpcTimeoutMW(mwCtx context.Context) endpoint.UnaryMiddleware {
 			if tm > 0 {
 				tm += moreTimeout
 			}
+			// fast path if no timeout
+			if ctx.Done() == nil && tm <= 0 {
+				return next(ctx, request, response)
+			}
 			// Do not dispatch an already canceled call to a worker. It could
 			// send after Wait has returned, even without a request base.
 			if ctx.Err() != nil {
 				return makeTimeoutErr(ctx, time.Now(), tm)
 			}
-			// fast path if no timeout
-			if ctx.Done() == nil && tm <= 0 {
-				return next(ctx, request, response)
-			}
 			start := time.Now()
-			// The worker can still be reading a response or inside a user
-			// callback after RunTask returns. Only publish a finished result.
-			workerCtx := backward.Fork(ctx)
-			ctx, err := workerPool.RunTask(workerCtx, tm, request, response, backgroundEP)
+			rpcinfo.SetAttemptBegin(ri, start)
+			ctx, err := workerPool.RunTask(ctx, tm, request, response, backgroundEP)
 			if err != nil && err == ctx.Err() {
 				// err is from ctx.Err()
 				// either parent is cancelled by user, or timeout
 				return makeTimeoutErr(ctx, start, tm)
 			}
-			backward.Publish(workerCtx)
 			return err
+		}
+	}
+}
+
+// unaryLifecycleGuardMW guards client middlewares and custom resolvers on the
+// UnaryLifecycle path. By default it stays workerless: it short-circuits an
+// already-canceled context, records the pre-middleware start time for budget
+// accounting in UnaryLifecycle, and converts panics into errors so
+// doFallbackIfNeeded still runs. When mwTimeout is true it wraps the chain with
+// rpcTimeoutMW for preemptive interruption while still recovering panics on the
+// no-timeout fast path.
+func unaryLifecycleGuardMW(mwTimeout bool, mwCtx context.Context) endpoint.UnaryMiddleware {
+	if mwTimeout {
+		timeoutMW := rpcTimeoutMW(mwCtx)
+		return func(next endpoint.UnaryEndpoint) endpoint.UnaryEndpoint {
+			wrapped := timeoutMW(next)
+			return func(ctx context.Context, request, response interface{}) (err error) {
+				defer func() {
+					if panicInfo := recover(); panicInfo != nil {
+						ri := rpcinfo.GetRPCInfo(ctx)
+						if ri != nil {
+							err = rpcinfo.ClientPanicToErr(ctx, panicInfo, ri, true)
+						} else {
+							err = fmt.Errorf("KITEX: panic without rpcinfo, error=%v\nstack=%s", panicInfo, debug.Stack())
+						}
+					}
+				}()
+				if ri := rpcinfo.GetRPCInfo(ctx); ri != nil {
+					rpcinfo.SetAttemptBegin(ri, time.Now())
+				}
+				return wrapped(ctx, request, response)
+			}
+		}
+	}
+	return func(next endpoint.UnaryEndpoint) endpoint.UnaryEndpoint {
+		return func(ctx context.Context, request, response interface{}) (err error) {
+			ri := rpcinfo.GetRPCInfo(ctx)
+			defer func() {
+				if panicInfo := recover(); panicInfo != nil {
+					if ri != nil {
+						err = rpcinfo.ClientPanicToErr(ctx, panicInfo, ri, true)
+					} else {
+						err = fmt.Errorf("KITEX: panic without rpcinfo, error=%v\nstack=%s", panicInfo, debug.Stack())
+					}
+				}
+			}()
+			var tm time.Duration
+			if ri != nil && ri.Config() != nil {
+				tm = ri.Config().RPCTimeout()
+			}
+			if ctx.Err() != nil {
+				return makeTimeoutErr(ctx, time.Now(), tm)
+			}
+			if ri != nil {
+				rpcinfo.SetAttemptBegin(ri, time.Now())
+			}
+			return next(ctx, request, response)
 		}
 	}
 }
